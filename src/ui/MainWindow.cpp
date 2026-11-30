@@ -13,12 +13,36 @@
 #include "HelpMenu.h"
 #include "RecPrePanel.h"
 #include "TakeMatchPanel.h"
+#include "TakeListWindow.h"
 
 namespace td
 {
 /** One driver input, drawn as a strip of the desk: a coloured bar, a black display with your own second name and the driver's name, the gain knob with its value,
     the preamp keys (MIC / 48V / phase / low cut / PAD / Z HI / BOOST, with little pictures), a live meter, the monitor keys E / S / S-L / T and CR.
     The preamp controls belong to the physical input, so there is exactly one set no matter how many mixers or tracks use it. */
+/** 3.70.0: the right-click menu of an input strip's headroom: reset it or every input's, and show the headroom or the peak (every strip; kept in
+    the settings). */
+inline void showPeakMenu (juce::Component* over, AppContext& app, int idx)
+{
+    juce::PopupMenu m;
+    m.addItem (1, "Reset this input's peak");
+    m.addItem (2, "Reset every input's peak  (RESET PEAKS)");
+    m.addSeparator();
+    m.addItem (3, "Show the headroom  (16.9 dB below 0 dBFS)", true, ! desk::PeakHold::showPeak());
+    m.addItem (4, "Show the peak  (-16.9 dBFS)", true, desk::PeakHold::showPeak());
+    auto* a = &app;
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (over).withMousePosition(), [a, idx] (int r)
+    {
+        if (r == 1) a->resetHeldPeaks (idx);
+        else if (r == 2) a->resetHeldPeaks();
+        else if (r == 3 || r == 4)
+        {
+            desk::PeakHold::showPeak() = r == 4;
+            if (auto* st = a->props.getUserSettings()) { st->setValue ("inputPeakShown", r == 4 ? "peak" : "headroom"); a->props.saveIfNeeded(); }
+        }
+    });
+}
+
 class InputRow : public juce::Component
 {
 public:
@@ -27,7 +51,7 @@ public:
         using desk::Ic;
         colour = desk::stripColour (idx);
         driver.setJustificationType (juce::Justification::centredLeft);
-        driver.setFont (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 9.0f, juce::Font::plain));
+        driver.setFont (theme::figureFont (9.0f, juce::Font::plain));
         driver.setColour (juce::Label::textColourId, colour);
         driver.setMinimumHorizontalScale (0.6f);
         driver.setInterceptsMouseClicks (true, false);           // (so its tooltip - the device and the full driver name - shows)
@@ -52,7 +76,18 @@ public:
             alias.giveAwayKeyboardFocus();
         };
         alias.onFocusLost = commit;
-        for (auto* c : std::initializer_list<juce::Component*> { &driver, &alias, &meter, &scale, &readout }) addAndMakeVisible (c);
+        alias.setPopupMenuEnabled (false);                       // (3.60.0: a right-click on the strip - its name too - opens the strip's menu)
+        for (auto* c : std::initializer_list<juce::Component*> { &driver, &alias, &meter, &scale, &readout, &peakHold }) addAndMakeVisible (c);
+        scale.fine = true;                                       // (3.60.0: more marks when the meter runs the strip's length - 3.70.0: on every strip)
+        peakHold.onReset = [this] { app.resetHeldPeaks (idx); };
+        peakHold.onMenu = [this] { showPeakMenu (this, app, idx); };
+        linkTag.setFont (juce::FontOptions (9.0f, juce::Font::bold));
+        linkTag.setJustificationType (juce::Justification::centred);
+        linkTag.setColour (juce::Label::textColourId, juce::Colours::black);
+        linkTag.setColour (juce::Label::backgroundColourId, juce::Colour (0xff35c8e8));
+        linkTag.setBorderSize (juce::BorderSize<int> (0));
+        addChildComponent (linkTag);
+        addMouseListener (this, true);                           // (the strip's right-click menu, wherever on the strip - not on its keys or knob)
 
         gain.setRange (0.0, 66.0, 0.5);
         gain.setDoubleClickReturnValue (true, 20.0);
@@ -156,13 +191,66 @@ public:
                                  : "Pad: the mic preamp's input attenuator");
         zhi->setToggleState (in.preamp.zHigh, juce::dontSendNotification);
         crButton.setToggleState (app.project.isCrMic (idx), juce::dontSendNotification);
+        {   // 3.60.0: a stereo-linked preamp - "ST L" / "ST R" in the display
+            const int other = app.project.preampPartner (idx);
+            const bool left = app.project.isPreampLeft (idx);
+            const juce::String t = other < 0 ? juce::String() : juce::String (left ? "ST L" : "ST R");
+            if (linkTag.getText() != t || linkTag.isVisible() != (other >= 0))
+            {
+                linkTag.setText (t, juce::dontSendNotification);
+                linkTag.setTooltip (other < 0 ? juce::String()
+                                              : "Stereo-linked preamp: input " + juce::String ((left ? idx : other) + 1) + " is the left channel, input " + juce::String ((left ? other : idx) + 1)
+                                                + " the right. Their preamp controls (gain, 48V, pad, low cut ...) move together. Right-click the strip to unlink them.");
+                linkTag.setVisible (other >= 0);
+                resized();
+            }
+        }
         updating = false;
+    }
+    /** 3.60.0: the main window starts the pick of the right channel (the next click on another strip). */
+    std::function<void (int)> onMakeLeft;
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (! e.mods.isPopupMenu() || e.eventTime == lastMenuClick) return;      // (the strip listens to its own clicks too: once each)
+        lastMenuClick = e.eventTime;
+        if (dynamic_cast<juce::Button*> (e.eventComponent) != nullptr || e.eventComponent == &gain || e.eventComponent == &readout || e.eventComponent == &peakHold) return;   // (keys, the knob, the headroom: theirs)
+        if (e.eventComponent == &alias) alias.giveAwayKeyboardFocus();
+        showStripMenu();
+    }
+    void showStripMenu()
+    {
+        if (idx >= (int) app.project.inputs.size()) return;
+        juce::PopupMenu m;
+        m.addSectionHeader ("Input " + app.project.inputLabel (idx));
+        const int other = app.project.preampPartner (idx);
+        if (other < 0)
+            m.addItem (1, hasPreamp() ? juce::String ("Make left channel of stereo input")
+                                      : juce::String ("Make left channel of stereo input (no preamp controls on this input)"), hasPreamp(), false);
+        else
+        {
+            const bool left = app.project.isPreampLeft (idx);
+            const int l = left ? idx : other, r = left ? other : idx;
+            m.addItem (2, "Unlink stereo input (" + juce::String (l + 1) + " left, " + juce::String (r + 1) + " right)");
+        }
+        juce::Component::SafePointer<InputRow> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe] (int res)
+        {
+            if (safe == nullptr) return;
+            if (res == 1 && safe->onMakeLeft) safe->onMakeLeft (safe->idx);
+            if (res == 2)
+            {
+                const int o = safe->app.project.preampPartner (safe->idx);
+                safe->app.project.unlinkPreamps (safe->idx);
+                safe->app.setNotice ("Inputs " + juce::String (safe->idx + 1) + " and " + juce::String (o + 1) + " are no longer stereo-linked: each preamp is set on its own again.");
+            }
+        });
     }
 
     void tick (const std::vector<float>& inPk)
     {
         checkPreampShown();
         meter.setLevel (juce::isPositiveAndBelow (idx, (int) inPk.size()) ? inPk[(size_t) idx] : 0.0f);
+        peakHold.setPeak (app.heldPeak (idx));
         const auto fed = tracksOnInput();
         const bool any = ! fed.empty();
         updating = true;
@@ -193,20 +281,51 @@ public:
 
     void resized() override
     {
-        constexpr int padX = 6;
+        // 3.70.0 (asked for on 26 November 2026): the meter runs the length of EVERY strip - from under the display down to the TALK key, its scale
+        // beside it, on the left - with or without preamp controls (it was a short meter at the bottom of a preamp's strip). The strip is wider
+        // for it (84 -> 112): the preamp controls keep their width in the column to the right. At the bottom of that column: the headroom held
+        // since the last reset (PeakHold), then the four monitor keys two by two.
+        constexpr int padX = 6, meterW = 10, scaleW = 19;
         const auto z = sizesFor (squeeze);
         auto r = getLocalBounds().reduced (padX, 0);
         r.removeFromTop (z.top);
         dispArea = r.removeFromTop (z.disp);
         alias.setBounds (dispArea.reduced (6, 0).removeFromTop (juce::roundToInt (z.disp * 0.6f)).withTrimmedTop (z.disp >= 46 ? 5 : 3));
         driver.setBounds (dispArea.reduced (3, 0).removeFromBottom (juce::jmin (18, z.disp / 3)));     // (the whole width of the display: a long name shrinks before it is cut)
-        gainCapArea = r.removeFromTop (z.gainCap);                                     // "GAIN" is drawn here
-        gain.setBounds (r.removeFromTop (z.knob).withSizeKeepingCentre (z.knob, z.knob));
-        r.removeFromTop (z.afterKnob);
-        readout.setBounds (r.removeFromTop (z.readout));
-        r.removeFromTop (z.gap1);
-        {   // the preamp keys: two columns, BOOST across both
-            auto keys = r.removeFromTop (4 * z.key + 3 * z.keyGap);
+        if (linkTag.isVisible())
+        {   // 3.60.1 (asked for on 23 November 2026): ST L / ST R in the middle of the display, between your name (its line of text) and the driver's
+            const int nameBottom = alias.getY() + juce::roundToInt (alias.getFont().getHeight()) + 1;
+            const int driverTop = driver.getY() + (driver.getHeight() - 10) / 2;
+            const int h = juce::jlimit (9, 12, driverTop - nameBottom);
+            linkTag.setBounds (juce::Rectangle<int> (30, h).withCentre ({ dispArea.getCentreX(), (nameBottom + driverTop + 1) / 2 }));
+        }
+        const int keysH = 4 * z.key + 3 * z.keyGap;
+        auto body = r.removeFromTop (z.gainCap + z.knob + z.afterKnob + z.readout + z.gap1 + keysH + z.gap2 + z.lower);
+        {   // the meter and its scale, the strip's whole length
+            auto col = body.removeFromLeft (meterW + scaleW).withTrimmedTop (z.gap1);
+            meter.setBounds (col.removeFromLeft (meterW));
+            scale.setBounds (col.withTrimmedLeft (1));
+            body.removeFromLeft (3);
+        }
+        {   // the bottom of the column: the headroom, then the monitor keys (E S / S-L T)
+            auto lower = body.removeFromBottom (z.lower);
+            const int hh = juce::roundToInt ((float) z.lower * 0.28f);
+            peakHold.setBounds (lower.removeFromTop (hh));
+            lower.removeFromTop (z.monGap + 1);
+            const int mh = (lower.getHeight() - z.monGap) / 2, mw = (lower.getWidth() - 3) / 2;
+            for (int i = 0; i < monButtons.size(); ++i)
+                monButtons[i]->setBounds (lower.getX() + (i % 2) * (mw + 3), lower.getY() + (i / 2) * (mh + z.monGap), i % 2 == 0 ? mw : lower.getWidth() - mw - 3, mh);
+        }
+        if (! preampShown) gainCapArea = {};                                           // (no GAIN over nothing)
+        else
+        {
+            gainCapArea = body.removeFromTop (z.gainCap);                              // "GAIN" is drawn here
+            gain.setBounds (body.removeFromTop (z.knob).withSizeKeepingCentre (juce::jmin (z.knob, body.getWidth()), juce::jmin (z.knob, body.getWidth())));
+            body.removeFromTop (z.afterKnob);
+            readout.setBounds (body.removeFromTop (z.readout));
+            body.removeFromTop (z.gap1);
+            // the preamp keys: two columns, BOOST across both
+            auto keys = body.removeFromTop (keysH);
             const int w = (keys.getWidth() - 3) / 2;
             auto row = [&] (desk::DeskKey* a, desk::DeskKey* b)
             {
@@ -216,15 +335,6 @@ public:
             row (mic, v48); row (pol, lc); row (pad, zhi);
             boost->setBounds (keys.removeFromTop (z.key));
         }
-        r.removeFromTop (z.gap2);
-        {   // the meter with its scale, and the four monitor keys
-            auto lower = r.removeFromTop (z.lower);
-            meter.setBounds (lower.removeFromLeft (12));
-            scale.setBounds (lower.removeFromLeft (21).withTrimmedLeft (1));
-            lower.removeFromLeft (2);
-            const int mh = (z.lower - 3 * z.monGap) / 4;
-            for (auto* b : monButtons) { b->setBounds (lower.removeFromTop (mh)); lower.removeFromTop (z.monGap); }
-        }
         r.removeFromTop (z.gap3);
         crButton.setBounds (r.removeFromTop (z.talk));
     }
@@ -233,16 +343,22 @@ public:
     {
         const auto& p = desk::pal();
         auto b = getLocalBounds();
+        juce::Graphics::ScopedSaveState rounded (g);                        // (3.73.0: the strip's corners rounded - its colour bars follow them)
+        { juce::Path shape; shape.addRoundedRectangle (b.toFloat(), theme::kCorner); g.reduceClipRegion (shape); }
         g.setColour (p.strip); g.fillRect (b);
-        g.setColour (p.stripEdge); g.drawRect (b, 1);
+        g.setColour (p.stripEdge); theme::drawBox (g, b);
         g.setColour (colour); g.fillRect (0, 0, b.getWidth(), 4); g.fillRect (0, b.getHeight() - 4, b.getWidth(), 4);
-        g.setColour (p.disp); g.fillRect (dispArea);
-        g.setColour (p.dispEdge); g.drawRect (dispArea, 1);
-        g.setColour (p.cream); g.setFont (juce::FontOptions (juce::jmin (10.5f, (float) gainCapArea.getHeight() * 0.75f), juce::Font::bold));
-        g.drawText ("GAIN", 0, gainCapArea.getY() + 1, b.getWidth(), gainCapArea.getHeight() - 2, juce::Justification::centred, false);
+        g.setColour (p.disp); theme::fillBox (g, dispArea);
+        g.setColour (p.dispEdge); theme::drawBox (g, dispArea);
+        if (! gainCapArea.isEmpty())
+        {
+            g.setColour (p.cream); g.setFont (juce::FontOptions (juce::jmin (10.5f, (float) gainCapArea.getHeight() * 0.75f), juce::Font::bold));
+            g.drawText ("GAIN", gainCapArea.getX(), gainCapArea.getY() + 1, gainCapArea.getWidth(), gainCapArea.getHeight() - 2, juce::Justification::centred, false);
+        }
     }
 
-    static constexpr int kStripW = 84;
+    static constexpr int kStripW = 112;                     // (3.70.0: 84 -> 112, for the meter the strip's whole length beside the controls)
+    bool hasPreamp() const { return app.project.preampDriver != nullptr && app.project.preampDriver->controls (idx); }
 private:
     /** The tracks that record from this input (any channel of the track). */
     std::vector<TrackDef*> tracksOnInput()
@@ -289,7 +405,6 @@ private:
         app.project.setPreamp (idx, s);
     }
 
-    bool hasPreamp() const { return app.project.preampDriver != nullptr && app.project.preampDriver->controls (idx); }
     void checkPreampShown()
     {
         const bool hw = hasPreamp(); if (hw == preampShown) return;
@@ -304,6 +419,9 @@ private:
     juce::Rectangle<int> dispArea, gainCapArea;
     juce::Colour colour;
     juce::Label driver; juce::TextEditor alias; LevelMeter meter { true }; desk::DeskScale scale; desk::DeskEncoder gain; desk::DeskReadout readout;
+    desk::PeakHold peakHold;                                 // 3.70.0: the headroom since the last reset
+    juce::Label linkTag;                                     // 3.60.0: ST L / ST R on a stereo-linked preamp
+    juce::Time lastMenuClick;
     juce::OwnedArray<desk::DeskKey> buttons, monButtons;
     desk::TalkKey crButton;
     desk::DeskKey *mic = nullptr, *v48 = nullptr, *pol = nullptr, *lc = nullptr, *boost = nullptr, *pad = nullptr, *zhi = nullptr;
@@ -317,7 +435,7 @@ public:
     OutputRow (AppContext& a, int index) : app (a), idx (index)
     {
         colour = desk::stripColour (idx + 3);
-        driver.setFont (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 9.5f, juce::Font::plain));
+        driver.setFont (theme::figureFont (9.5f, juce::Font::plain));
         driver.setColour (juce::Label::textColourId, desk::pal().cream);
         driver.setMinimumHorizontalScale (0.7f);
         driver.setInterceptsMouseClicks (false, false);
@@ -395,12 +513,14 @@ public:
     {
         const auto& p = desk::pal();
         auto b = getLocalBounds();
+        juce::Graphics::ScopedSaveState rounded (g);                        // (3.73.0: the strip's corners rounded - its colour bars follow them)
+        { juce::Path shape; shape.addRoundedRectangle (b.toFloat(), theme::kCorner); g.reduceClipRegion (shape); }
         g.setColour (p.strip); g.fillRect (b);
-        g.setColour (p.stripEdge); g.drawRect (b, 1);
+        g.setColour (p.stripEdge); theme::drawBox (g, b);
         g.setColour (colour); g.fillRect (0, 0, b.getWidth(), 4);
         auto disp = juce::Rectangle<int> (8, 9, b.getWidth() - 16, 36);
-        g.setColour (p.disp); g.fillRect (disp);
-        g.setColour (p.dispEdge); g.drawRect (disp, 1);
+        g.setColour (p.disp); theme::fillBox (g, disp);
+        g.setColour (p.dispEdge); theme::drawBox (g, disp);
     }
     static constexpr int kStripW = 170, kStripH = 88;
 private:
@@ -411,6 +531,62 @@ private:
     juce::Colour colour;
     desk::DeskKey tbButton { "TB", desk::Ic::Mega, 10.0f };
     juce::Label driver, fedBy; juce::TextEditor alias; LevelMeter meter { false };
+};
+
+/** 3.60.0 (asked for on 23 November 2026): after "Make left channel of stereo input" on an input strip, the next click on another strip makes
+    that input the right channel. This lies over the inputs until then: the left strip is marked L, the strip under the mouse R. Esc, a right-click
+    or a click on the left strip itself cancels; a strip with no preamp controls is refused (the pick goes on). */
+class StereoPickOverlay : public juce::Component
+{
+public:
+    StereoPickOverlay (int leftInput, std::function<int (juce::Point<int>)> stripAtFn, std::function<juce::Rectangle<int> (int)> boundsOfFn,
+                       std::function<void (int)> doneFn, std::function<void (const juce::MouseEvent&, const juce::MouseWheelDetails&)> wheelFn)
+        : left (leftInput), stripAt (std::move (stripAtFn)), boundsOf (std::move (boundsOfFn)), done (std::move (doneFn)), wheel (std::move (wheelFn))
+    {
+        setWantsKeyboardFocus (true);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (juce::Colours::black.withAlpha (0.38f));
+        auto mark = [&] (int i, juce::Colour c, const juce::String& t)
+        {
+            const auto r = boundsOf (i);
+            if (r.isEmpty()) return;
+            g.setColour (c.withAlpha (0.16f)); theme::fillBox (g, r);
+            g.setColour (c); theme::drawBox (g, r, 3.0f);
+            auto tag = juce::Rectangle<int> (r.getCentreX() - 16, r.getCentreY() - 16, 32, 32);
+            g.fillEllipse (tag.toFloat());
+            g.setColour (juce::Colours::black); g.setFont (juce::FontOptions (18.0f, juce::Font::bold));
+            g.drawText (t, tag, juce::Justification::centred, false);
+        };
+        mark (left, juce::Colour (0xff35c8e8), "L");
+        if (hover >= 0 && hover != left) mark (hover, juce::Colour (0xffffc83d), "R");
+        const juce::String text = "Click the input that becomes the RIGHT channel of input " + juce::String (left + 1) + "   (Esc: cancel)";
+        const juce::Font f (juce::FontOptions (14.0f, juce::Font::bold));
+        const int w = juce::GlyphArrangement::getStringWidthInt (f, text) + 28;
+        auto banner = juce::Rectangle<int> ((getWidth() - w) / 2, 8, w, 28);
+        g.setColour (juce::Colour (0xf0101418)); g.fillRoundedRectangle (banner.toFloat(), 6.0f);
+        g.setColour (juce::Colour (0xffffc83d)); g.drawRoundedRectangle (banner.toFloat(), 6.0f, 1.5f);
+        g.setColour (juce::Colours::white); g.setFont (f); g.drawText (text, banner, juce::Justification::centred, false);
+    }
+    void mouseMove (const juce::MouseEvent& e) override { const int h = stripAt (e.getPosition()); if (h != hover) { hover = h; repaint(); } }
+    void mouseExit (const juce::MouseEvent&) override { if (hover >= 0) { hover = -1; repaint(); } }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { done (-1); return; }
+        const int i = stripAt (e.getPosition());
+        if (i == left) { done (-1); return; }
+        if (i >= 0) done (i);
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override { if (wheel) wheel (e, w); repaint(); }
+    bool keyPressed (const juce::KeyPress& k) override { if (k == juce::KeyPress::escapeKey) { done (-1); return true; } return false; }
+private:
+    int left, hover = -1;
+    std::function<int (juce::Point<int>)> stripAt;
+    std::function<juce::Rectangle<int> (int)> boundsOf;
+    std::function<void (int)> done;
+    std::function<void (const juce::MouseEvent&, const juce::MouseWheelDetails&)> wheel;
 };
 
 /** Shown when Fermata starts: nothing can be done until the project's folder is chosen (or an existing project opened). */
@@ -488,17 +664,20 @@ MainComponent::MainComponent (AppContext& a) : app (a), controllerBox (a)
     menuBarAvoidArea() = [this] { return menuStrip != nullptr && menuStrip->isVisible() ? menuStrip->getBounds() : juce::Rectangle<int>(); };
     editsButton.onClick = [this] { showEditsMenu(); };
     projectButton.onClick = [this] { showProjectMenu(); };
-    audioButton.onClick   = [this] { if (app.showAudioSettings) app.showAudioSettings(); };
     designButton.onClick  = [this] { if (app.showDesign) app.showDesign(); };
     takesButton.onClick   = [this] { showTakesMenu(); };
     mixersButton.onClick  = [this] { showMixersMenu(); };
     bridgeButton.onClick  = [this] { if (app.showBridge) app.showBridge(); };
     preampsButton.onClick = [this] { showPreampSetup (app); };
     mediaButton.onClick   = [this] { if (app.showMedia) app.showMedia(); };
-    masteringButton.onClick = [this] { if (app.showMastering) app.showMastering(); };
+    // 3.76.0 (asked for on 28 November 2026): Mastering is the spectrogram window - the peaks, the gain boxes, the plug-in, the figures and meters -
+    // and what was the Mastering window (Listening copy, Virtual Master, DDP, Atmos) is Exports, beside it
+    masteringButton.onClick = [this] { if (app.showMasteringNow) app.showMasteringNow(); };
+    exportsButton.onClick = [this] { if (app.showMastering) app.showMastering(); };
+    exportsButton.setTooltip ("Exports: a listening copy to send out, the edits as audio files (Virtual Master), a CD laid out and made into a DDP, or a Dolby Atmos master");
     helpButton.onClick = [this] { showHelpMenu (app, helpButton); };                       // 3.14.0
     helpButton.setTooltip ("The manual, the keys, the log file, crash reports and About Fermata");
-    masteringButton.setTooltip ("Mastering: export the edits as audio files (Virtual Master), or lay them out as a CD and make a DDP");
+    masteringButton.setTooltip ("Mastering: a piece's spectrogram with its highest true peaks marked, gain boxes to bring them down on the tracks themselves, a plug-in on chosen tracks, its loudness figures and meters");
     takeDisplayButton.onClick = [this] { if (app.showTakeDisplay) app.showTakeDisplay(); };
     takeDisplayButton.setTooltip ("Show the take number, time of day and time left in the session, full screen, on another display");
     organiserButton.onClick = [this] { if (app.showOrganiser) app.showOrganiser(); };
@@ -515,12 +694,12 @@ MainComponent::MainComponent (AppContext& a) : app (a), controllerBox (a)
     flagPre.onPreMenu = [this] { showPrePopup (app, flagPre); };
     flagCr.onClick  = [this]
     {
-        if (! app.talkbackReady()) { juce::NativeMessageBox::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Talkback mic", "Set up the talkback first: choose at least one control-room mic input and one talkback output pair in the Project Designer."); return; }
+        if (! app.talkbackReady()) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Talkback mic", "Set up the talkback first: choose at least one control-room mic input and one talkback output pair in the Project Designer.", {}, place::anchor()); return; }
         app.crClickLatch = ! app.crClickLatch;
     };
     flagPb.onClick  = [this]
     {
-        if (app.project.tbOutputs.empty()) { juce::NativeMessageBox::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Talkback playback", "Set up a talkback output pair first in the Project Designer."); return; }
+        if (app.project.tbOutputs.empty()) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Talkback playback", "Set up a talkback output pair first in the Project Designer.", {}, place::anchor()); return; }
         app.remotePlayback();
     };
     if (auto* st = app.props.getUserSettings())
@@ -541,6 +720,13 @@ MainComponent::MainComponent (AppContext& a) : app (a), controllerBox (a)
                          "Click to see how far it has got, pause it, and switch it on or off for each take window.");
     addAndMakeVisible (controllerCaption); addAndMakeVisible (controllerBox); addAndMakeVisible (controllerLamp);     // the control surface (S1)
     controllerLamp.onClick = [this] { if (app.showSurfacePanel) app.showSurfacePanel(); };
+    {   // 3.70.0: the headroom on the input strips - reset every input's, and how it is shown (the strips' right-click menu sets it)
+        resetPeaksKey.setClickingTogglesState (false);
+        resetPeaksKey.setTooltip ("Resets the headroom held on every input strip (each strip shows the highest peak since its last reset; click a strip's own headroom to reset just that one)");
+        resetPeaksKey.onClick = [this] { app.resetHeldPeaks(); };
+        addAndMakeVisible (resetPeaksKey);
+        if (auto* st = app.props.getUserSettings()) desk::PeakHold::showPeak() = st->getValue ("inputPeakShown") == "peak";
+    }
     if (auto* st = app.props.getUserSettings())                     // the second recording drive (Project menu)
     {
         const auto path = st->getValue ("backupFolder");
@@ -763,6 +949,8 @@ void MainComponent::resized()
             controllerBox.setBounds (row2.removeFromLeft (juce::jlimit (0, 190, row2.getWidth() - 6 - controllerLamp.wantedWidth())));
             row2.removeFromLeft (6);
             controllerLamp.setBounds (row2.removeFromLeft (juce::jmin (row2.getWidth(), controllerLamp.wantedWidth())));
+            row2.removeFromLeft (12);
+            resetPeaksKey.setBounds (row2.removeFromLeft (juce::jmin (row2.getWidth(), kResetPeaksW)));          // (3.70.0)
         }
         line.removeFromLeft (8); headerSeps.push_back (line.getX()); line.removeFromLeft (9);      // (and between the displays and the driver lines)
         const int minStage = juce::jmin (StageSpeakerPanel::reservedWidth(), line.getWidth() / 3);          // the boxes always have at least this much
@@ -808,7 +996,54 @@ void MainComponent::resized()
     };
     fill (inputsViewport, inputsHolder, inputRows, InputRow::kStripW, stripH);
     fill (outputsViewport, outputsHolder, outputRows, OutputRow::kStripW, OutputRow::kStripH);
+    if (stereoPick != nullptr) stereoPick->setBounds (inputsViewport.getBounds());
     repaint();
+}
+
+/** 3.60.0: the pick of a stereo input's right channel (StereoPickOverlay). */
+void MainComponent::startStereoPick (int left)
+{
+    stereoPick.reset();
+    juce::Component::SafePointer<MainComponent> safe (this);
+    auto stripRect = [safe] (int i) -> juce::Rectangle<int>              // (in the overlay's own coordinates, as much of it as is in view)
+    {
+        if (safe == nullptr || ! juce::isPositiveAndBelow (i, safe->inputRows.size())) return {};
+        auto* row = safe->inputRows[i];
+        const auto r = safe->getLocalArea (row, row->getLocalBounds()).getIntersection (safe->inputsViewport.getBounds());
+        return r.translated (-safe->inputsViewport.getX(), -safe->inputsViewport.getY());
+    };
+    auto stripAt = [safe, stripRect] (juce::Point<int> p)
+    {
+        if (safe == nullptr) return -1;
+        for (int i = 0; i < safe->inputRows.size(); ++i) if (stripRect (i).contains (p)) return i;
+        return -1;
+    };
+    auto done = [safe, left] (int right)
+    {
+        if (safe == nullptr) return;
+        if (right >= 0)
+        {
+            if (! (safe->app.project.preampDriver != nullptr && safe->app.project.preampDriver->controls (right)))
+            {
+                safe->app.setNotice ("Input " + juce::String (right + 1) + " has no preamp controls here, so it cannot be the right channel. Click another input (Esc cancels).");
+                return;                                                  // (the pick goes on)
+            }
+            if (safe->app.project.linkPreamps (left, right))
+                safe->app.setNotice ("Inputs " + juce::String (left + 1) + " (left) and " + juce::String (right + 1) + " (right) are a stereo pair: input " + juce::String (right + 1)
+                                     + " took input " + juce::String (left + 1) + "'s preamp settings, and from now on a preamp control changed on either is changed on both. Right-click either strip to unlink them.");
+        }
+        else safe->app.setNotice ("Stereo input: cancelled.");
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) { safe->stereoPick.reset(); safe->repaint(); } });   // (not from inside the overlay's own click)
+    };
+    auto wheel = [safe] (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+    {
+        if (safe != nullptr) safe->inputsViewport.mouseWheelMove (e.getEventRelativeTo (&safe->inputsViewport), w);
+    };
+    stereoPick = std::make_unique<StereoPickOverlay> (left, stripAt, stripRect, done, wheel);
+    addAndMakeVisible (*stereoPick);
+    stereoPick->setBounds (inputsViewport.getBounds());
+    stereoPick->grabKeyboardFocus();
+    app.setNotice ("Stereo input: now click the input that becomes the RIGHT channel of input " + juce::String (left + 1) + " (Esc cancels).");
 }
 
 void MainComponent::rebuildRows()
@@ -818,7 +1053,11 @@ void MainComponent::rebuildRows()
     for (int i = 0; i < outputRows.size(); ++i) if (outputRows[i]->aliasHasFocus()) focusOut = i;
     inputRows.clear();
     inputsHolder.removeAllChildren();
-    for (int i = 0; i < (int) app.project.inputs.size(); ++i) { inputRows.add (new InputRow (app, i)); inputsHolder.addAndMakeVisible (inputRows.getLast()); }
+    for (int i = 0; i < (int) app.project.inputs.size(); ++i)
+    {
+        inputRows.add (new InputRow (app, i)); inputsHolder.addAndMakeVisible (inputRows.getLast());
+        inputRows.getLast()->onMakeLeft = [this] (int left) { startStereoPick (left); };      // 3.60.0
+    }
     outputRows.clear();
     outputsHolder.removeAllChildren();
     for (int i = 0; i < (int) app.project.outputs.size(); ++i) { outputRows.add (new OutputRow (app, i)); outputsHolder.addAndMakeVisible (outputRows.getLast()); }
@@ -874,9 +1113,25 @@ void MainComponent::timerCallback()
     }
     if (auto* sf = app.surface) controllerLamp.set (sf->connected() && sf->target() != SurfaceController::Target::Off, sf->statusText());
     {
+        const auto& p = app.project;
         const auto st = app.engine.ltcInStatus();
-        ltcInLamp.set (app.project.ltcInput >= 0 && st.present, fpsName (st.fps, st.drop) + " fps");
-        ltcOutLamp.set (app.project.ltcOutOn && app.engine.ltcOutActive(), LtcGenerator::formatName (app.project.ltcOutFormat));
+        // 3.56.0: timecode as MIDI. A port that is wanted but not there (rtpMIDI started after fermata, the Hapi off) is tried again every few seconds.
+        const bool midiIn = p.ltcInput == AudioEngine::kLtcFromMidi, inMissing = midiIn && ! app.engine.ltcMidiInputOpen();
+        const bool outMissing = p.ltcOutPort.isNotEmpty() && ! app.engine.ltcMidiOutputOpen();
+        // (3.67.0: and a port that was open but has gone from the system's list - its rtpMIDI session taken away - is closed, so that it is opened
+        // afresh when it is back: it used to stay "open" and silent)
+        if (++ltcPortRetry >= 90) ltcPortRetry = 0;
+        if (ltcPortRetry % 30 == 0)                                       // (about once a second)
+        {
+            if (ltcPortRetry == 0 && (midiIn || p.ltcOutPort.isNotEmpty())) app.engine.closeLtcMidiPortsThatAreGone();      // (every third time)
+            if (inMissing || outMissing) app.applyLtc();
+        }
+        ltcInLamp.set (p.ltcInput >= 0 && st.present,
+                       inMissing ? "the MIDI port " + p.ltcInPort + " is not there"
+                                 : (midiIn ? "MIDI timecode from " + p.ltcInPort + ", " : juce::String()) + fpsName (st.fps, st.drop) + " fps");
+        ltcOutLamp.set (p.ltcOutOn && app.engine.ltcOutActive(),
+                        LtcGenerator::formatName (p.ltcOutFormat)
+                        + (p.ltcOutPort.isEmpty() ? juce::String() : outMissing ? ", the MIDI port " + p.ltcOutPort + " is not there" : ", also as MIDI timecode to " + p.ltcOutPort));
     }
     for (int i = 0; i < auditionButtons.size() && i + 1 < app.project.cueEnd(); ++i)
     {
@@ -970,7 +1225,7 @@ void MainComponent::timerCallback()
             nums += "   DSP " + juce::String (juce::roundToInt (app.lastLoad.average)) + "% (peak " + juce::String (juce::roundToInt (app.lastLoad.peak)) + "%)"
                  + (app.lastLoad.late > 0 ? "  LATE BLOCKS: " + juce::String (app.lastLoad.late) : juce::String());
     }
-    else s = rec ? "AUDIO DEVICE STOPPED - no sound is reaching the take" : "No audio device - open Audio settings";
+    else s = rec ? "AUDIO DEVICE STOPPED - no sound is reaching the take" : "No audio device - open Project > Audio settings";
     if (rec && ! s.startsWith ("DISK") && ! s.startsWith ("RECORDING HAS") && ! s.startsWith ("AUDIO DEVICE")) s = "RECORDING  -  " + s;
     if (app.crMicOpen() || app.tbPlaybackOn())
         s = juce::String (app.crMicOpen() ? "CR MIC OPEN  " : "") + (app.tbPlaybackOn() ? "TB PLAYBACK ON  " : "") + "-  " + s;
@@ -985,6 +1240,33 @@ void MainComponent::timerCallback()
     if (noticeOn) statusLabel.setColour (juce::Label::textColourId, juce::Colour (0xff3ee0c0)); else
     statusLabel.setColour (juce::Label::textColourId, rec ? juce::Colour (0xffff5555) : alarmLine ? theme::warn : desk::pal().cream.withAlpha (0.8f));
     if (rec && (s.startsWith ("DISK") || s.startsWith ("RECORDING HAS") || s.startsWith ("AUDIO DEVICE"))) statusLabel.setColour (juce::Label::textColourId, ((now2 / 500) & 1) ? juce::Colour (0xffff5555) : juce::Colours::white);     // (flashes)
+}
+
+/** 3.40.0: Project menu > Post-fader slots - one more insert slot under every fader (Project::postFaderSlots). Switched off while plug-ins sit in
+    such slots, it first says which (they stay in their slots, settings and all, but are left out of the sound while the slots are hidden). */
+static void setPostFaderSlots (AppContext& app, bool on)
+{
+    app.project.postFaderSlots = on;
+    app.engine.rebuildPlan();                       // (the plan runs the slots, and lines up the paths their plug-ins delay, only while they are on)
+    app.project.markDirty();
+    app.project.structureChanged();                 // every mixer lays its strips out again: the row under the faders comes or goes
+    app.setNotice (on ? juce::String ("Post-fader slots on: every audio track and bus has one more insert slot, under its fader (after the fader and mute, before the output).")
+                      : juce::String ("Post-fader slots off: the slots under the faders are hidden, and anything in them is left out of the sound until they are on again."));
+}
+static void togglePostFaderSlots (AppContext& app)
+{
+    if (! app.project.postFaderSlots) { setPostFaderSlots (app, true); return; }
+    const auto used = app.project.postSlotPlugins();
+    if (used.isEmpty()) { setPostFaderSlots (app, false); return; }
+    auto* a = &app;
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon).withTitle ("Post-fader slots")
+                                      .withMessage ((used.size() == 1 ? juce::String ("This plug-in sits in a post-fader slot:\n\n") : juce::String ("These plug-ins sit in post-fader slots:\n\n"))
+                                                    + used.joinIntoString ("\n") + "\n\nSwitched off, the slots are hidden and " + (used.size() == 1 ? "it is" : "they are")
+                                                    + " left out of the sound. " + (used.size() == 1 ? "It stays" : "They stay") + " in " + (used.size() == 1 ? "its slot" : "their slots")
+                                                    + " with all " + (used.size() == 1 ? "its" : "their") + " settings, and " + (used.size() == 1 ? "comes" : "come")
+                                                    + " back when you switch the slots on again.")
+                                      .withButton ("Switch off").withButton ("Cancel"),                      // (the action on the left, Cancel on the right)
+                                  [a] (int r) { if (r == 1) setPostFaderSlots (*a, false); });
 }
 
 void MainComponent::showProjectMenu()
@@ -1017,9 +1299,12 @@ void MainComponent::showProjectMenu()
         m.addItem (18, "Project sample rate" + (pr > 0.0 ? ": " + juce::String (pr / 1000.0, std::fmod (pr, 1000.0) == 0.0 ? 0 : 1) + " kHz" : juce::String (" (not chosen yet)"))
                        + (app.project.hasTakes() ? juce::String() : juce::String ("...")), app.hasProject());
     }
+    m.addItem (24, "Post-fader slots (one more insert slot under every fader)", app.hasProject(), app.project.postFaderSlots);     // 3.40.0
+    m.addItem (26, "Audio settings...");                                         // 3.76.0: out of the top row (asked for on 28 November 2026), into this menu
     m.addSeparator();
     const auto workKey = app.lastWorkWindowKey ? app.lastWorkWindowKey() : juce::String();
     m.addItem (9, "Import AAF as edit windows...");
+    m.addItem (25, "Import source tracks to project folders...", app.hasProject());           // 3.62.0: audio played from outside the folder, copied in
     m.addItem (15, "Take sheet of every take window (PDF and CSV)...", app.hasProject());
     m.addItem (8, "Re-draw all waveforms in current window", workKey.isNotEmpty());
     if (! app.project.ignoredMissing.empty())                                    // 3.15.0
@@ -1035,7 +1320,7 @@ void MainComponent::showProjectMenu()
     m.addItem (14, "Mixer controller (Avid S1 / Mackie Control)...");
     m.addItem (23, "Programs for Export for Processing (" + juce::String ((int) rxlink::programs (app).size()) + " linked)...");     // 3.24.0: RX, Melodyne ...
     m.addSeparator();
-    m.addItem (16, "HotKeys...");                                         // every key and what it does
+    m.addItem (16, "HotKeys...");                                         // every key and what it does (3.69.0: and changing them)
     m.addSeparator();
     auto picked = std::make_shared<int> (-1);
     {
@@ -1047,6 +1332,8 @@ void MainComponent::showProjectMenu()
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&projectButton), [this, workKey, picked, saveWindowId, saveWindowName] (int r)
     {
         if (r == 22) { if (app.saveWindow (saveWindowId)) app.setNotice ("Saved the " + saveWindowName + ". The other windows are saved too, but what changed in them is still asked about when you quit."); return; }
+        if (r == 24) { togglePostFaderSlots (app); return; }
+        if (r == 26) { if (app.showAudioSettings) app.showAudioSettings(); return; }
         if (r == 11) { if (*picked >= 0) pickColour (*picked); return; }
         if (r == 20 || r == 21) { pickStyle (r - 20); return; }
         if (r == 12) { chooseBackupFolder(); return; }
@@ -1066,6 +1353,7 @@ void MainComponent::showProjectMenu()
         }
         if (r == 8) { app.redrawWaveforms (app.audioFilesOfWindow (workKey)); return; }
         if (r == 9) { fixtools::importAaf (app, this); return; }
+        if (r == 25) { fixtools::gatherAudio (app, this); return; }
         if (r == 10) { closeProjectDialog(); return; }
         if (r == 1) newProjectDialog();
         else if (r == 2) openProjectDialog();
@@ -1079,7 +1367,7 @@ void MainComponent::showProjectMenu()
         else if (r == 4) app.project.projectFile.getParentDirectory().revealToUser();
         else if (r == 5)
         {
-            auto* aw = new juce::AlertWindow ("Rename project", "Project name:", juce::MessageBoxIconType::NoIcon);
+            auto* aw = new juce::AlertWindow ("Rename project", "Project name:", juce::MessageBoxIconType::NoIcon, place::anchor());
             aw->addTextEditor ("n", app.project.name);
             aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
             aw->addButton ("Close", 0, juce::KeyPress (juce::KeyPress::escapeKey));
@@ -1170,6 +1458,8 @@ void MainComponent::newProjectDialog()
         if (f == juce::File()) return;
         const auto name = f.getFileNameWithoutExtension();
         auto folder = f.getParentDirectory().getChildFile (name);
+        // 3.46.1: a project of this name is already there: said now, before the sample rate is asked for (see AppContext::newProjectProblem)
+        if (const auto problem = AppContext::newProjectProblem (folder.getChildFile (name + ".fermata")); problem.isNotEmpty()) { showError ("New project", problem); return; }
         // 3.9.0: the sample rate is chosen on purpose, nothing picked to begin with (a 48 kHz project made by accident instead of a 96 kHz one)
         juce::Component::SafePointer<MainComponent> safe (this);
         chooseProjectRate (app, "Sample rate for \"" + name + "\"", "Choose the sample rate this project records and plays at. Every take in it is recorded at this "
@@ -1222,7 +1512,7 @@ void MainComponent::importWindowFileDialog (bool isEdit)
         app.saveNow();
         if (missing == 0)
         {
-            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Imported", msg);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Imported", msg, {}, place::anchor());
             if (isEdit) { if (app.showEdit) app.showEdit (id); } else if (app.showTakeWindow) app.showTakeWindow (id);
             return;
         }
@@ -1255,7 +1545,7 @@ void MainComponent::relinkAudioDialog (bool isEdit, const juce::Uuid& openAfter)
     }
     if (missing == 0)
     {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Audio files", "Nothing is missing: every audio file this project uses is where the project expects it.");
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Audio files", "Nothing is missing: every audio file this project uses is where the project expects it.", {}, place::anchor());
         openIt();
         return;
     }
@@ -1294,7 +1584,7 @@ void MainComponent::relinkAudioDialog (bool isEdit, const juce::Uuid& openAfter)
             }
             if (rep.byName + rep.renamed > 0) text << "\nThe project was saved with the files found. Ctrl+Z does not undo this; the save before it is the project's .bak file.\n";
             const bool allGood = rep.unsure == 0 && rep.stillMissing == 0;
-            juce::AlertWindow::showMessageBoxAsync (allGood ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon, "Audio files", text);
+            juce::AlertWindow::showMessageBoxAsync (allGood ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon, "Audio files", text, {}, place::anchor());
         }
         openIt();
     });
@@ -1309,6 +1599,7 @@ void MainComponent::showTakesMenu()
     m.addItem (1000, "New take window...");
     m.addItem (1001, "Import a take window file (.fmtake, or its .bak)...");
     m.addItem (1002, "Find missing audio files...");
+    m.addItem (1003, "Import a take list (PDF): the takes' bars and notes...", i > 1);          // 3.85.0 (TakeListWindow.h)
     if (i > 1) { m.addSeparator(); m.addSubMenu ("Delete a take window", del); }
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&takesButton), [this] (int r)
     {
@@ -1320,6 +1611,7 @@ void MainComponent::showTakesMenu()
         }
         else if (r == 1001) importWindowFileDialog (false);
         else if (r == 1002) relinkAudioDialog (false, juce::Uuid::null());
+        else if (r == 1003) importTakeListDialog (app);
         else if (r > 2000 && (size_t) (r - 2000) <= app.project.takeWindows.size())
         {
             const auto id = app.project.takeWindows[(size_t) r - 2001]->id; const auto nm = app.project.takeWindows[(size_t) r - 2001]->name;
@@ -1358,7 +1650,7 @@ void MainComponent::showEditsMenu()
             bool inMastering = false;
             for (auto& it : app.project.mastering.items) if (it.editId == id) inMastering = true;
             confirmAsync ("Delete edit",
-                          "Do you really want to delete the edit \"" + nm + "\" and its file?\n\nThe edit is removed from this project" + (inMastering ? ", and from the Mastering list," : "") +
+                          "Do you really want to delete the edit \"" + nm + "\" and its file?\n\nThe edit is removed from this project" + (inMastering ? ", and from the Exports list," : "") +
                           " and its .fmedit file goes to the recycle bin. Your audio recordings are NOT deleted.\n\nThis cannot be undone with Ctrl+Z.",
                           "Yes, I do want to delete it", [this, id] { app.deleteWindowAndFile (true, id); });
         }
@@ -1414,7 +1706,7 @@ void MainComponent::showMixersMenu()
     }
     m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&mixersButton), [this] (int r)
     {
-        if (r > 2000 && (size_t) (r - 2000) < app.project.mixers.size())
+        if (r > 2000 && r - 2000 < app.project.cueEnd() && (size_t) (r - 2000) < app.project.mixers.size())      // (3.46.1: only ever a cue mixer - the list is looked at again, now that the menu has closed)
         {
             const auto id = app.project.mixers[(size_t) (r - 2000)]->id;
             confirmAsync ("Delete cue mixer", "Delete the cue mixer '" + app.project.mixers[(size_t) (r - 2000)]->name + "'?\n\nIts levels, sends and plug-ins are lost. Nothing else is touched.", "Delete", [this, id] { app.deleteMixer (id); });
@@ -1433,7 +1725,7 @@ void MainComponent::showMixersMenu()
                 juce::String msg;
                 if (! app.project.importMixerFile (f, msg)) { showError ("Import", msg); return; }
                 app.saveNow();
-                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Imported", msg);
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Imported", msg, {}, place::anchor());
             });
             return;
         }
@@ -1453,17 +1745,118 @@ void MainComponent::showLtcInMenu()
     juce::PopupMenu m;
     m.addSectionHeader ("LTC input (timecode as audio)");
     m.addItem (1, "None", true, app.project.ltcInput < 0);
-    const int n = (int) app.project.inputs.size();
+    const int n = juce::jmin ((int) app.project.inputs.size(), AudioEngine::kLtcFromMidi);
     for (int i = 0; i < n; ++i) m.addItem (100 + i, "Input " + juce::String (i + 1) + "  -  " + app.project.inputLabel (i), true, app.project.ltcInput == i);
+    // 3.56.0: or as MIDI timecode, on a MIDI port (a Hapi's or Horus's LTC_in, through rtpMIDI): fermata makes LTC from it for the LTC track
+    m.addSectionHeader ("Or as MIDI timecode (MTC), on a MIDI port");
+    auto ports = AudioEngine::midiInputNames();
+    const bool midiIn = app.project.ltcInput == AudioEngine::kLtcFromMidi;
+    if (midiIn && app.project.ltcInPort.isNotEmpty() && ! ports.contains (app.project.ltcInPort)) ports.add (app.project.ltcInPort);       // (chosen, not there now)
+    if (ports.isEmpty()) m.addItem (3, "(no MIDI input ports - for a Hapi, connect its LTC_in in rtpMIDI, then restart fermata)", false);
+    for (int i = 0; i < ports.size(); ++i) m.addItem (1000 + i, ports[i], true, midiIn && app.project.ltcInPort == ports[i]);
+    // 3.67.0: the offset of MIDI timecode - how late it arrives (the network, rtpMIDI) - typed, or measured against the same timecode as LTC on an input
+    {
+        const double off = app.mtcInOffsetMs();
+        m.addItem (5, "MIDI timecode offset: " + juce::String (off > 0.0 ? "+" : "") + juce::String (off, 1) + " ms  (type it...)", midiIn);
+        juce::PopupMenu mm;
+        mm.addItem (6, "Feed the same timecode to the MIDI port and, as LTC, to one of these inputs; then choose that input:", false);
+        for (int i = 0; i < n; ++i) mm.addItem (2000 + i, "Input " + juce::String (i + 1) + "  -  " + app.project.inputLabel (i));
+        m.addSubMenu ("Measure the offset against LTC on an input", mm, midiIn && n > 0);
+    }
     m.addSeparator();
     m.addItem (2, "It is recorded with every take, on the track named LTC (show it with the LTC triangle in the take and edit windows)", false);
+    m.addItem (4, "MIDI timecode is made into LTC for that track, placed by when it arrives and by the offset: measure the offset once for your set-up", false);
     juce::Component::SafePointer<MainComponent> safe (this);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&ltcInLamp).withMinimumWidth (320), [safe] (int r)
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&ltcInLamp).withMinimumWidth (320), [safe, ports] (int r)
     {
         if (safe == nullptr || r == 0) return;
-        if (r == 1) safe->app.setLtcInput (-1);
-        else if (r >= 100) safe->app.setLtcInput (r - 100);
+        auto& p = safe->app.project;
+        if (r == 1) { p.ltcInPort = {}; safe->app.setLtcInput (-1); }
+        else if (r == 5) safe->typeMtcOffset();
+        else if (r >= 2000) safe->measureMtcOffset (r - 2000);
+        else if (r >= 1000 && r - 1000 < ports.size()) { p.ltcInPort = ports[r - 1000]; safe->app.setLtcInput (AudioEngine::kLtcFromMidi); }
+        else if (r >= 100 && r < 1000) { p.ltcInPort = {}; safe->app.setLtcInput (r - 100); }
     });
+}
+
+// 3.67.0: the offset of MIDI timecode coming in. What it is: the LTC track's timecode is made from the MIDI timecode by when each message arrives,
+// and the messages arrive a little late (the Hapi's own work, the network, rtpMIDI: a few milliseconds, the same every time). The offset is that
+// lateness, added back. It belongs to the computer and its network, not to a project (AppContext::mtcInOffsetMs).
+void MainComponent::typeMtcOffset()
+{
+    auto* aw = new juce::AlertWindow ("MIDI timecode offset",
+                                      "How late the MIDI timecode arrives, in milliseconds. The LTC track's timecode is moved later by this much "
+                                      "(a number below 0 moves it earlier).\n\nIt is best measured: LTC IN > Measure the offset against LTC on an input.",
+                                      juce::MessageBoxIconType::NoIcon, place::anchor());
+    aw->addTextEditor ("ms", juce::String (app.mtcInOffsetMs(), 2), "Offset in ms");
+    aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
+    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<MainComponent> safe (this);
+    aw->enterModalState (true, juce::ModalCallbackFunction::create ([safe, aw] (int res)
+    {
+        if (res != 1 || safe == nullptr) return;
+        const auto text = aw->getTextEditorContents ("ms").trim().replaceCharacter (',', '.');
+        if (text.isEmpty() || ! text.containsOnly ("+-.0123456789")) { safe->app.setNotice ("That is not a number of milliseconds. The offset was left as it was."); return; }
+        const double ms = text.getDoubleValue();
+        if (std::abs (ms) > 500.0) { safe->app.setNotice ("The offset can be half a second at most. It was left as it was."); return; }
+        safe->app.setMtcInOffsetMs (ms);
+        safe->app.setNotice ("MIDI timecode offset: " + juce::String (ms, 2) + " ms");
+    }), true);
+}
+
+void MainComponent::measureMtcOffset (int inputChannel)
+{
+    if (app.project.ltcInput != AudioEngine::kLtcFromMidi) return;
+    const juce::String inName = "input " + juce::String (inputChannel + 1);
+    app.engine.setLtcCompareInput (inputChannel);
+    auto* aw = new juce::AlertWindow ("Measuring the MIDI timecode offset",
+                                      "Listening for 8 seconds to the MIDI timecode and to the LTC on " + inName + ".\n\nBoth must carry the same timecode, running, for all of that time.",
+                                      juce::MessageBoxIconType::NoIcon, place::anchor());
+    aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::Component::SafePointer<juce::AlertWindow> box (aw);
+    aw->enterModalState (true, juce::ModalCallbackFunction::create ([safe, inName] (int res)
+    {
+        if (safe == nullptr) return;
+        const auto r = safe->app.engine.ltcCompareResult();
+        safe->app.engine.setLtcCompareInput (-1);
+        if (res != 2) return;                                                       // (cancelled)
+        const double was = safe->app.mtcInOffsetMs(), by = 1000.0 * r.mean, now = was + by, spread = 1000.0 * r.spread;
+        juce::Logger::writeToLog ("MIDI timecode in, measured against the LTC on " + inName + ": " + juce::String (r.frames) + " frames, the LTC made from MIDI "
+                                  + juce::String (by, 3) + " ms behind (below 0: ahead), steady to " + juce::String (spread, 3) + " ms, with the offset at " + juce::String (was, 2) + " ms");
+        auto say = [&] (const juce::String& text)
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon, "MIDI timecode offset", text, "OK", place::anchor());
+        };
+        if (r.frames < 50)
+        {
+            say ("Nothing could be compared: " + juce::String (r.frames == 0 ? "no LTC was read on " + inName + ", or no MIDI timecode was arriving, or the two were not the same timecode"
+                                                                               : "only " + juce::String (r.frames) + " frames of LTC were read on " + inName + " (it should be about 200)")
+                 + ".\n\nThe offset was left at " + juce::String (was, 1) + " ms.");
+            return;
+        }
+        if (std::abs (now) > 100.0)
+        {
+            say ("The LTC made from the MIDI timecode and the LTC on " + inName + " are " + juce::String (std::abs (by), 0) + " ms apart. That is more than a network's delay: "
+                 "they do not look like the same timecode from the same source.\n\nThe offset was left at " + juce::String (was, 1) + " ms.");
+            return;
+        }
+        juce::String text = "Over " + juce::String (r.frames) + " frames, the LTC made from the MIDI timecode was "
+                            + (std::abs (by) < 0.05 ? juce::String ("level with") : juce::String (std::abs (by), 1) + (by > 0.0 ? " ms behind" : " ms ahead of"))
+                            + " the LTC on " + inName + " (steady to within " + juce::String (juce::jmax (0.1, 2.0 * spread), 1) + " ms).\n\n"
+                            + "The offset is " + juce::String (was, 1) + " ms now. At " + juce::String (now, 1) + " ms the two agree.";
+        if (spread > 2.0) text += "\n\nThe two did not stay a steady distance apart, so this figure is rough: measure again, and if it is the same again, the network is the cause.";
+        auto* ask = new juce::AlertWindow ("MIDI timecode offset", text, juce::MessageBoxIconType::NoIcon, place::anchor());
+        ask->addButton ("Set the offset to " + juce::String (now, 1) + " ms", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        ask->addButton ("Leave it at " + juce::String (was, 1) + " ms", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        ask->enterModalState (true, juce::ModalCallbackFunction::create ([safe, now] (int res2)
+        {
+            if (res2 != 1 || safe == nullptr) return;
+            safe->app.setMtcInOffsetMs (now);
+            safe->app.setNotice ("MIDI timecode offset: " + juce::String (now, 1) + " ms");
+        }), true);
+    }), true);
+    juce::Timer::callAfterDelay (8000, [box] { if (box != nullptr && box->isCurrentlyModal()) box->exitModalState (2); });
 }
 
 static bool parseTimecodeText (const juce::String& text, double fps, double& seconds)
@@ -1481,11 +1874,20 @@ void MainComponent::showLtcOutMenu()
 {
     juce::PopupMenu m;
     m.addSectionHeader ("LTC output");
-    m.addItem (1, "Send LTC", app.project.ltcOutput >= 0, app.project.ltcOutOn);
+    m.addItem (1, "Send LTC", app.project.ltcOutput >= 0 || app.project.ltcOutPort.isNotEmpty(), app.project.ltcOutOn);
     juce::PopupMenu outs;
     outs.addItem (50, "None", true, app.project.ltcOutput < 0);
     for (int i = 0; i < (int) app.project.outputs.size(); ++i) outs.addItem (200 + i, "Output " + juce::String (i + 1) + "  -  " + app.project.outputLabel (i), true, app.project.ltcOutput == i);
     m.addSubMenu ("Output channel (route it in Aneman to the Hapi TC output)", outs);
+    // 3.56.0: and/or as MIDI timecode on a MIDI port (a Hapi's or Horus's LTC_out, through rtpMIDI, which plays it out as LTC)
+    juce::PopupMenu mo;
+    auto ports = AudioEngine::midiOutputNames();
+    if (app.project.ltcOutPort.isNotEmpty() && ! ports.contains (app.project.ltcOutPort)) ports.add (app.project.ltcOutPort);
+    mo.addItem (60, "None", true, app.project.ltcOutPort.isEmpty());
+    for (int i = 0; i < ports.size(); ++i) mo.addItem (400 + i, ports[i], true, app.project.ltcOutPort == ports[i]);
+    mo.addSeparator();
+    mo.addItem (61, "MIDI timecode has no codes for 23.976 and 29.97 non-drop: they go as 24 and 30 (the frames come at the right speed)", false);
+    m.addSubMenu ("MIDI timecode (MTC) port", mo);
     juce::PopupMenu fm;
     for (int c : { 1, 0, 3, 2, 4, 5 }) fm.addItem (10 + c, LtcGenerator::formatName (c) + (c == 2 ? "  (drop-frame)" : ""), true, app.project.ltcOutFormat == c);
     m.addSubMenu ("Frame rate", fm);
@@ -1497,19 +1899,21 @@ void MainComponent::showLtcOutMenu()
     m.addSubMenu ("Starts at", sm);
     m.addItem (3, "Restart now", app.project.ltcOutOn);
     juce::Component::SafePointer<MainComponent> safe (this);
-    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&ltcOutLamp).withMinimumWidth (260), [safe] (int r)
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&ltcOutLamp).withMinimumWidth (260), [safe, ports] (int r)
     {
         if (safe == nullptr || r == 0) return;
         auto& a = safe->app; auto& p = a.project;
         if (r == 1) p.ltcOutOn = ! p.ltcOutOn;
-        else if (r == 50) { p.ltcOutput = -1; p.ltcOutOn = false; }
+        else if (r == 50) { p.ltcOutput = -1; p.ltcOutOn = p.ltcOutOn && p.ltcOutPort.isNotEmpty(); }
+        else if (r == 60) { p.ltcOutPort = {}; p.ltcOutOn = p.ltcOutOn && p.ltcOutput >= 0; }
+        else if (r >= 400 && r - 400 < ports.size()) { p.ltcOutPort = ports[r - 400]; p.ltcOutOn = true; }
         else if (r >= 200) { p.ltcOutput = r - 200; p.ltcOutOn = true; }
         else if (r >= 10 && r < 20) p.ltcOutFormat = r - 10;
         else if (r == 20) p.ltcOutStartMode = 0;
         else if (r == 21 || r == 22) { p.ltcOutStartMode = 1; p.ltcOutStartSeconds = r == 21 ? 0.0 : 3600.0; }
         else if (r == 23)
         {
-            auto* aw = new juce::AlertWindow ("LTC start time", "Type the timecode the LTC starts at (hours:minutes:seconds:frames):", juce::MessageBoxIconType::NoIcon);
+            auto* aw = new juce::AlertWindow ("LTC start time", "Type the timecode the LTC starts at (hours:minutes:seconds:frames):", juce::MessageBoxIconType::NoIcon, place::anchor());
             aw->addTextEditor ("tc", "01:00:00:00", "Start");
             aw->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
             aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));

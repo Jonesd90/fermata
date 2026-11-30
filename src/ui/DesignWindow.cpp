@@ -135,7 +135,7 @@ void DesignComponent::buildIoPage()
                     }, {}, {}, {} });
 
     ioPage.addAndMakeVisible (ioPage.ins); ioPage.addAndMakeVisible (ioPage.outs);
-    ioPage.note.setText ("These lists always match the audio driver chosen in Audio settings (every channel the driver offers is opened). "
+    ioPage.note.setText ("These lists always match the audio driver chosen in Project > Audio settings (every channel the driver offers is opened). "
                          "Give the channels names here (a mono track on an input takes its name, and that name is shown at the top of its mixer strip); tracks pick their inputs on the Tracks tab, in the main window or at the top of each mixer strip.", juce::dontSendNotification);
     ioPage.note.setJustificationType (juce::Justification::topLeft);
     ioPage.addAndMakeVisible (ioPage.note);
@@ -231,35 +231,53 @@ void DesignComponent::buildTracksPage()
         p.moveTrack (row, to);
         tracksPage.grid.selectRow (to);
     };
-    auto remove = [this, &p] (int row)
+    // 3.86.0 (asked for on 30 November 2026: "delete multiple audio files at once by shift clicking them or ctrl clicking them in the usual way ... and
+    // then press the delete button and it confirms to delete however many tracks are selected"): any number of rows at once, asked once for all
+    auto removeRows = [this, &p] (std::vector<int> rows)
     {
-        if (row < 0 || row >= (int) p.tracks.size()) return;
+        std::vector<juce::Uuid> ids; juce::StringArray names;
+        for (int row : rows) if (juce::isPositiveAndBelow (row, (int) p.tracks.size())) { ids.push_back (p.tracks[(size_t) row].id); names.add (p.tracks[(size_t) row].name); }
+        if (ids.empty()) return;
         if (locked()) { showError ("Recording", "The project design is locked while recording."); return; }
-        const auto id = p.tracks[(size_t) row].id;
-        confirmAsync ("Delete track", "Delete the track '" + p.tracks[(size_t) row].name + "'?\n\nFiles already recorded stay on the disk; only the track is removed from the project.", "Delete",
-                      [this, &p, id]
+        const int n = (int) ids.size();
+        juce::String list;
+        for (int i = 0; i < names.size() && i < 12; ++i) list << "\n    " << names[i];
+        if (names.size() > 12) list << "\n    ... and " << (names.size() - 12) << " more";
+        const auto title = n == 1 ? juce::String ("Delete track") : "Delete " + juce::String (n) + " tracks";
+        const auto question = n == 1 ? "Delete the track '" + names[0] + "'?" : "Delete these " + juce::String (n) + " tracks?" + list;
+        confirmAsync (title, question + "\n\nFiles already recorded stay on the disk; only the " + (n == 1 ? "track is" : "tracks are") + " removed from the project.",
+                      n == 1 ? juce::String ("Delete") : "Delete " + juce::String (n) + " tracks",
+                      [this, &p, ids]
                       {
-                          for (size_t i = 0; i < p.tracks.size(); ++i) if (p.tracks[i].id == id) { p.removeTrack ((int) i); break; }
+                          for (auto& id : ids)
+                              for (size_t i = 0; i < p.tracks.size(); ++i) if (p.tracks[i].id == id) { p.removeTrack ((int) i); break; }
+                          tracksPage.grid.refresh();
+                          tracksPage.grid.deselectAll();
                           refreshAll();
                       });
     };
+    auto remove = [removeRows] (int row) { removeRows ({ row }); };
     tracksPage.addButton ("Move up",   [this, move] { move (tracksPage.grid.getSelectedRow(), -1); });
     tracksPage.addButton ("Move down", [this, move] { move (tracksPage.grid.getSelectedRow(), 1); });
-    tracksPage.addButton ("Delete selected", [this, remove] { remove (tracksPage.grid.getSelectedRow()); });
+    tracksPage.addButton ("Delete selected", [this, removeRows] { removeRows (tracksPage.grid.getSelectedRows()); });
     g.addColumn ({ "", 52, GridEditor::Type::Button, [] (int) { return juce::String ("Up"); },   [move] (int r, const juce::String&) { move (r, -1); }, {}, {} });
     g.addColumn ({ "", 60, GridEditor::Type::Button, [] (int) { return juce::String ("Down"); }, [move] (int r, const juce::String&) { move (r, 1); }, {}, {} });
     g.addColumn ({ "", 80, GridEditor::Type::Button, [] (int) { return juce::String ("Delete"); }, [remove] (int r, const juce::String&) { remove (r); }, {}, {} });
+    g.setMultipleSelection (true);
     g.onDeleteKey = remove;
-    g.addContextItems = [move, remove, &p] (int row, juce::PopupMenu& m)
+    g.onDeleteRows = removeRows;
+    g.addContextItems = [this, move, remove, removeRows, &p] (int row, juce::PopupMenu& m)
     {
         if (! juce::isPositiveAndBelow (row, (int) p.tracks.size())) return;
+        const auto sel = tracksPage.grid.getSelectedRows();
         m.addItem ("Move up",   row > 0, false, [move, row] { move (row, -1); });
         m.addItem ("Move down", row + 1 < (int) p.tracks.size(), false, [move, row] { move (row, 1); });
         m.addSeparator();
-        m.addItem ("Delete track '" + p.tracks[(size_t) row].name + "'", [remove, row] { remove (row); });
+        if (sel.size() > 1) m.addItem ("Delete the " + juce::String ((int) sel.size()) + " selected tracks", [removeRows, sel] { removeRows (sel); });
+        else m.addItem ("Delete track '" + p.tracks[(size_t) row].name + "'", [remove, row] { remove (row); });
     };
     tracksPage.note.setText ("Pick the input (or inputs) of each track here. Choosing a stereo track's first input fills in the next one too - change the second if you need to. "
-                             "Click a row to select it; the Delete button on the row (or the Delete key, or right-click) removes it. Each armed track creates its own file: 005 - Take - violin.wav", juce::dontSendNotification);
+                             "Click a row to select it - Ctrl+click to add more, Shift+click for a run of them; Delete selected (or the Delete key, or right-click) removes them all after one question, and the Delete button on a row removes that one. Each armed track creates its own file: 005 - Take - violin.wav", juce::dontSendNotification);
     tracksPage.note.setJustificationType (juce::Justification::topLeft);
 }
 
@@ -276,6 +294,20 @@ void DesignComponent::buildBusPage (Page& page, bool external)
                    [&p, globalIndex] (int r) { const int i = globalIndex (r); return i >= 0 ? p.buses[(size_t) i].name : juce::String(); },
                    [this, &p, globalIndex] (int r, const juce::String& v) { const int i = globalIndex (r); if (i >= 0 && ! locked()) { p.buses[(size_t) i].name = v; p.structureChanged(); } }, {}, {} });
 
+    {   // 3.39.0: the bus's channel format - stereo, or a surround format (the monitor formats, + headphones, only for an Ext Bus)
+        juce::StringArray names;
+        for (auto f : surround::offered (external)) names.add (surround::name (f));
+        g.addColumn ({ "Format", 150, GridEditor::Type::Combo,
+                       [&p, globalIndex] (int r) { const int i = globalIndex (r); return i >= 0 ? surround::name (p.buses[(size_t) i].format) : juce::String(); },
+                       [this, &p, globalIndex, external] (int r, const juce::String& v)
+                       {
+                           const int i = globalIndex (r);
+                           if (i < 0) return;
+                           if (locked()) { refreshAll(); return; }
+                           for (auto f : surround::offered (external))
+                               if (surround::name (f) == v) { p.setBusFormat (p.buses[(size_t) i].id, f); break; }
+                       }, names, {} });
+    }
     page.addButton ("Add " + kind.toLowerCase(), [this, &p, &page, external, kind]
     {
         if (locked()) return;
@@ -283,11 +315,12 @@ void DesignComponent::buildBusPage (Page& page, bool external)
         page.grid.refresh();                                          // shows at the end of the list, in the order added
         page.grid.selectRow ((int) p.busIndices (external).size() - 1);
     });
-    auto move = [this, &p, &page, globalIndex] (int r, int delta)
+    auto move = [this, &p, &page, globalIndex, external] (int r, int delta)
     {
         if (locked() || r < 0) return;
         const int i = globalIndex (r);
         if (i < 0) return;
+        if (! juce::isPositiveAndBelow (r + delta, (int) p.busIndices (external).size())) return;     // (3.46.1: Up on the first row / Down on the last used to take the selection away)
         p.moveBus (i, delta);
         page.grid.selectRow (r + delta);
     };
@@ -323,9 +356,13 @@ void DesignComponent::buildBusPage (Page& page, bool external)
     };
     page.note.setText (external
         ? "An Ext Bus can be fed by any audio track or Int Bus (dials at the top of their mixer strips) and MUST go to driver outputs - pick the pair "
-          "on the bus's own strip in each mixer - or nowhere at all. Ext buses are the only way out to the audio driver (there is no Main output). Listed in the order you added them; use Up / Down to rearrange."
+          "on the bus's own strip in each mixer - or nowhere at all. Ext buses are the only way out to the audio driver (there is no Main output). Listed in the order you added them; use Up / Down to rearrange.\n"
+          "Format: stereo, or a surround format (5.1 to 9.1.6) - a surround Ext Bus goes to one driver output per speaker. The two '+ headphones' formats are for the Ext Bus that carries the "
+          "Dolby Atmos Composer: its speakers, then a headphone pair. A surround Ext Bus is never a main output."
         : "An Int Bus is fed by dials on audio tracks and other Int Buses. It can go on to audio tracks, other Int Buses or Ext Buses (its own dials), "
-          "Listed in the order you added them; use Up / Down to rearrange, Delete to remove.", juce::dontSendNotification);
+          "Listed in the order you added them; use Up / Down to rearrange, Delete to remove.\n"
+          "Format: stereo, or a surround format (5.1, 7.1, 7.1.2, 5.1.4, 7.1.4, 9.1.4, 9.1.6) - a surround reverb's bus, say. A mono or stereo channel sent to a surround bus is placed "
+          "by the send's panner (click the send dial).", juce::dontSendNotification);
     page.note.setJustificationType (juce::Justification::topLeft);
 }
 
@@ -404,7 +441,7 @@ void DesignComponent::buildMixersPage()
                           refreshAll();
                       });
     };
-    auto open = [this, &p] (int r) { if (r >= 0 && app.showMixer) app.showMixer (p.mixers[(size_t) r]->id); };
+    auto open = [this, &p] (int r) { if (juce::isPositiveAndBelow (r, (int) p.mixers.size()) && app.showMixer) app.showMixer (p.mixers[(size_t) r]->id); };   // (3.46.1: the row is checked - the list can have got shorter while the menu was up)
     g.addColumn ({ "", 80, GridEditor::Type::Button, [] (int) { return juce::String ("Delete"); }, [remove] (int r, const juce::String&) { remove (r); }, {}, {} });
     g.onDeleteKey = remove;
     mixersPage.addButton ("Delete selected", [this, remove] { remove (mixersPage.grid.getSelectedRow()); });
@@ -416,7 +453,7 @@ void DesignComponent::buildMixersPage()
         m.addItem ("Delete mixer", row > 0, false, [remove, row] { remove (row); });
     };
     mixersPage.note.setText ("Each mixer is completely independent: its own solos, mutes, levels, sends and plug-ins, and its own Ext buses with their own driver outputs "
-                             "- so different listeners can hear different mixes. The first mixer is the processing mixer and cannot be deleted; the next ones are cue mixers. Every Edit also gets a mixer of its own (listed last): the Edit always plays through it, and the Mastering window bounces each piece through its own.", juce::dontSendNotification);
+                             "- so different listeners can hear different mixes. The first mixer is the processing mixer and cannot be deleted; the next ones are cue mixers. Every Edit also gets a mixer of its own (listed last): the Edit always plays through it, and the Exports window bounces each piece through its own.", juce::dontSendNotification);
     mixersPage.note.setJustificationType (juce::Justification::topLeft);
 }
 } // namespace td

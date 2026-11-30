@@ -1,11 +1,15 @@
 #include "AppContext.h"
 #include "../core/FileSync.h"
+#include "../core/EditVersions.h"
 #include "../core/Ravenna.h"
 #include "TakeDisplay.h"
 #include "TalkbackGlow.h"
 #include "BusyWindow.h"
+#include "Video.h"
 #include "TimeReadout.h"
 #include "ProjectRateDialog.h"
+#include "FixTools.h"
+#include "KeyMap.h"
 
 namespace td
 {
@@ -13,6 +17,17 @@ AppContext::AppContext()
 {
     waveColors.folder = [this] { return project.projectFolder().getChildFile ("Waveforms"); };
     waveColors.onReady = [this] { if (waveColour) project.sendChangeMessage(); };          // a file's colours are ready: draw them
+    // 3.58.0: several files at once (a take window of an orchestral session asks for hundreds), leaving two cores free; none while recording
+    waveColors.setWorkers (juce::SystemStats::getNumCpus() - 2);
+    // (3.67.0: or is being finished on the disk - takesBusy, kept by the watcher below: a file is not read in the moment between Stop and its header)
+    waveColors.holdOff = [this] { return engine.isRecording() || takesBusy.load (std::memory_order_acquire); };
+    liveColours.onFileColoured = [this] (const juce::File& f, std::shared_ptr<WaveColorData> d) { waveColors.put (f, std::move (d)); };     // 3.59.0
+    tuningStore.holdOff = [this] { return engine.isRecording() || takesBusy.load (std::memory_order_acquire); };      // 3.63.0: the tuning line - no take files read while a take records (3.67.0: or is finished)
+    liveTuning.onTakeDone = [this] (const juce::Uuid& id, std::shared_ptr<const tuning::Line> l, const juce::String& key)
+    {
+        tuningStore.put (id, std::move (l), key);                                   // (a take measured while it recorded: kept, not measured again)
+        project.sendChangeMessage();
+    };
     remoteCrKey.holdMs = 1000;                     // the remote Talk key: under 1 second latches, longer is momentary
     project.newStripsToMain = true;
     juce::PropertiesFile::Options o;
@@ -45,6 +60,27 @@ AppContext::AppContext()
     timereadout::shared().addChangeListener (this);
     project.structure.addChangeListener (this);
     devices.addChangeListener (this);
+    // 3.31.0: fermata never changes the audio device by itself (DeviceGuard.h)
+    deviceGuard = std::make_unique<DeviceGuard> (devices);
+    {
+        auto& h = deviceGuard->hooks;
+        h.recording = [this] { return engine.isRecording(); };
+        h.playing = [this] { return engine.isPlaying(); };
+        h.stopPlayback = [this] { stopPlayback(); };
+        h.afterChange = [this] { applyAudioSettings(); matchEngineRate(); };
+        h.openAudioSettings = [this] { if (showAudioSettings) showAudioSettings(); };
+        h.savedSetup = [this] { return std::unique_ptr<juce::XmlElement> (props.getUserSettings()->getXmlValue ("audioDevice")); };
+        h.projectRate = [this] { return project.audioRate(); };
+        h.notice = [this] (const juce::String& t) { setNotice (t); };
+        h.ask = [] (const juce::String& title, const juce::String& message, const juce::StringArray& buttons, std::function<void (int)> answer)
+        {
+            // (the first button is also Escape and the window's close: it is always the one that changes nothing)
+            auto* aw = new juce::AlertWindow (title, message, juce::MessageBoxIconType::QuestionIcon, place::anchor());
+            for (int i = 0; i < buttons.size(); ++i)
+                aw->addButton (buttons[i], i + 1, i == 0 ? juce::KeyPress (juce::KeyPress::escapeKey) : juce::KeyPress());
+            aw->enterModalState (true, juce::ModalCallbackFunction::create ([answer] (int r) { if (answer) answer (juce::jmax (0, r - 1)); }), true);
+        };
+    }
     startTimer (4000);
     project.onNewWindow = [this] { juce::MessageManager::callAsync ([this] { if (saveHold == 0 && project.dirty.load() && project.projectFile != juce::File() && ! engine.isRecording()) saveNow (true); }); };      // a new edit / take window / mixer gets its file at once
     watcher.fn = [this]
@@ -53,35 +89,26 @@ AppContext::AppContext()
         if (engine.playbackFinished()) stopPlayback (true);                  // tidy up when a play-through reaches its end
         else if (! engine.isPlaying() && playInfo.kind != PlayInfo::Kind::None) stopPlayback (true);     // the engine stopped on its own (the device restarted: AudioEngine::prepare): the windows are told the same way (3.1.5)
         engine.servicePreRoll();                                             // Pre-Rec's memory, made in the background, goes in place
-        if (const auto done = engine.reapFinishedTakes(); ! done.empty())     // a stopped take's files are finished on the disk: draw their real waveforms
-        {
-            forgetWaveforms (done);
-            for (auto& [wid, gid] : engine.takeFinishFailures())              // 3.27.1: a file that refused the end of the take while it was finished: the take is marked cut short, and the person told
-                if (auto* w = project.findTakeWindow (wid))
-                    if (auto* g = w->findGroup (gid))
-                    {
-                        g->writeFailed = true; project.markDirty();
-                        const auto text = "FILE STOPPED TAKING DATA while " + w->labelFor (*g) + " " + juce::String (g->number) + " was finished: the end of a track is missing (the drive is full, or has gone).";
-                        if (recordMonitor.events.size() >= RecordMonitor::kMaxEvents) recordMonitor.events.erase (recordMonitor.events.begin());
-                        recordMonitor.events.push_back ({ juce::Time::getCurrentTime().formatted ("%H:%M:%S"), text, true });
-                        recordMonitor.writeFailed = true;
-                        setNotice (text);
-                        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Recording", text);
-                    }
-            project.sendChangeMessage();
-        }
+        takeInFinishedTakes (true);                                          // a stopped take's files are finished on the disk: draw their real waveforms
+        // 3.67.0: for the background readers of take files (the tuning line's, the waveform colours'): true from the first look while a take
+        // records until its files have been finished and taken in. They held off only while it recorded, and so could open a take's files in
+        // the moment after Stop, before the last of the sound and the header were written.
+        takesBusy.store (engine.isRecording() || engine.anyFinishing(), std::memory_order_release);
         if (++alignTicks % 3 == 0 && ! engine.isPlaying() && ! engine.isRecording())   // idle: the live inputs are aligned for the piece being worked on
             setAlignOwner (currentAlignOwner());
-        if (engine.isPlaying() && ! discAlign.empty() && playInfo.kind == PlayInfo::Kind::Other && playInfo.id == discToken)
-        {                                                                    // a disc through the mixers: each piece with its own spot delays, switched in the pause before it
-            const double pos = playInfo.startSeconds + playedSeconds();
-            for (auto& d : discAlign) if (pos < d.end) { setAlignOwner (d.owner); break; }
-        }
     };
     watcher.startTimer (100);
     liveAutoTicker.fn = [this] { followAutomation(); };
     liveAutoTicker.startTimer (50);
-    loadTicker.fn = [this] { tickLoad(); matchEngineRate(); };
+    loadTicker.fn = [this] { tickLoad(); matchEngineRate(); tellPluginsTheirChannels(); };
+    // 3.53.0: the plug-in windows' Bypass key works on the slot the plug-in sits in
+    plugins.slotOf = [this] (InsertProcessor* p) -> InsertSlot*
+    {
+        InsertSlot* found = nullptr;
+        if (p != nullptr) forEachInsertSlot ([&] (InsertSlot& s, const juce::String&, const MixerState&, juce::uint32) { if (s.getProcessorUnsafe() == p) found = &s; return found != nullptr; });
+        return found;
+    };
+    plugins.slotChanged = [this] { project.markDirty(); engine.checkLatency(); };
     loadTicker.startTimer (1000);
     undoTicker.fn = [this] { if (undoHold <= 0) { BusyLabel busy ("making an undo step"); anchorEdits(); project.undoTick (engine.isRecording()); } };
     undoTicker.startTimer (250);
@@ -89,6 +116,8 @@ AppContext::AppContext()
     {
         inPeaks.resize (project.inputs.size());   outPeaks.resize (project.outputs.size());
         for (size_t i = 0; i < inPeaks.size(); ++i)  inPeaks[i]  = engine.takeInputPeak ((int) i);     // reading resets, so it is done once, here
+        inHeld.resize (inPeaks.size(), 0.0f);
+        for (size_t i = 0; i < inPeaks.size(); ++i)  inHeld[i]  = juce::jmax (inHeld[i], inPeaks[i]);  // (3.70.0: the peak held until reset - the headroom)
         for (size_t i = 0; i < outPeaks.size(); ++i) outPeaks[i] = engine.takeOutputPeak ((int) i);
         peakListeners.call ([] (PeakListener& l) { l.peaksUpdated(); });
     };
@@ -117,6 +146,10 @@ AppContext::AppContext()
         playheadFollows = st->getBoolValue ("playheadFollows", true);
         waveCompress = juce::jlimit (0, 3, st->getIntValue ("waveCompress", 0));                          // 3.27.0
         waveCompressLast = juce::jlimit (1, 3, st->getIntValue ("waveCompressLast", 2));
+        waveKnock = juce::jlimit (0, 3, st->getIntValue ("waveKnock", 0));                                 // 3.61.0
+        knockweight::level().store (waveKnock);
+        tuningShow = st->getBoolValue ("tuningShow", false);                                               // 3.63.0
+        engine.setLiveFeeds (waveColour || tuningShow);
         trimWaveZoom = juce::jlimit (0.25f, 40.0f, (float) st->getDoubleValue ("trimWaveZoom", 1.0));
         trimSlipLeft = st->getBoolValue ("trimSlipLeft", true);
         trimSlipRight = st->getBoolValue ("trimSlipRight", true);
@@ -133,6 +166,9 @@ AppContext::AppContext()
 
 AppContext::~AppContext()
 {
+    liveColours.stop();                              // 3.59.0: the colours of a take being recorded (its thread)
+    liveTuning.stop(); tuningStore.stop();           // 3.63.0: the tuning line's threads
+    video::shutdown();                                // 3.68.0: the video lane's small pictures' thread
     waveColors.stop();                               // 3.18.2: first - a colouring job still queued would ask the project for its folder after the project has gone
     project.settleBackgroundSaves = nullptr;
     *saverAlive = false;                             // (what it finishes from here on is not taken in: the program is closing, and shutdown() saved)
@@ -150,6 +186,58 @@ AppContext::~AppContext()
     project.structure.removeChangeListener (this);
     devices.removeChangeListener (this);
     closing::step ("timers and listeners stopped");
+}
+
+void AppContext::takeInFinishedTakes (bool tellPerson)
+{
+    const auto done = engine.reapFinishedTakes();
+    if (done.empty()) return;
+    forgetWaveforms (done);
+    liveColours.handOver (done);                                         // 3.59.0: the colours worked out while they recorded are theirs (after the forget above)
+    for (auto& [wid, gid] : engine.takeFinishFailures())              // 3.27.1: a file that refused the end of the take while it was finished: the take is marked cut short, and the person told
+        if (auto* w = project.findTakeWindow (wid))
+            if (auto* g = w->findGroup (gid))
+            {
+                g->writeFailed = true; project.markDirty();
+                const auto text = "FILE STOPPED TAKING DATA while " + w->labelFor (*g) + " " + juce::String (g->number) + " was finished: the end of a track is missing (the drive is full, or has gone).";
+                if (recordMonitor.events.size() >= RecordMonitor::kMaxEvents) recordMonitor.events.erase (recordMonitor.events.begin());
+                recordMonitor.events.push_back ({ juce::Time::getCurrentTime().formatted ("%H:%M:%S"), text, true });
+                recordMonitor.writeFailed = true;
+                if (! tellPerson) { juce::Logger::writeToLog ("Recording: " + text); continue; }      // (closing: no box can be shown - the take is marked, and it is in the log)
+                setNotice (text);
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Recording", text, {}, place::anchor());
+            }
+    project.sendChangeMessage();
+}
+
+void AppContext::finishTakesBeforeClosing()
+{
+    // 3.46.1: a take stopped a moment before closing (or by it) is finished on the disk HERE - what is still in its files' buffers, then their headers,
+    // then the last of the second drive's copies. The engine waits for these itself when it is deleted (up to a minute for a drive that is behind), but
+    // that comes after the closing safety net has started, and the safety net ends the program 15 s later whatever is still being written: the end of
+    // the take could be cut off though it was in memory. So it is waited for before the safety net starts, with the same limits. The main thread means
+    // to wait here, and tells the stall watch so (it is not a freeze).
+    if (engine.anyFinishing() || engine.backupCopiesGoing() > 0)
+    {
+        BusyLabel busy ("finishing the last take's files before closing");
+        const auto t0 = juce::Time::getMillisecondCounter();
+        auto elapsed = [t0] { return (int) (juce::Time::getMillisecondCounter() - t0); };
+        auto beat = [this] { if (stallWatch != nullptr) stallWatch->touch(); };
+        bool filesDone = false;
+        while (elapsed() < 60000)
+        {
+            const int before = elapsed();
+            if (engine.waitForFinishedTakes (40)) { filesDone = true; break; }
+            beat();
+            if (elapsed() - before < 20) break;                              // (it came straight back: the finisher thread is not running, so nothing more will be finished)
+        }
+        const int filesMs = elapsed();
+        while (engine.backupCopiesGoing() > 0 && elapsed() - filesMs < 10000) { juce::Thread::sleep (20); beat(); }
+        juce::Logger::writeToLog ("Closing: the last take's files " + juce::String (filesDone ? "were finished" : "were NOT finished") + " after " + juce::String (filesMs) + " ms"
+                                  + (engine.backupCopiesGoing() > 0 ? "; " + juce::String (engine.backupCopiesGoing()) + " copies on the second drive were still being written"
+                                                                    : juce::String ("; the second drive's copies are complete (or there is no second drive)")));
+    }
+    takeInFinishedTakes (false);                                             // (a file that refused the end of the take: the take is marked cut short before the last save)
 }
 
 void AppContext::setCrMicInput (int i, bool on)
@@ -173,10 +261,28 @@ void AppContext::setTbPair (int first, bool on)
 
 void AppContext::applyLtc (bool restartOutput)
 {
+    // 3.56.0: the MIDI timecode ports (a port that is not there now - rtpMIDI not running yet - is tried again each time this runs; the lamps say)
+    engine.setLtcMidiInput (project.ltcInput == AudioEngine::kLtcFromMidi ? project.ltcInPort : juce::String());
+    engine.setLtcMidiOutput (project.ltcOutPort);
+    engine.setLtcMidiInOffset (0.001 * mtcInOffsetMs());         // (3.67.0)
     engine.setLtcInput (project.ltcInput);
     const auto now = juce::Time::getCurrentTime();
     const double tod = now.getHours() * 3600.0 + now.getMinutes() * 60.0 + now.getSeconds() + now.getMilliseconds() / 1000.0;
     engine.setLtcOutput (project.ltcOutput, project.ltcOutOn, project.ltcOutFormat, project.ltcOutStartMode == 0 ? tod : project.ltcOutStartSeconds, restartOutput);
+}
+
+double AppContext::mtcInOffsetMs()
+{
+    auto* st = props.getUserSettings();
+    return st != nullptr ? juce::jlimit (-500.0, 500.0, st->getDoubleValue ("mtcInOffsetMs", 0.0)) : 0.0;
+}
+
+void AppContext::setMtcInOffsetMs (double ms)
+{
+    ms = juce::jlimit (-500.0, 500.0, ms);
+    if (auto* st = props.getUserSettings()) { st->setValue ("mtcInOffsetMs", ms); props.saveIfNeeded(); }
+    engine.setLtcMidiInOffset (0.001 * ms);
+    juce::Logger::writeToLog ("MIDI timecode in: the offset is now " + juce::String (ms, 2) + " ms");
 }
 
 TrackDef* AppContext::ltcTrack()
@@ -195,7 +301,8 @@ void AppContext::setLtcInput (int ch)
         nt.isLtc = true; nt.colour = 0xff8a8f98; nt.setArmed (true);
         t = &nt;
     }
-    if (t != nullptr && ch >= 0) { project.assignInputsFrom (*t, ch); }
+    if (t != nullptr && ch == AudioEngine::kLtcFromMidi) { t->inputs.fill (-1); t->inputs[0] = ch; }      // (3.56.0: the LTC made from MIDI timecode)
+    else if (t != nullptr && ch >= 0) { project.assignInputsFrom (*t, ch); }
     else if (t != nullptr) t->inputs.fill (-1);
     applyLtc();
     project.markDirty();
@@ -292,8 +399,8 @@ void AppContext::freeRetiredMixersSoon()
 void AppContext::closeEditorsOfMixer (MixerState& m)
 {
     auto slots = [this] (InsertSlot* sl, int n) { for (int k = 0; k < n; ++k) plugins.closeEditorsFor (sl[k].getProcessorUnsafe()); };
-    for (auto& st : m.stripPool) { slots (st->slots, kNumSlots); for (auto& sd : st->sends.pool) slots (sd->slots, kSendSlots); slots (st->outSend.slots, kSendSlots); }
-    for (auto& b : m.busPool)    { slots (b->slots, kNumSlots);  for (auto& sd : b->sends.pool) slots (sd->slots, kSendSlots); slots (b->outSend.slots, kSendSlots); }
+    for (auto& st : m.stripPool) { slots (st->slots, kChanSlots); for (auto& sd : st->sends.pool) slots (sd->slots, kSendSlots); slots (st->outSend.slots, kSendSlots); }     // (3.40.0: the post-fader slot too)
+    for (auto& b : m.busPool)    { slots (b->slots, kChanSlots); for (auto& sd : b->sends.pool) slots (sd->slots, kSendSlots); slots (b->outSend.slots, kSendSlots); }
 }
 
 MixerState* AppContext::findMixer (const juce::Uuid& id) const
@@ -395,14 +502,36 @@ void AppContext::syncWithDevice()
 {
     auto* dev = devices.getCurrentAudioDevice();
     if (dev == nullptr) return;
-    const auto ins = dev->getInputChannelNames(), outs = dev->getOutputChannelNames();
+    auto ins = dev->getInputChannelNames(), outs = dev->getOutputChannelNames();
 
     // the DAW always uses every channel the driver offers, so input N here is channel N of the driver
     auto setup = devices.getAudioDeviceSetup();
     juce::BigInteger allIn, allOut;
     allIn.setRange (0, ins.size(), true); allOut.setRange (0, outs.size(), true);
-    if (setup.useDefaultInputChannels || setup.useDefaultOutputChannels || setup.inputChannels != allIn || setup.outputChannels != allOut)
+    const bool short_ = setup.useDefaultInputChannels || setup.useDefaultOutputChannels || setup.inputChannels != allIn || setup.outputChannels != allOut;
+    // 3.78.1: ask for them ONCE for this device at this rate. Reported on 28 November 2026 (fermata froze opening a 96 kHz project with the device
+    // at 48 kHz): the Merging driver names 288 channels at 48 kHz and opens only 144 at 96 kHz, but after the change of rate it still NAMED 288 -
+    // so "all of them" was asked for, the device opened again with 144, that change called here again, and so on, 1300 times in four minutes
+    // with the main window never free. When the same request has been made and the driver gave fewer, those are what is used.
+    const auto askKey = dev->getName() + "|" + juce::String (setup.sampleRate, 0) + "|" + juce::String (ins.size()) + "|" + juce::String (outs.size());
+    if (! short_) channelsAskedFor.clear();
+    else if (askKey == channelsAskedFor)
     {
+        const int nIn = dev->getActiveInputChannels().getHighestBit() + 1, nOut = dev->getActiveOutputChannels().getHighestBit() + 1;
+        if (channelsGivenNoted != askKey)
+        {
+            channelsGivenNoted = askKey;
+            juce::Logger::writeToLog ("The driver names " + juce::String (ins.size()) + " inputs and " + juce::String (outs.size()) + " outputs but opened "
+                                      + juce::String (nIn) + " and " + juce::String (nOut) + " at " + juce::String (setup.sampleRate, 0) + " Hz: those are used");
+        }
+        if (nIn > 0 && nIn < ins.size()) ins.removeRange (nIn, ins.size() - nIn);
+        if (nOut > 0 && nOut < outs.size()) outs.removeRange (nOut, outs.size() - nOut);
+        project.syncWithDevice (ins, outs);
+        return;
+    }
+    if (short_)
+    {
+        channelsAskedFor = askKey;
         setup.useDefaultInputChannels = false; setup.useDefaultOutputChannels = false;
         setup.inputChannels = allIn; setup.outputChannels = allOut;
         juce::Logger::writeToLog ("Enabling all " + juce::String (ins.size()) + " inputs and " + juce::String (outs.size()) + " outputs of the driver");
@@ -547,7 +676,7 @@ juce::String AppContext::switchDeviceRate (double rate)
     {
         juce::Logger::writeToLog ("Sample rate: could not switch the device to " + juce::String (rate, 0) + " Hz: " + err);
         showError ("Sample rate", "The audio device could not be switched to " + kHzText (rate) + ": " + err + ".\n\nThe project plays through the rate converter. "
-                                  "To record, set the device to " + kHzText (rate) + " in its own control panel (MADPanel, say) or in Audio settings.");
+                                  "To record, set the device to " + kHzText (rate) + " in its own control panel (MADPanel, say) or in Project > Audio settings.");
         matchEngineRate();
         return err;
     }
@@ -569,21 +698,19 @@ void AppContext::autosaveIfIdle()
     // The automatic save, only when nothing is going on (2.102): every press of Space or Stop must be answered at once, so saving gives way to
     // everything else. Saving less often was the price, and it is a small one: the snapshot takes a few tens of milliseconds and the writing
     // happens on a thread of its own, so a save never holds anything up now - this only keeps even the snapshot out of the way.
-    static const bool trace = juce::SystemStats::getEnvironmentVariable ("FERMATA_LOG_AUTOSAVE", "0") == "1";      // (a development aid: why it waits)
-    auto wait = [] (const char* why) { if (trace) juce::Logger::writeToLog (juce::String ("Automatic save waits: ") + why); };
     if (saveHold > 0) return;                                               // (a preview's files are in the take's file list: not what the project file should say)
     if (! project.dirty.load() || project.projectFile == juce::File()) return;
-    if (engine.isRecording()) return wait ("recording");                                    // never while recording (Record and Stop save at once)
-    if (saver != nullptr && saver->isBusy()) return wait ("the last one is being written");
+    if (engine.isRecording()) return;                                    // never while recording (Record and Stop save at once)
+    if (saver != nullptr && saver->isBusy()) return;
     const auto now = juce::Time::getMillisecondCounter();
     const auto sinceSave = now - lastAutosaveMs;
-    if (engine.isPlaying() && sinceSave < kAutosaveLatestMs) return wait ("playing");      // while it plays, only once 5 minutes have gone by (a long mixing session is never left unsaved)
-    if (sinceSave < kAutosaveGapMs) return wait ("under 30 s since the last save");             // at most every 30 seconds
-    if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown()) return wait ("a mouse button is down");     // not while something is being dragged
+    if (engine.isPlaying() && sinceSave < kAutosaveLatestMs) return;      // while it plays, only once 5 minutes have gone by (a long mixing session is never left unsaved)
+    if (sinceSave < kAutosaveGapMs) return;             // at most every 30 seconds
+    if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown()) return;     // not while something is being dragged
     if (sinceSave < kAutosaveLatestMs)                                      // (after 5 minutes it saves at the next quiet tick, whatever)
     {
-        if (now - lastTransportMs < 3000) return wait ("Play / Stop just now");               // not just after Play / Stop: the next press may be coming
-        if (now - project.undoDirtyAt < 2000) return wait ("a change just now");              // not in the middle of making changes
+        if (now - lastTransportMs < 3000) return;               // not just after Play / Stop: the next press may be coming
+        if (now - project.undoDirtyAt < 2000) return;              // not in the middle of making changes
     }
     saveNow (true);
 }
@@ -599,6 +726,9 @@ void AppContext::tickRecordMonitor()
         m.events.push_back ({ clockNow(), text, bad });
     };
     const bool rec = engine.isRecording();
+    // 3.53.0: Windows is asked to stay awake, with the screen on, for as long as a take records (an ASIO driver does not keep it awake by itself)
+    if (CoreReservation::keepAwake (rec))
+        juce::Logger::writeToLog (rec ? "Recording: Windows is asked not to sleep or switch the screen off until the take stops" : "Recording: Windows may sleep again");
     if (rec && ! m.recording)                                                  // a take has just started: the monitor starts afresh for it
     {
         takeMatch.recordingStarted();                                          // (any take analysis stops: the disk is the recording's)
@@ -607,6 +737,7 @@ void AppContext::tickRecordMonitor()
         for (auto& w : project.takeWindows)
             if (auto* g = w->findGroup (engine.currentTakeId())) { m.windowId = w->id; m.takeId = g->id; m.takeName = w->labelFor (*g) + " " + juce::String (g->number) + " - " + w->name; }
         if (m.takeName.isEmpty()) m.takeName = "Take";
+        project.forgetTakeNotes (m.takeId);                                    // (the takes before this one ended as they should: the project has all of theirs)
         event ("Recording started: " + m.takeName + (engine.getBackupFolder() != juce::File() ? "  (second drive on)" : "  (no second drive)"), false);
     }
     // the main drive: overruns, lost time, a file that stopped taking data
@@ -623,6 +754,61 @@ void AppContext::tickRecordMonitor()
         {
             m.writeFailed = true;
             event ("FILE STOPPED TAKING DATA: " + problem, true);
+        }
+        // 3.53.0: dropouts and device stops, each said here and marked on the take at the place it happened, so it can be listened to afterwards
+        {
+            const double rate = engine.getSampleRate();
+            auto clockAt = [] (double s) { const int mins = (int) (s / 60.0); return juce::String (mins) + ":" + juce::String (s - 60.0 * mins, 1).paddedLeft ('0', 4); };
+            auto markTake = [&] (double seconds, const juce::String& name)
+            {
+                if (m.takeMarks >= RecordMonitor::kMaxTakeMarks) return;
+                if (auto* w = project.findTakeWindow (m.windowId))
+                    if (auto* g = w->findGroup (m.takeId))
+                    {
+                        Marker mk; mk.id = juce::Uuid(); mk.seconds = g->startSeconds + juce::jmax (0.0, seconds);
+                        mk.name = ++m.takeMarks == RecordMonitor::kMaxTakeMarks ? juce::String ("More dropouts: see the Recording monitor") : name;
+                        w->markers.push_back (mk);
+                        project.markDirty();
+                    }
+            };
+            for (auto& ev : engine.takeRecEvents())
+            {
+                const double at = rate > 0.0 ? (double) ev.at / rate : 0.0;
+                if (ev.kind == AudioEngine::RecEvent::lateBlock)
+                {
+                    ++m.dropouts;
+                    event ("LATE BLOCK at " + clockAt (at) + " of the take: the audio thread took longer than a block lasts, so a dropout is likely there (marked on the take)", true);
+                    markTake (at, "Dropout? (late block)");
+                }
+                else if (ev.kind == AudioEngine::RecEvent::gapFilled)
+                {
+                    event ("THE DEVICE WAS STOPPED FOR " + lostText (ev.amount, rate) + " at " + clockAt (at) + " of the take: that time is in the take as silence, so the take is still in real time (marked on the take)", true);
+                    markTake (at, "Device stopped: " + lostText (ev.amount, rate) + " of silence");
+                }
+                else if (ev.kind == AudioEngine::RecEvent::gapNotFilled)
+                {
+                    event ("THE DEVICE WAS STOPPED FOR " + lostText (ev.amount, rate) + " at " + clockAt (at) + " of the take: too long to put in as silence, so that time is MISSING from the take there (marked on the take)", true);
+                    markTake (at, "Device stopped: " + lostText (ev.amount, rate) + " missing here");
+                }
+            }
+            if (auto* dev = devices.getCurrentAudioDevice())
+            {
+                const int x = dev->getXRunCount();                              // (ASIO: the driver's own "overload" reports; -1 or 0 from a driver that reports none)
+                if (m.driverXruns < 0 || x < m.driverXruns) m.driverXruns = x;      // the first look, or the device started again and counts from 0
+                else if (x > m.driverXruns)
+                {
+                    const int n = x - m.driverXruns; m.driverXruns = x; m.dropouts += n;
+                    const double at = juce::jmax (0.0, engine.recordedSeconds() - 0.1);
+                    event ("DRIVER DROPOUT at about " + clockAt (at) + " of the take: the audio driver reported " + (n == 1 ? juce::String ("one") : juce::String (n)) + " (marked on the take)", true);
+                    markTake (at, "Dropout? (driver)");
+                }
+            }
+            // what is written on the take while it records, kept safe every three seconds (when it changed): see Project::saveTakeNotes
+            if (++m.notesTick >= 30)
+            {
+                m.notesTick = 0;
+                if (auto* w = project.findTakeWindow (m.windowId)) if (auto* g = w->findGroup (m.takeId)) project.saveTakeNotes (*w, *g);
+            }
         }
         // the device: stopped, or running but delivering nothing (see MainWindow's status line for the same test)
         const bool down = ! engine.isRunning(), quiet = engine.isRunning() && quietSeconds >= 2;
@@ -647,7 +833,7 @@ void AppContext::tickRecordMonitor()
     if (const auto note = engine.takeDeviceNote(); note.isNotEmpty())
     {
         setNotice (note);
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Recording", note);
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Recording", note, {}, place::anchor());
         event (note, true);
     }
     if (! rec && m.recording)                                                  // the take has stopped: its outcome stays on the lamps until the next one
@@ -657,7 +843,8 @@ void AppContext::tickRecordMonitor()
         double secs = 0.0;
         if (auto* w = project.findTakeWindow (m.windowId)) if (auto* g = w->findGroup (m.takeId); g != nullptr && g->sampleRate > 0.0) secs = (double) g->lengthSamples / g->sampleRate;
         event ("Recording stopped" + (secs > 0.0 ? " after " + juce::String (secs, 1) + " s" : juce::String())
-               + (m.overruns == 0 && ! m.writeFailed && m.deviceStops == 0 && m.copiesBinned == 0 ? ": no problems" : ""), false);
+               + (m.overruns == 0 && ! m.writeFailed && m.deviceStops == 0 && m.copiesBinned == 0 && m.dropouts == 0 ? ": no problems" : "")
+               + (m.dropouts > 0 ? ": " + juce::String (m.dropouts) + (m.dropouts == 1 ? " likely dropout, marked on the take" : " likely dropouts, marked on the take") : juce::String()), false);
     }
 }
 
@@ -719,16 +906,46 @@ AppContext::Lamp AppContext::deviceLamp() const
     Lamp l;
     const auto& m = recordMonitor;
     auto* dev = devices.getCurrentAudioDevice();
-    if (dev == nullptr) { l.level = 2; l.word = "NO DEVICE"; l.detail = "No audio device is open: Audio settings."; return l; }
+    if (dev == nullptr) { l.level = 2; l.word = "NO DEVICE"; l.detail = "No audio device is open: Project > Audio settings."; return l; }
     const juce::String name = dev->getName() + ", " + juce::String (dev->getCurrentSampleRate(), 0) + " Hz, buffer " + juce::String (dev->getCurrentBufferSizeSamples());
     if (! engine.isRunning()) { l.level = 2; l.word = "STOPPED"; l.detail = "The audio device has stopped: no sound is reaching Fermata. " + name; return l; }
     if (quietSeconds >= 2) { l.level = 2; l.word = "NOT DELIVERING"; l.detail = "The device says it is running but has delivered no sound for " + juce::String (quietSeconds) + " s (the driver has stalled?). " + name; return l; }
-    if (m.recording && m.deviceStops > 0) { l.level = 1; l.word = juce::String (m.deviceStops) + (m.deviceStops == 1 ? " RESTART" : " RESTARTS"); l.detail = "The device stopped and started again during this take: the sound while it was down is missing. " + name; return l; }
+    if (m.recording && m.deviceStops > 0) { l.level = 1; l.word = juce::String (m.deviceStops) + (m.deviceStops == 1 ? " RESTART" : " RESTARTS"); l.detail = "The device stopped and started again during this take: a marker on the take shows where, and how long for. " + name; return l; }
+    if (m.dropouts > 0 && (m.recording || m.everRecorded))                     // 3.53.0
+    {
+        l.level = 1; l.word = juce::String (m.dropouts) + (m.dropouts == 1 ? " DROPOUT?" : " DROPOUTS?");
+        l.detail = juce::String (m.recording ? "This take" : "The last take") + " has " + juce::String (m.dropouts) + (m.dropouts == 1 ? " likely dropout" : " likely dropouts")
+                   + " (a late block, or one the driver reported): each is marked on the take. " + name;
+        return l;
+    }
     if (! m.recording && m.everRecorded && m.deviceStops > 0) { l.level = 1; l.word = "RESTARTED"; l.detail = "The device stopped and started again during the last take. " + name; return l; }
     if (engine.isConverting()) { l.level = 1; l.word = "CONVERTING"; l.detail = "Running: " + name + ". " + converterNote(); return l; }      // (3.8.0: it plays, but cannot record)
     l.level = 0; l.word = juce::String (dev->getCurrentSampleRate() / 1000.0, dev->getCurrentSampleRate() == std::floor (dev->getCurrentSampleRate() / 1000.0) * 1000.0 ? 0 : 1) + " KHZ";
     l.detail = "Running: " + name + (lastLoad.late > 0 ? ". " + juce::String (lastLoad.late) + " late blocks in the last second" : juce::String()) + ".";
     return l;
+}
+
+void AppContext::forEachInsertSlot (const std::function<bool (InsertSlot&, const juce::String&, const MixerState&, juce::uint32)>& fn)
+{
+    for (auto& m : project.mixers)
+    {
+        if (m == nullptr) continue;
+        for (auto& s : m->stripPool)
+            if (auto* t = project.findTrack (s->trackId))                    // (a strip whose track is gone stays in the pool: it is nobody's channel)
+                for (auto& slot : s->slots) if (fn (slot, t->name, *m, t->colour)) return;
+        for (auto& b : m->busPool)
+            if (auto* d = project.findBus (b->busId))
+                for (auto& slot : b->slots) if (fn (slot, d->name, *m, d->colour)) return;
+    }
+}
+
+void AppContext::tellPluginsTheirChannels()
+{
+    forEachInsertSlot ([this] (InsertSlot& s, const juce::String& channel, const MixerState& m, juce::uint32 argb)
+    {
+        if (auto* p = s.getProcessorUnsafe()) plugins.setTrackName (p, channel + " - " + m.name, argb);
+        return false;
+    });
 }
 
 void AppContext::tickLoad()
@@ -812,6 +1029,134 @@ void AppContext::setWaveCompress (int strength)
     trimWaveZoomChanged.sendChangeMessage();                              // (and the Trim windows)
 }
 
+void AppContext::setWaveKnock (int weight)
+{
+    waveKnock = juce::jlimit (0, 3, weight);
+    knockweight::level().store (waveKnock);
+    if (auto* st = props.getUserSettings()) { st->setValue ("waveKnock", waveKnock); props.saveIfNeeded(); }
+    if (! waveColour) setWaveColour (true);                               // (a weighting chosen: the colours are wanted)
+    project.sendChangeMessage();                                          // (the take and edit windows draw again: nothing is worked out again)
+    trimWaveZoomChanged.sendChangeMessage();                              // (and the Trim windows)
+}
+
+void AppContext::showWaveColourMenu (juce::Component* target)
+{
+    juce::PopupMenu m;
+    m.addSectionHeader (knockweight::menuHeading());
+    for (int k = 0; k <= 3; ++k) m.addItem (k + 1, knockweight::menuItem (k), true, waveKnock == k);
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target), [this] (int r) { if (r > 0) setWaveKnock (r - 1); });
+}
+
+// ---------------------------------------------------------------------------------------------------- 3.63.0: the tuning line
+void AppContext::setTuningShow (bool on)
+{
+    tuningShow = on;
+    engine.setLiveFeeds (waveColour || tuningShow);                       // (the takes started from now on are measured while they record)
+    if (auto* st = props.getUserSettings()) { st->setValue ("tuningShow", tuningShow); props.saveIfNeeded(); }
+    project.sendChangeMessage();
+}
+
+void AppContext::setTuningSettings (const tuning::Settings& s)
+{
+    const bool fromChanged = s.from != tuningSet.from;
+    tuningSet = s;
+    if (project.projectFile != juce::File())
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("mode", s.mode == tuning::Mode::absolute ? 1 : 0);
+        o->setProperty ("a", s.aHz);
+        o->setProperty ("scale", tuning::validScale (s.scale));          // 3.79.0
+        juce::Array<juce::var> from; for (auto& u : s.from) from.add (u.toString());
+        o->setProperty ("from", from);
+        const auto f = project.projectFolder().getChildFile ("Analysis").getChildFile ("Tuning.settings");
+        f.getParentDirectory().createDirectory();
+        f.replaceWithText (juce::JSON::toString (juce::var (o)));
+    }
+    if (fromChanged) ++tuningStore.generation;                            // (the lines are asked for again: measured from the tracks now chosen)
+    if (! tuningShow) setTuningShow (true);                               // (a setting chosen: the line is wanted)
+    project.sendChangeMessage();
+}
+
+void AppContext::showTuningMenu (juce::Component* target, bool editWindow)
+{
+    juce::PopupMenu m;
+    m.addSectionHeader ("Tuning line: the ensemble's pitch across each take");
+    m.addItem (1, "Show the tuning line", true, tuningShow);
+    m.addSeparator();
+    m.addSectionHeader ("Measured against");
+    m.addItem (2, editWindow ? "Relative: from where the edit starts (in a take window: where each take starts)"
+                             : "Relative: from where each take starts (in an edit window: where the edit starts)", true, tuningSet.mode == tuning::Mode::relative);
+    m.addItem (3, "Absolute: from A = " + juce::String (tuningSet.aHz, tuningSet.aHz == std::floor (tuningSet.aHz) ? 0 : 1) + " Hz", true, tuningSet.mode == tuning::Mode::absolute);
+    m.addItem (4, "Set A for Absolute...");
+    m.addSeparator();
+    {   // 3.79.0 (asked for on 28 November 2026): how far the lane reaches above and below its middle line
+        juce::PopupMenu sc;
+        for (int c : { 25, 50, 75, 100 })
+            sc.addItem (10 + c / 25, juce::String (juce::CharPointer_UTF8 ("\xc2\xb1")) + juce::String (c) + " cents" + (c == 25 ? "  (the default)" : ""), true, tuning::validScale (tuningSet.scale) == c);
+        m.addSubMenu ("Scale: " + juce::String (juce::CharPointer_UTF8 ("\xc2\xb1")) + juce::String (tuning::validScale (tuningSet.scale)) + " cents", sc);
+    }
+    juce::PopupMenu from;
+    from.addItem (100, "The loudest channels at each moment (the default)", true, tuningSet.from.empty());
+    from.addSeparator();
+    for (size_t i = 0; i < project.tracks.size(); ++i)
+        if (! project.tracks[i].isLtc)
+            from.addItem (200 + (int) i, project.tracks[i].name, true, std::find (tuningSet.from.begin(), tuningSet.from.end(), project.tracks[i].id) != tuningSet.from.end());
+    m.addSubMenu ("Measure from", from);
+    m.addItem (5, "Measure every take again");
+    const auto opts = target != nullptr ? juce::PopupMenu::Options().withTargetComponent (target) : juce::PopupMenu::Options().withMousePosition();
+    m.showMenuAsync (opts, [this, target = juce::Component::SafePointer<juce::Component> (target)] (int r)
+    {
+        if (r <= 0) return;
+        auto s = tuningSet;
+        if (r == 1) { setTuningShow (! tuningShow); return; }
+        if (r == 2) { s.mode = tuning::Mode::relative; setTuningSettings (s); return; }
+        if (r == 3) { s.mode = tuning::Mode::absolute; setTuningSettings (s); return; }
+        if (r == 5) { tuningStore.measureAgain(); project.sendChangeMessage(); return; }
+        if (r >= 11 && r <= 14) { s.scale = (r - 10) * 25; setTuningSettings (s); return; }     // 3.79.0: the lane's scale
+        if (r == 100) { s.from.clear(); setTuningSettings (s); return; }
+        if (r >= 200 && r - 200 < (int) project.tracks.size())
+        {
+            const auto id = project.tracks[(size_t) (r - 200)].id;
+            auto it = std::find (s.from.begin(), s.from.end(), id);
+            if (it == s.from.end()) s.from.push_back (id); else s.from.erase (it);
+            setTuningSettings (s);
+            return;
+        }
+        if (r == 4)
+        {
+            auto* aw = new juce::AlertWindow ("Absolute tuning", "The pitch of A the tuning line is measured against, in Hz (440, 442, 415 ...).", juce::MessageBoxIconType::QuestionIcon,
+                                              place::anchor (target.getComponent()));
+            aw->addTextEditor ("a", juce::String (tuningSet.aHz, tuningSet.aHz == std::floor (tuningSet.aHz) ? 0 : 1), "A =");
+            aw->addButton ("Use it", 1, juce::KeyPress (juce::KeyPress::returnKey));
+            aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+            aw->enterModalState (true, juce::ModalCallbackFunction::create ([this, aw] (int res)
+            {
+                const auto t = aw->getTextEditorContents ("a").trim();
+                delete aw;
+                if (res != 1) return;
+                const double a = t.getDoubleValue();
+                if (a < 300.0 || a > 600.0) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Absolute tuning", "Please give A between 300 and 600 Hz.", {}, place::anchor()); return; }
+                auto s2 = tuningSet; s2.aHz = a; s2.mode = tuning::Mode::absolute;
+                setTuningSettings (s2);
+            }));
+        }
+    });
+}
+
+void AppContext::watchTuning (const TakeGroup& recording)
+{
+    if (! tuningShow || liveTuning.watching (recording.id)) return;          // (3.67.0: asked every tick of the take window's timer - nothing to work out once it is watched)
+    const auto src = tuning::sourceOf (recording, tuningSet);
+    std::vector<std::shared_ptr<AudioEngine::LiveFeed>> feeds;
+    const auto all = engine.liveFeeds();
+    for (auto& [file, ch] : src.files)
+    {
+        juce::ignoreUnused (ch);
+        for (auto& f : all) if (f != nullptr && f->file == file) { feeds.push_back (f); break; }
+    }
+    if (feeds.size() == src.files.size()) liveTuning.watch (recording.id, feeds, src.key);    // (all of them, or not yet: they come as the take starts)
+}
+
 void AppContext::showWaveCompressMenu (juce::Component* target)
 {
     juce::PopupMenu m;
@@ -854,13 +1199,14 @@ bool AppContext::saveNow (bool quick, juce::String* errorOut, bool keepAll)
         // (and its windows written again) before the next snapshot is taken: one asked for meanwhile is taken once the one being written is done
         if (saver->isBusy()) { quickSaveWanted = true; return true; }
         BusyLabel busy ("taking the snapshot for an automatic save");
+        const int snap = onceSaved.snapshot();           // (3.46.1: what was taken out of the project before this snapshot may be deleted once it is written)
         if (auto job = project.prepareSave (true))
         {
             if (job->prepareMs > 60.0)
                 juce::Logger::writeToLog ("Automatic save: the snapshot took " + juce::String (juce::roundToInt (job->prepareMs)) + " ms (" + juce::String ((int) job->windows.size())
                                           + " window files to write)");
             const int gen = saveGeneration;
-            saver->write (std::move (job), [this, gen] (BackgroundSaver::Result& r) { savedInBackground (r, gen); });
+            saver->write (std::move (job), [this, gen, snap] (BackgroundSaver::Result& r) { savedInBackground (r, gen, snap); });
         }
     }
     else
@@ -868,10 +1214,11 @@ bool AppContext::saveNow (bool quick, juce::String* errorOut, bool keepAll)
         BusyLabel busy ("saving the project");
         juce::String err;
         const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        const int snap = onceSaved.snapshot();
         ok = project.save (err, quick);                  // (waits for the saver first: Project::settleBackgroundSaves)
         const auto ms = juce::Time::getMillisecondCounterHiRes() - t0;
         if (ms > 250.0) juce::Logger::writeToLog ("Saved the project in " + juce::String (juce::roundToInt (ms)) + " ms (written there and then)");
-        if (ok) { wholeSaveNext = false; lastFailedJob.reset(); if (! quick && keepAll) project.keepAllWindows(); }     // (3.19.0: a save the person asked for keeps every window as it is)
+        if (ok) { wholeSaveNext = false; lastFailedJob.reset(); savedWithout (snap); if (! quick && keepAll) project.keepAllWindows(); }     // (3.19.0: a save the person asked for keeps every window as it is)
         else
         {
             // every save that fails is in the log (a message box that the person is not there to see, or that cannot be shown while the program closes, is not enough)
@@ -916,7 +1263,35 @@ void AppContext::waitForSaves()
     saver->drain();
 }
 
-void AppContext::savedInBackground (BackgroundSaver::Result& r, int generation)
+void AppContext::deleteOnceSaved (const std::vector<juce::File>& files)
+{
+    if (project.projectFile == juce::File()) { for (auto& f : files) f.deleteFile(); return; }      // (no project file: nothing on the disk names them)
+    onceSaved.add (files);
+}
+
+bool AppContext::projectNamesFile (const juce::File& f) const
+{
+    auto inEdit = [&f] (const EditDef& e)
+    {
+        for (auto* list : { &e.regions, &e.overdubs }) for (auto& r : *list) for (auto& rf : r.files) if (rf.file == f) return true;
+        return false;
+    };
+    for (auto& e : project.edits)
+    {
+        if (inEdit (*e)) return true;
+        for (auto& v : e->versions) if (v.edit != nullptr && inEdit (*v.edit)) return true;
+    }
+    for (auto& w : project.takeWindows) for (auto& g : w->groups) for (auto& tf : g.files) if (tf.file == f) return true;
+    return false;
+}
+
+void AppContext::savedWithout (int snapshot)
+{
+    // (a file that is in the project again - nothing does that today - is no longer this list's to delete)
+    for (auto& f : onceSaved.saved (snapshot)) if (! projectNamesFile (f)) f.deleteFile();
+}
+
+void AppContext::savedInBackground (BackgroundSaver::Result& r, int generation, int snapshot)
 {
     if (generation != saveGeneration || r.job == nullptr) return;          // (another project since: not this one's)
     if (quickSaveWanted)                                                    // a save was asked for while this one was being written: now it can be
@@ -927,6 +1302,7 @@ void AppContext::savedInBackground (BackgroundSaver::Result& r, int generation)
     if (r.ok)
     {
         lastFailedJob.reset();
+        savedWithout (snapshot);                         // 3.46.1
         if (r.job->writeMs > 2000.0)
             juce::Logger::writeToLog ("Automatic save: writing took " + juce::String (juce::roundToInt (r.job->writeMs)) + " ms (on its own thread: nothing waited for it)");
         return;
@@ -1024,7 +1400,22 @@ void AppContext::afterProjectReplaced()
     ++saveGeneration;                                  // (what a save handed over before this did is not this project's)
     takeMatch.projectReplaced();                       // (the takes' fingerprints were the old project's; the new one's are found by its sweep)
     waveColors.clear();                                // (3.18.2: and so were the waveform colours - they were kept for the whole run)
+    tuningStore.setFolder (project.projectFile == juce::File() ? juce::File() : project.projectFolder().getChildFile ("Analysis"));     // 3.63.0
+    {
+        tuning::Settings ts;                           // 3.63.0: the project's own tuning settings (Analysis/Tuning.settings)
+        const auto f = project.projectFile == juce::File() ? juce::File() : project.projectFolder().getChildFile ("Analysis").getChildFile ("Tuning.settings");
+        if (f.existsAsFile())
+        {
+            const auto v = juce::JSON::parse (f.loadFileAsString());
+            ts.mode = (int) v.getProperty ("mode", 0) == 1 ? tuning::Mode::absolute : tuning::Mode::relative;
+            ts.aHz = juce::jlimit (300.0, 600.0, (double) v.getProperty ("a", 440.0));
+            ts.scale = tuning::validScale ((int) v.getProperty ("scale", 25));      // 3.79.0 (older files: 25)
+            if (auto* arr = v.getProperty ("from", juce::var()).getArray()) for (auto& x : *arr) { juce::Uuid u (x.toString()); if (! u.isNull()) ts.from.push_back (u); }
+        }
+        tuningSet = ts;
+    }
     wholeSaveNext = false; quickSaveWanted = false; lastFailedJob.reset();
+    onceSaved.forget();                                // (3.46.1: what the project before did not get saved without stays on the disk - its file may name it)
     fixUndo = nullptr; fixUndoLabel.clear(); fixUndoHash = 0;      // (the last fix was in the project that was open before: 3.1.4)
     lastAutosaveMs = juce::Time::getMillisecondCounter();
     openStep ("take matching told of the new project");
@@ -1103,7 +1494,7 @@ void AppContext::askRestorePreamps (const PreampMemory& stored, const std::vecto
     auto* w = new juce::AlertWindow ("Preamp settings",
                                      "Keep preamp settings or load stored preamp settings from last time this project was used?\n\n(" + juce::String ((int) differing.size())
                                          + (differing.size() == 1 ? " input differs.)" : " inputs differ.)"),
-                                     juce::MessageBoxIconType::QuestionIcon);
+                                     juce::MessageBoxIconType::QuestionIcon, place::anchor());
     w->addComboBox ("choice", { "Keep the preamp settings as they are now", "Load the stored preamp settings from last time this project was used" });
     w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey));
     w->addButton ("Close (keep as they are)", 0, juce::KeyPress (juce::KeyPress::escapeKey));
@@ -1158,11 +1549,25 @@ void AppContext::refreshPreampsFromAneman()
     });
 }
 
+juce::String AppContext::newProjectProblem (const juce::File& file)
+{
+    // 3.46.1: never over a project that is already there. The file chooser's own "replace it?" question looks at the name typed, not at the project
+    // file inside the folder that is made for it - so a second project of the same name in the same place ("New project" accepted twice) quietly
+    // put an empty project in place of the first one's project file, and the save after that did the same to its .bak.
+    for (const auto& f : { file, file.withFileExtension ("fermata"), file.withFileExtension ("takedaw") })
+        if (f.existsAsFile() || filesync::backupOf (f).existsAsFile())
+            return "There is already a project called \"" + f.getFileNameWithoutExtension() + "\" there (" + f.getFullPathName() + ").\n\n"
+                   "Give the new project another name, or put it in another place - or use Open project to open the one that is there. Nothing was changed.";
+    return {};
+}
+
 bool AppContext::newProject (const juce::File& file, double rate)
 {
     if (engine.isRecording()) { showError ("Recording", "Stop recording first."); return false; }
     if (saveHold > 0) { showError ("A fix is being tried out", "A ReTouch or Pitch window is still trying something out. Write it back or close it first."); return false; }   // (3.27.1: a preview must not be saved as the project)
+    if (const auto problem = newProjectProblem (file); problem.isNotEmpty()) { showError ("New project", problem); return false; }
     stopPlayback();
+    endVersionViews();                               // (3.54.0: the old project is saved with its working mixers)
     engine.auxSounds().click.setRunning (false); engine.auxSounds().pipe.allOff();     // (the click and the pitch pipe belong to the old project's outputs)
     plugins.closeAllEditors();                       // (the old project's plug-ins go with it)
     // the project that is open is saved first; if that fails nothing is changed (its unsaved changes would be lost with it: the person saves it
@@ -1175,7 +1580,15 @@ bool AppContext::newProject (const juce::File& file, double rate)
     project.projectFile = file;
     project.sampleRate = rate > 0.0 ? rate : 0.0;    // (3.9.0: chosen on purpose in the sample-rate box; 0 = asked for before the first take)
     juce::String err;
-    if (! project.save (err)) { showError ("Could not create project", err); return false; }
+    if (! project.save (err))
+    {
+        // 3.46.1: back to the start panel. (It used to stay as an empty project that pointed at the file that could not be made: every automatic save
+        // failed from then on, and a take would have been recorded into a folder that is not there.) The project that was open was saved above.
+        juce::Logger::writeToLog ("New project: " + file.getFullPathName() + " could not be made: " + err);
+        showError ("Could not create project", err + "\n\nNo project is open now: choose New project again (another place, or another drive), or Open project.");
+        startBlankProject();
+        return false;
+    }
     project.createFolders();                         // Recorded Media, Bounced Media, Bounced Media/Mastered Audio
     afterProjectReplaced();
     props.getUserSettings()->setValue ("lastProject", file.getFullPathName());
@@ -1193,6 +1606,7 @@ bool AppContext::openBackupProject (const juce::File& bak)
     juce::var v;
     if (juce::JSON::parse (bakText, v).failed() || ! v.isObject()) { showError ("Open", bak.getFileName() + " could not be read as a Fermata project, so nothing was changed."); return false; }
     stopPlayback();
+    endVersionViews();
     if (hasProject())                              // the open project is saved first; if that fails nothing is touched (its unsaved changes would be lost)
     {
         juce::String serr;
@@ -1216,6 +1630,7 @@ bool AppContext::openProject (const juce::File& file)
     busy::begin ("Opening project", file.getFileNameWithoutExtension());
     struct Closer { ~Closer() { busy::endAfterPendingMessages(); } } closer;
     stopPlayback();
+    endVersionViews();                               // (3.54.0: the old project is saved with its working mixers)
     plugins.closeAllEditors();                       // (the old project's plug-ins go with it)
     if (project.projectFile != juce::File()) busy::step ("Saving " + project.name + " first");
     // (as in newProject: a project that cannot be saved stays open, nothing is changed)
@@ -1275,6 +1690,9 @@ bool AppContext::openProject (const juce::File& file)
     }
     openStep ("messages about unread files and plug-ins prepared");
     project.slowTakeLog = [this] (const juce::String& what) { openStep (what); };     // (a take that takes long to check is named)
+    restoreStashedMixers();                                          // 3.54.0: a mixer left with an older version's settings
+    if (const int rows = fixtools::giveEditRows (project); rows > 0)  // 3.63.0: a track an edit plays always has a row there
+        openStep (juce::String (rows) + " track row(s) given back to edits that played them without one");
     const auto mended = project.repairInterruptedRecordings();      // the program or the computer stopped while recording: keep everything that was recorded
     project.slowTakeLog = nullptr;
     const auto tChecked = juce::Time::getMillisecondCounterHiRes();
@@ -1385,16 +1803,6 @@ juce::File AppContext::lastProjectFile()
 {
     juce::File last (props.getUserSettings()->getValue ("lastProject"));
     return last.existsAsFile() || filesync::backupOf (last).existsAsFile() ? last : juce::File();      // (a project whose file went while it was being written still opens, from its .bak)
-}
-
-void AppContext::restoreLastProject()
-{
-    const auto last = lastProjectFile();
-    if (last != juce::File() && openProject (last)) return;
-
-    auto folder = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Fermata")
-                      .getChildFile ("Session " + juce::Time::getCurrentTime().formatted ("%Y-%m-%d %H.%M"));
-    newProject (folder.getChildFile ("Session.fermata"));
 }
 
 void AppContext::setSessionMode (bool on)
@@ -1594,8 +2002,17 @@ bool AppContext::typingInTextBox()
     return false;
 }
 
-bool AppContext::rKeyHasOwnJobHere()
+bool AppContext::rKeyHasOwnJobHere (const keymap::Key& key)
 {
+    // 3.69.0: the window the keyboard is in has a job of its own for this key in its HotKeys list (the edit window's R butts, ReTouch's R fixes):
+    // then it is that job, not a recording. Its R moved to another key: R is free there and records. (The take window's own R records too.)
+    {
+        auto* at = juce::Component::getCurrentlyFocusedComponent();
+        if (at == nullptr) at = juce::TopLevelWindow::getActiveTopLevelWindow();
+        const auto res = keymap::KeyMap::get().resolveFor (at, key);
+        if (res.kind != 0 && res.section != "Everywhere") return res.kind == 1 && ! (res.section == "Take window" && res.def == keymap::parse ("R"));
+    }
+    if (key != keymap::parse ("R")) return false;           // (a key the window has no list for: never its own job)
     for (auto* c = juce::Component::getCurrentlyFocusedComponent(); c != nullptr; c = c->getParentComponent())
         if (c->getProperties().contains (ownsRKeyProperty())) return true;
     if (auto* w = juce::TopLevelWindow::getActiveTopLevelWindow())          // nothing has the keyboard: the window in front decides
@@ -1614,14 +2031,17 @@ bool AppContext::rKeyHasOwnJobHere()
 
 void AppContext::pollTransportKeys()
 {
+    // 3.69.0: the keys that do Space's and R's jobs from every window now (the "Everywhere" list: HotKeys) - Space and R unless they were changed -
+    // down with exactly their modifiers (so a key without modifiers is still not seen with Ctrl or Shift held, as before)
+    const auto spaceKey = keymap::KeyMap::get().current ("Everywhere", keymap::parse ("Space"));
+    const auto rKey = keymap::KeyMap::get().current ("Everywhere", keymap::parse ("R"));
     const bool fg = juce::Process::isForegroundProcess();
-    const bool mods = juce::ModifierKeys::getCurrentModifiersRealtime().isAnyModifierKeyDown();
-    const bool space = fg && juce::KeyPress::isKeyCurrentlyDown (juce::KeyPress::spaceKey);
-    const bool r = fg && juce::KeyPress::isKeyCurrentlyDown ('R');
+    const bool space = fg && keymap::KeyMap::isDown (spaceKey);
+    const bool r = fg && keymap::KeyMap::isDown (rKey);
     if (! space) spaceHeldAfterStop = false;
     const bool spacePressed = space && ! spaceWasDown, rPressed = r && ! rWasDown;
     spaceWasDown = space; rWasDown = r;
-    if ((! spacePressed && ! rPressed) || mods || typingInTextBox()) return;
+    if ((! spacePressed && ! rPressed) || typingInTextBox()) return;
     if (juce::TopLevelWindow::getActiveTopLevelWindow() == nullptr) return;     // a Windows dialog of its own (a file chooser ...) is in front: typing there is typing
     if (spacePressed && engine.isRecording())
     {
@@ -1629,7 +2049,7 @@ void AppContext::pollTransportKeys()
         toggleRecord (juce::Uuid::null());
         return;
     }
-    if (rPressed && ! engine.isRecording() && ! rKeyHasOwnJobHere())
+    if (rPressed && ! engine.isRecording() && ! rKeyHasOwnJobHere (rKey))
     {
         const auto id = counterTakeWindow();          // the take window in front, or the one in front last - if it is open (3.0.2: with none open, R does nothing)
         if (id.isNull()) { setNotice (noTakeWindowNotice ("R")); return; }
@@ -1646,6 +2066,11 @@ void AppContext::toggleRecord (const juce::Uuid& takeWindowId)
         return;
     }
     if (! hasProject()) { setNotice ("First choose where the project is saved (New project or Open project)."); return; }
+    // 3.46.1 (decided on 9 November 2026): no take is started while a ReTouch or Pitch window is trying something out. The project is not saved in
+    // that state (saveHold: the preview's files are in a take or an edit), so the new take would be in no project file until that window closed -
+    // through Record, Stop and anything that happened in between. New, Open, Close and Quit already refuse there; Record (reached from a Stream
+    // Deck or a controller: the fix window has the keyboard) did not.
+    if (saveHold > 0) { showError ("A fix is being tried out", "A ReTouch or Pitch window is still trying something out. Write it back or close it first, then record."); return; }
     if (project.audioRate() <= 0.0)                 // 3.9.0: the rate is chosen on purpose before the first take, never taken from whatever the device runs at
     {
         askProjectRate ("Choose this project's sample rate before the first take: every take in it is recorded at this rate.");
@@ -1687,14 +2112,18 @@ static constexpr double kOpenEndSeconds = 6.0 * 3600.0;
 
 static juce::String beginSession (AppContext& app, std::vector<PlaySegment> segs, juce::int64 start, juce::int64 end, double rate,
                                   std::shared_ptr<AutomationPlan> automation = nullptr, bool loop = false, bool allowEmpty = false,
-                                  const juce::Uuid& editId = juce::Uuid::null(), juce::int64 continueTo = -1, bool followAutomation = false)
+                                  const juce::Uuid& editId = juce::Uuid::null(), juce::int64 continueTo = -1, bool followAutomation = false,
+                                  int cameraTrack = -1, float cameraGain = 0.0f)
 {
     if (segs.empty() && ! allowEmpty) return "There is nothing to play here";
     if (end <= start) return "Nothing to play (empty range)";
     app.noteTransport();
     std::vector<int> counts;
     for (auto& t : app.project.tracks) counts.push_back (t.channelCount());
+    if (cameraTrack == (int) counts.size()) counts.push_back (2);           // (3.68.0: the camera's sound of the edit's video, a track beyond the project's: see playEdit)
+    else cameraTrack = -1;
     auto session = std::make_unique<PlaybackSession> (counts, std::move (segs), start, end, rate, app.engine.getMaxBlock());
+    session->monitorTrack = cameraTrack; session->monitorGain.store (cameraGain);
     session->automation = std::move (automation);
     session->editId = editId;                                  // an Edit plays through its own mixer
     session->followsAutomation = followAutomation;             // (3.26.0: the edit itself, not its guide: a change to its automation is heard at once)
@@ -1771,6 +2200,9 @@ juce::String AppContext::playTake (const juce::Uuid& windowId, const juce::Uuid&
 
 juce::String AppContext::playEdit (const juce::Uuid& editId, double fromSec, double toSec, bool loop, bool goOnAfterLoop)
 {
+    // 3.54.0: the Edit window is showing a frozen version of this edit (look and listen): every play of the edit plays that version
+    if (const int shown = shownVersion (editId); shown > 0)
+        if (auto* liveEdit = project.findEdit (editId); liveEdit != nullptr && shown < liveEdit->versionNumber()) return playEditVersion (editId, shown, fromSec, toSec);
     PlayStartTimer timing (*this);
     auto* e = project.findEdit (editId);
     if (e == nullptr) return "That edit no longer exists";
@@ -1780,6 +2212,14 @@ juce::String AppContext::playEdit (const juce::Uuid& editId, double fromSec, dou
     const juce::int64 a = juce::jmax ((juce::int64) 0, (juce::int64) std::llround (fromSec * rate));
     const juce::int64 b = toSec < 0 ? a + (juce::int64) std::llround (kOpenEndSeconds * rate) : juce::jmax (a, (juce::int64) std::llround (toSec * rate));
     auto segs = segmentsForEdit (project, *e);
+    // 3.68.0: the camera's sound of the edit's video rides along on a track of its own, beyond the project's (always, so the lane's Sound key
+    // is heard the moment it is pressed; silent until then). It is placed as late as the edit's mixer makes the mix, so the two arrive together.
+    int cameraTrack = -1;
+    if (! e->videos.empty())
+    {
+        auto cam = cameraSoundSegments (*e, rate, (int) project.tracks.size(), engine.playMixerLatency (editId));
+        if (! cam.empty()) { cameraTrack = (int) project.tracks.size(); segs.insert (segs.end(), std::make_move_iterator (cam.begin()), std::make_move_iterator (cam.end())); }
+    }
     loop = loop && toSec >= 0 && b > a;
     const bool goOn = loop && goOnAfterLoop;
     setAlignOwner (project.alignOwnerFor (true, editId));
@@ -1787,11 +2227,139 @@ juce::String AppContext::playEdit (const juce::Uuid& editId, double fromSec, dou
     project.resolveAllAutomation();
     const auto sig = lanesSignature (e->lanes);                           // (what the plan is made from: a later change is heard at once, see followAutomation)
     auto err = beginSession (*this, std::move (segs), a, b, rate, automationPlanFor (project, *e), loop, true, editId,
-                             goOn ? a + (juce::int64) std::llround (kOpenEndSeconds * rate) : -1, true);
+                             goOn ? a + (juce::int64) std::llround (kOpenEndSeconds * rate) : -1, true, cameraTrack, video::soundOn (*e) ? 1.0f : 0.0f);
     if (err.isEmpty())
     {
         playInfo = { PlayInfo::Kind::Edit, e->windowId, editId, (double) a / rate }; playInfo.loopLen = loop ? (double) (b - a) / rate : 0.0;
         liveAutoEdit = editId; liveAutoSig = sig;
+    }
+    return err;
+}
+
+// ---- 3.54.0: look and listen ---------------------------------------------------------------------------------------------------------------------
+juce::String AppContext::setShownMixer (const juce::Uuid& editId, int version)
+{
+    auto* live = project.findEdit (editId);
+    auto* m = project.mixerOfEdit (editId);
+    if (live == nullptr) return "That edit no longer exists";
+    if (m == nullptr) return "This edit has no mixer of its own";
+    auto& vv = versionViews[editId];
+    if (vv.mixer == version) return {};
+    juce::var target;
+    if (version > 0)
+    {
+        auto* v = live->version (version);
+        if (v == nullptr || v->mixer.isVoid()) return "Edit " + juce::String (version) + " was frozen without its mixer";
+        target = v->mixer;
+    }
+    if (vv.mixer == 0)                                         // the working mixer is about to be covered: kept here and - in case the program stops - in a file
+    {
+        vv.workingMixer = project.mixSnapshot (*m, true);
+        project.stashMixer (*m, vv.workingMixer);
+    }
+    if (version == 0) target = vv.workingMixer;
+    const double sr = engine.getSampleRate() > 0.0 ? engine.getSampleRate() : 48000.0;
+    MixParts all; all.clearEmptySlots = true;
+    project.applyMix (*m, target, sr, engine.getMaxBlock(), all);
+    engine.rebuildPlan(); engine.checkLatency(); project.structure.sendChangeMessage();
+    vv.mixer = version;
+    if (version == 0) { vv.workingMixer = juce::var(); project.dropMixerStash (m->id); }
+    juce::Logger::writeToLog ("Versions: the mixer of \"" + live->name + "\" " + (version > 0 ? "has the settings of Edit " + juce::String (version) + " for now (the working mixer is kept)" : juce::String ("is the working mixer again")));
+    return {};
+}
+
+juce::String AppContext::showVersion (const juce::Uuid& editId, int version, bool withMixer)
+{
+    auto* live = project.findEdit (editId);
+    if (live == nullptr) return "That edit no longer exists";
+    if (engine.isRecording()) return "Not while recording";
+    const int top = live->versionNumber();
+    const int pieces = (version <= 0 || version >= top) ? 0 : version;
+    if (pieces > 0 && live->versionEdit (pieces) == nullptr) return "Edit " + juce::String (pieces) + " is not there any more";
+    const int before = shownVersion (editId);
+    // where the music is now, on what is shown now - to go on (or stand) at the same music in what is shown next
+    const bool wasPlaying = isPlaying() && playInfo.kind == PlayInfo::Kind::Edit && playInfo.id == editId;
+    double at = wasPlaying ? juce::jmax (0.0, playheadSeconds()) : juce::jmax (0.0, live->playheadSeconds);
+    const EditDef* from = before > 0 ? live->versionEdit (before) : live;
+    const EditDef* to = pieces > 0 ? live->versionEdit (pieces) : live;
+    if (from != nullptr && to != nullptr && from != to) at = juce::jmax (0.0, editversions::mapSeconds (*from, *to, at));
+    if (wasPlaying) stopPlayback (true);
+    juce::String err;
+    if (withMixer) err = setShownMixer (editId, pieces);
+    versionViews[editId].pieces = pieces;
+    if (const auto it = versionViews.find (editId); it != versionViews.end() && it->second.pieces == 0 && it->second.mixer == 0) versionViews.erase (it);
+    live->playheadSeconds = at;
+    if (wasPlaying) { const auto perr = playEdit (editId, at); if (err.isEmpty()) err = perr; }
+    const int mixerNow = shownMixer (editId);
+    setNotice (pieces > 0 ? "Showing " + live->versionTitle (pieces) + " (frozen: look and listen only)" + (mixerNow > 0 ? ", through the mixer of Edit " + juce::String (mixerNow) + "." : juce::String (", through the mixer as it is now."))
+                            + " Click Edit " + juce::String (top) + " to carry on working."
+                          : mixerNow > 0 ? "The working edit, through the mixer of Edit " + juce::String (mixerNow) + ". Changes made in the mixer now are not kept: click + Mixer on Edit " + juce::String (top) + " for your own mixer."
+                                         : juce::String ("Back in " + live->versionTitle (top) + ", the edit you are working on."));
+    return err;
+}
+
+void AppContext::endVersionView (const juce::Uuid& editId)
+{
+    if (versionViews.find (editId) == versionViews.end()) return;
+    if (project.findEdit (editId) != nullptr && project.mixerOfEdit (editId) != nullptr) setShownMixer (editId, 0);
+    versionViews.erase (editId);
+}
+
+void AppContext::endVersionViews()
+{
+    std::vector<juce::Uuid> ids;
+    for (auto& kv : versionViews) ids.push_back (kv.first);
+    for (auto& id : ids) endVersionView (id);
+}
+
+void AppContext::restoreStashedMixers()
+{
+    const auto folder = project.projectFolder();
+    if (folder == juce::File()) return;
+    juce::StringArray back;
+    for (auto& f : folder.getChildFile ("Recovery").findChildFiles (juce::File::findFiles, false, "mixer-*.json"))
+    {
+        const auto v = juce::JSON::parse (f.loadFileAsString());
+        MixerState* m = nullptr;
+        if (v.isObject()) for (auto& mx : project.mixers) if (mx != nullptr && mx->id.toString() == v["mixer"].toString()) m = mx.get();
+        if (m != nullptr && ! v["state"].isVoid())
+        {
+            const double sr = engine.getSampleRate() > 0.0 ? engine.getSampleRate() : 48000.0;
+            MixParts all; all.clearEmptySlots = true;
+            project.applyMix (*m, v["state"], sr, engine.getMaxBlock(), all);
+            project.markDirty();
+            back.add ("\"" + m->name + "\"");
+            juce::Logger::writeToLog ("Versions: the working mixer \"" + m->name + "\" put back from " + f.getFileName());
+        }
+        f.deleteFile();
+    }
+    if (back.isEmpty()) return;
+    const juce::String text = "When Fermata stopped, the mixer " + back.joinIntoString (", ") + (back.size() == 1 ? " was" : " were") + " showing an older version's settings (+ Mixer on a frozen version's key).\n\n"
+                              + (back.size() == 1 ? "It is" : "They are") + " back as you were working with " + (back.size() == 1 ? "it." : "them.");
+    juce::MessageManager::callAsync ([text] { juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::InfoIcon).withTitle ("Your mixer is back").withMessage (text).withButton ("OK"), nullptr); });
+}
+
+juce::String AppContext::playEditVersion (const juce::Uuid& editId, int version, double fromSec, double toSec)
+{
+    auto* live = project.findEdit (editId);
+    if (live == nullptr) return "That edit no longer exists";
+    if (version == live->versionNumber()) return playEdit (editId, fromSec, toSec);
+    const EditDef* e = live->versionEdit (version);
+    if (e == nullptr) return "Edit " + juce::String (version) + " is not there any more";
+    PlayStartTimer timing (*this);
+    double rate = e->sampleRate > 0.0 ? e->sampleRate : engine.getSampleRate();
+    if (rate <= 0.0) rate = 48000.0;
+    const juce::int64 a = juce::jmax ((juce::int64) 0, (juce::int64) std::llround (fromSec * rate));
+    const juce::int64 b = toSec < 0 ? a + (juce::int64) std::llround (kOpenEndSeconds * rate) : juce::jmax (a, (juce::int64) std::llround (toSec * rate));
+    auto segs = segmentsForEdit (project, *e);
+    setAlignOwner (project.alignOwnerFor (true, editId));
+    transportFades (segs, a, b, rate, true);
+    auto err = beginSession (*this, std::move (segs), a, b, rate, automationPlanFor (project, *e), false, true, editId, -1, false);     // (not followed: the frozen version's automation plays as it was)
+    if (err.isEmpty())
+    {
+        playInfo = { PlayInfo::Kind::Edit, e->windowId, editId, (double) a / rate }; playInfo.loopLen = 0.0;
+        if (shownVersion (editId) != version)                    // (the window that shows the version says so by itself)
+        setNotice ("Playing " + live->versionTitle (version) + " from " + juce::String (fromSec, 1) + " s (on that version's timeline), through the edit's mixer as it is now.");
     }
     return err;
 }
@@ -1905,59 +2473,6 @@ juce::String AppContext::setEditGuide (const juce::Uuid& windowId, const juce::U
     project.changed();
     if (editOut != nullptr) *editOut = e->id;
     return {};
-}
-
-juce::String AppContext::playDisc (const std::vector<DiscPlayItem>& items, double fromSec, double toSec, const juce::Uuid& token)
-{
-    PlayStartTimer timing (*this);
-    double rate = 0.0; juce::int64 endAll = 0;
-    std::vector<PlaySegment> segs;
-    auto plan = std::make_shared<AutomationPlan>();
-    project.resolveAllAutomation();
-    discAlign.clear();                                                       // each piece's spot delays, switched in the pause before it (see the watcher)
-    for (auto& it : items)
-        if (auto* e = project.findEdit (it.editId); e != nullptr && ! e->isEmpty() && e->sampleRate > 0.0)
-            discAlign.push_back ({ it.startSeconds + (double) e->lengthSamples() / e->sampleRate, project.alignOwnerFor (true, it.editId) });
-    std::sort (discAlign.begin(), discAlign.end(), [] (const DiscAlign& x, const DiscAlign& y) { return x.end < y.end; });
-    discToken = token;
-    for (auto& d : discAlign) if (fromSec < d.end) { setAlignOwner (d.owner); break; }      // the piece it starts in (or the next one)
-    int used = 0;
-    for (auto& it : items)
-    {
-        auto* e = project.findEdit (it.editId);
-        if (e == nullptr || e->isEmpty()) continue;
-        if (rate <= 0.0) rate = e->sampleRate; else if (std::abs (e->sampleRate - rate) > 0.5) continue;        // an edit at another sample rate cannot be played together with these
-        const juce::int64 D = (juce::int64) std::llround (it.startSeconds * rate);
-        for (auto s : segmentsForEdit (project, *e))
-        {
-            s.srcOffset -= D; s.begin += D; s.end += D;
-            if (s.fadeInLen > 0) s.fadeInStart += D;
-            if (s.fadeOutLen > 0) s.fadeOutStart += D;
-            for (auto& g : s.gainSteps) g.at += D;
-            segs.push_back (std::move (s));
-        }
-        endAll = juce::jmax (endAll, D + e->lengthSamples());
-        ++used;
-        if (auto p = automationPlanFor (project, *e, true))      // the disc preview plays through the processing mixer, so the automation moves that one
-            for (auto lane : p->items)
-            {
-                if (lane.lane.pts.empty()) continue;
-                for (auto& pt : lane.lane.pts) pt.time += D;
-                AutomationPlan::Item* same = nullptr;
-                for (auto& q : plan->items) if (q.target == lane.target && q.slot == lane.slot && q.paramIndex == lane.paramIndex) same = &q;
-                if (same == nullptr) { plan->items.push_back (std::move (lane)); continue; }
-                const auto firstT = lane.lane.pts.front().time;                                             // a step between the clips: hold the old value until the new clip starts
-                if (same->lane.pts.back().time < firstT - 1) { auto hold = same->lane.pts.back(); hold.time = firstT - 1; same->lane.pts.push_back (hold); }
-                for (auto& pt : lane.lane.pts) same->lane.pts.push_back (pt);
-            }
-    }
-    if (used == 0 || rate <= 0.0) return "There is nothing to play (the clips are empty)";
-    const juce::int64 a = juce::jlimit ((juce::int64) 0, endAll, (juce::int64) std::llround (fromSec * rate));
-    const juce::int64 b = toSec < 0 ? endAll : juce::jlimit (a, endAll, (juce::int64) std::llround (toSec * rate));
-    transportFades (segs, a, b, rate);
-    auto err = beginSession (*this, std::move (segs), a, b, rate, plan->items.empty() ? nullptr : plan);
-    if (err.isEmpty()) playInfo = { PlayInfo::Kind::Other, juce::Uuid::null(), token, (double) a / rate };
-    return err;
 }
 
 juce::String AppContext::playRenders (const std::vector<RenderPlayItem>& items, double fromSec, double toSec, const juce::Uuid& token, int outFirst)
@@ -2104,12 +2619,10 @@ void AppContext::stopPlayback (bool quick)
     }
     engine.stopPlayback (quick);                       // (quick: a press of Space or Stop - the tidying up of the play is left to a thread of its own)
     playInfo = {};
-    discAlign.clear();
     freeRetiredMixersSoon();                           // (mixers retired while it played waited for this)
     // (no save after Stop any more: the automatic save waits for a quiet moment - see autosaveIfIdle)
     const auto stopMs = juce::Time::getMillisecondCounterHiRes() - t0;
-    static const bool logEvery = juce::SystemStats::getEnvironmentVariable ("FERMATA_LOG_PLAYSTOP", "0") == "1";      // (a development aid: every press)
-    if (wasPlaying && (logEvery || lastPlayStartMs > 60.0 || firstSound > 600.0 || stopMs > 40.0))      // (only when something was slow: the log is not filled with every press)
+    if (wasPlaying && (lastPlayStartMs > 60.0 || firstSound > 600.0 || stopMs > 40.0))      // (only when something was slow: the log is not filled with every press)
         juce::Logger::writeToLog ("Play / Stop timing: Play took " + juce::String (juce::roundToInt (lastPlayStartMs)) + " ms of the screen's time, the first sound came after "
                                   + (firstSound > 0.0 ? juce::String (juce::roundToInt (firstSound)) + " ms" : juce::String ("(not yet)")) + ", Stop took " + juce::String (juce::roundToInt (stopMs)) + " ms");
     lastPlayStartMs = 0.0;
@@ -2193,7 +2706,10 @@ void AppContext::shutdown()
     takeDisplayHub.reset();
     if (engine.isRecording()) engine.stopRecording();
     stopPlayback();
+    endVersionViews();                                 // 3.54.0: every mixer is the working one again before the last save
     closing::step ("playback stopped");
+    finishTakesBeforeClosing();                        // 3.46.1: before the last save, and before the closing safety net starts to count
+    closing::step ("recordings made sure of on the disk");
     project.preampDriver = std::make_shared<NullPreampDriver>();
     closing::step ("preamp connections handed over to close");
     plugins.closeAllEditors();

@@ -30,6 +30,7 @@ $CXX -c "$HERE/src/core/Ddp.cpp" -o "$OUT/Ddp.o"
 $CXX -c "$HERE/src/core/MasterExport.cpp" -o "$OUT/MasterExport.o"
 $CXX -c "$HERE/src/core/ReviewPage.cpp" -o "$OUT/ReviewPage.o"
 $CXX -c "$HERE/src/core/MasterRender.cpp" -o "$OUT/MasterRender.o"
+$CXX -c "$HERE/src/core/AdmWriter.cpp" -o "$OUT/AdmWriter.o"
 $CXX -c "$HERE/src/core/Ravenna.cpp" -o "$OUT/Ravenna.o"
 $CXX -c "$HERE/src/core/CoreReservation.cpp" -o "$OUT/CoreReservation.o"
 $CXX -c "$HERE/src/core/CrashReport.cpp" -o "$OUT/CrashReport.o"
@@ -38,6 +39,10 @@ $CXX -c "$HERE/src/core/VideoExport.cpp" -o "$OUT/VideoExport.o"
 $CXX -c "$HERE/tests/core_test.cpp" -o "$OUT/core_test.o"
 $CXX "$OUT"/*.o -o "$OUT/core_test" -lpthread -ldl -lrt
 "$OUT/core_test"
+# the compatibility check between fermata and fermata:Live (3.30.2: also tools/compat-check.sh, and the GitHub build on every upload)
+$CXX -c "$HERE/tests/compat_test.cpp" -o "$OUT/compat_test.o.x"
+$CXX "$OUT/compat_test.o.x" $(ls "$OUT"/*.o | grep -v core_test.o) -o "$OUT/compat_test" -lpthread -ldl -lrt
+"$OUT/compat_test" "$HERE"
 # the concurrency stress test: a pretend audio thread against a pretend user, for a few seconds (longer: stress_test 30)
 $CXX -c "$HERE/tests/stress_test.cpp" -o "$OUT/stress_test.o.x"
 $CXX "$OUT/stress_test.o.x" $(ls "$OUT"/*.o | grep -v core_test.o) -o "$OUT/stress_test" -lpthread -ldl -lrt
@@ -54,3 +59,11 @@ $CXX "$OUT/timeformat_test.o.x" "$OUT/Ltc.o" "$OUT"/juce_*.o "$OUT/ct.o" -o "$OU
 $CXX -c "$HERE/tests/remote_hub_test.cpp" -o "$OUT/remote_hub_test.o.x"
 $CXX "$OUT/remote_hub_test.o.x" "$OUT/CrashReport.o" "$OUT/juce_core.o" "$OUT/ct.o" -o "$OUT/remote_hub_test" -lpthread -ldl -lrt
 "$OUT/remote_hub_test"
+# fermata 3.85.0: the take list import - a PDF's text with where it stands, the list's table, the bars the takes get (src/ui/PdfText.h and
+# src/ui/TakeListImport.h; only needs juce_core). Run from the top folder: its two made-up lists are in tests/data
+$CXX -c "$HERE/tests/takelist_test.cpp" -o "$OUT/takelist_test.o.x"
+$CXX "$OUT/takelist_test.o.x" "$OUT/juce_core.o" "$OUT/ct.o" -o "$OUT/takelist_test" -lpthread -ldl -lrt
+(cd "$HERE" && "$OUT/takelist_test")
+# fermata 3.74.0: the Spectrogram Editing window's figures (src/core/WaveStats.h: true peak, RMS, clipped samples, loudness, loudness range) - plain C++, no JUCE
+g++ -std=c++17 -O2 "$HERE/tests/wavestats_test.cpp" -o "$OUT/wavestats_test"
+"$OUT/wavestats_test"

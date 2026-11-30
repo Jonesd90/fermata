@@ -3,6 +3,9 @@
 #include "../core/PreampMemory.h"
 #include "Uikit.h"
 #include "WaveColor.h"
+#include "LiveWaveColours.h"
+#include "TuningLine.h"
+#include "WindowPlace.h"
 #include "../core/WaveShape.h"
 #include "PluginHost.h"
 #include "../core/SessionClock.h"
@@ -10,6 +13,10 @@
 #include "StallWatch.h"
 #include "TakeMatchService.h"
 #include "ClosingLog.h"
+#include "DeviceGuard.h"
+#include "OnceSavedBin.h"
+
+namespace td::keymap { struct Key; }          // (3.69.0: KeyMap.h)
 
 namespace td
 {
@@ -38,6 +45,14 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     /** Peak of every driver input (before any fader) and driver output (after the faders) since the previous update. Read once, then shared by every meter. */
     std::vector<float> inPeaks, outPeaks;
     juce::ListenerList<PeakListener> peakListeners;
+    /** 3.70.0: the highest peak of each driver input since it was last reset (the headroom shown on the main window's input strips, for setting
+        the preamps' gain in a rehearsal). Kept here, not by the strips, so it holds whatever window is open; reset only by the user. */
+    std::vector<float> inHeld;
+    void resetHeldPeaks (int input = -1)                    // (-1: every input)
+    {
+        for (size_t i = 0; i < inHeld.size(); ++i) if (input < 0 || (int) i == input) inHeld[i] = 0.0f;
+    }
+    float heldPeak (int input) const { return juce::isPositiveAndBelow (input, (int) inHeld.size()) ? inHeld[(size_t) input] : 0.0f; }
 
     /** How much the drawn waveforms are enlarged (the . and , keys in the take, edit and trim windows). Display only: the audio is never touched. */
     float waveZoom = 1.0f;
@@ -52,9 +67,41 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     void showWaveCompressMenu (juce::Component* target);
 
     /** WaveColour: the waveforms are coloured by what is in them (pitch = hue, tonal = vivid, a thump below 100 Hz = black). Off by default; the rainbow button in the take and edit windows. */
+    /** 3.67.0: a take records, or is being finished on the disk (kept by the watcher in AppContext's constructor): the background readers of take
+        files - the waveform colours', the tuning line's - hold off while it is true. (Declared before them: they read it from their threads.) */
+    std::atomic<bool> takesBusy { false };
     bool waveColour = false;
     WaveColorCache waveColors;
-    void setWaveColour (bool on) { waveColour = on; project.sendChangeMessage(); }
+    /** 3.59.0: WaveColour while a take records - the engine feeds what it records (setLiveFeeds, while WaveColour is on) and this colours it as
+        it comes in; a finished take's colours go straight to waveColors (see takeInFinishedTakes). */
+    LiveWaveColours liveColours;
+    void setWaveColour (bool on) { waveColour = on; engine.setLiveFeeds (waveColour || tuningShow); project.sendChangeMessage(); }
+    /** 3.63.0 (asked for on 23 November 2026): the tuning line (src/ui/TuningLine.h) - the ensemble's tuning across each take, in a lane under the
+        take banners of the take and edit windows. Shown or hidden (the Tuning button; remembered on this computer); Absolute (cents from A = the Hz
+        set) or Relative (from the take's starting pitch; in an edit, from the edit's) and the tracks it is measured from are the project's own
+        (kept in its Analysis folder, "Tuning.settings"). Measured live while a take records (only while it is shown: the engine's feeds run while
+        WaveColour or the tuning line is on); other takes from their files, in the background, never while a take records. */
+    bool tuningShow = false;
+    tuning::Settings tuningSet;
+    tuning::Store tuningStore;
+    tuning::Live liveTuning;
+    void setTuningShow (bool on);
+    void setTuningSettings (const tuning::Settings& s);
+    void showTuningMenu (juce::Component* target, bool editWindow);
+    /** A take's line: the live one while it records (or is being finished), else the stored one; nothing while it is not known yet (it is then
+        read or measured in the background: tuningStore.generation goes up when it is). */
+    std::shared_ptr<const tuning::Line> tuningOf (const TakeGroup& g)
+    {
+        if (auto l = liveTuning.lineFor (g.id)) return l;
+        return tuningStore.get (g, tuning::sourceOf (g, tuningSet));
+    }
+    /** The take window's timer, while a take records into it: the take's feeds go to the live tuning line (while it is shown). */
+    void watchTuning (const TakeGroup& recording);
+    /** 3.61.0 (asked for on 23 November 2026): how readily a knock is drawn black in WaveColour - 0 Normal (as before), 1 Light, 2 Medium, 3 Strong
+        (knockweight, src/ui/WaveColor.h). The same in every window; remembered on this computer; the WaveColour button's right-click menu. */
+    int waveKnock = 0;
+    void setWaveKnock (int weight);
+    void showWaveColourMenu (juce::Component* target);
     /** The colours of this file's waveform, or nothing while it is not wanted or not worked out yet (it is being worked out in the background). */
     std::shared_ptr<const WaveColorData> waveColourOf (const juce::File& f) { return waveColour ? waveColors.get (f) : nullptr; }
 
@@ -62,7 +109,8 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     closing::Mark closedProject { "project freed: mixers and plug-ins unloaded, preamp connections let go" };
     Project project;
     closing::Mark closedDevices { "audio device manager closed" };
-    juce::AudioDeviceManager devices;
+    GuardedDeviceManager devices;                       // 3.31.0: JUCE's manager with its driver types wrapped - it never changes the device by itself (DeviceGuard.h)
+    std::unique_ptr<DeviceGuard> deviceGuard;           // asks before any change of device (made in the constructor, started once the device is open)
     closing::Mark closedEngine { "audio engine stopped" };
     AudioEngine engine { project };
     closing::Mark closedPlugins { "plug-in host closed" };
@@ -98,7 +146,9 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     std::function<void (const juce::Uuid&)> showScope;
     std::function<void()> showOrganiser;
     std::function<void()> showTakeDisplay;
-    std::function<void()> showMastering;                // the Mastering window (Virtual Master export, DDP builder)
+    std::function<void()> showMastering;                // the EXPORTS window (3.76.0: what was called the Mastering window - Listening copy, Virtual Master, DDP, Atmos; its code keeps the name)
+    std::function<void()> showMasteringNow;             // 3.76.0: the top row's Mastering - the spectrogram window (showSpecEdit) as it is, or for the piece worked on last
+    std::function<void (const juce::Uuid& editId)> showSpecEdit;     // 3.74.0: the Spectrogram Editing window (SpecEditWindow.h) for this piece - one window; open already: it takes the piece
 
     // ---- the Take Display (take number, time of day and time left, on other screens) ----
     struct TakeDisplaySettings
@@ -138,6 +188,10 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     void applyTalkback();
     /** LTC (timecode as audio): the input it arrives on / the output it is sent on, from the project's settings. */
     void applyLtc (bool restartOutput = false);
+    /** 3.67.0: how late MIDI timecode arrives on this computer, in milliseconds - a setting of the computer (its network and rtpMIDI), not of a
+        project. Measured from the LTC IN menu. */
+    double mtcInOffsetMs();
+    void setMtcInOffsetMs (double ms);
     /** Chooses the driver input that carries LTC (-1 = none). The LTC track (recorded with every take) is made if there is none, and gets that input. */
     void setLtcInput (int inputChannel);
     /** The LTC track of the project (nullptr if there is none yet). */
@@ -159,7 +213,7 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     bool spaceWasDown = false, rWasDown = false;
     bool spaceHeldAfterStop = false;                     // the Space that stopped a recording is still held: no window acts on it
     static bool typingInTextBox();
-    static bool rKeyHasOwnJobHere();
+    static bool rKeyHasOwnJobHere (const keymap::Key& key);     // (3.69.0: the key that does R's job now)
     void remotePlayPause();                              // plays in the window you used last (take or edit), or stops
     void remoteMixer (int index) { if (toggleMixerAt) toggleMixerAt (index); }
     std::function<void (int)> toggleMixerAt;             // set by the application: opens / closes the mixer with this index (0 = the processing mixer)
@@ -204,6 +258,9 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     void setAlignOwner (const juce::String& owner);
     /** The piece the mixers should align for now: the one being recorded, played, or worked on (the take / edit window used last). */
     juce::String currentAlignOwner();
+    /** 3.43.0: the transport keys of a take or edit window (|< << Play/Stop >> >|), pressed for it from elsewhere: the transport row of the mixer that
+        plays its audio (MixerComponent::transportKey). */
+    enum class TransportKey { Start, Back, PlayStop, Forward, End };
     /** The take or edit window you last worked in registers how its Play button behaves; the remote's play / pause uses it. */
     void setTransportHandler (const void* owner, std::function<void()> fn) { transportOwner = owner; transportHandler = std::move (fn); }
     void clearTransportHandler (const void* owner) { if (transportOwner == owner) { transportOwner = nullptr; transportHandler = nullptr; } }
@@ -227,7 +284,11 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     std::function<void (const BounceContext&)> showBounce;
     std::function<void (const juce::Uuid& editId, juce::Component* parent)> showVideoExport;     // Export for video edit (3.2.0): the dialog, from the edit window's button
     std::function<void (const juce::Uuid& editId, juce::Component* parent)> showAafExport;       // Export AAF (3.3.0): the same, for the AAF
+    std::function<void (const juce::Uuid& editId)> showScore;                                    // 3.51.0: the edit's score (its PDF) in a window of its own (ScoreWindow.h; key "score:<edit id>")
+    std::function<void (const juce::Uuid& editId)> showVideo;                                    // 3.68.0: the edit's video picture in a window of its own (Video.h; key "video:<edit id>")
+    std::function<void (const juce::String& key, juce::Component* over)> bringWindowOver;        // 3.68.0: an open window of this key moved over the window 'over' is in (and to the front)
     std::function<void (const juce::Uuid& editId, juce::Component* parent)> showVersions;        // Find other versions (3.5.0): the window, from the edit window's right-click menu
+    std::function<void (const juce::File& pdf)> showTakeList;                                    // 3.85.0: the "Import a take list" window for this PDF (TakeListWindow.h; the file has been read once already and found to hold a list)
     std::function<bool (const juce::String& key)> windowIsOpen;       // is the program window with this key open ("trim:<edit id>", "bounce:<edit id>")? The edit window lights its Trim and Bounce Out buttons from it
     /** "Find missing audio files": the folder chooser and the search (the main window). Set by the main window. */
     std::function<void()> findMissingAudio;
@@ -238,6 +299,9 @@ struct AppContext : private juce::Timer, private juce::ChangeListener
     /** The last pitch correction / repair, so it can be undone (the new audio files stay on the disk; the originals were never touched). */
     int undoHold = 0;      // > 0 while a dialog is trying something out (pitch curve audition): the undo history is not written to meanwhile
     int saveHold = 0;      // > 0 while a fix's preview files are in a take or an edit (FixTools.cpp: PreviewApplied): the automatic save waits, so a crash can never leave the project pointing at them
+    /** 3.46.1: files a fix that was taken off again leaves behind, when the project file on the disk may name them (Noise mode: its fixes are in the edit at
+        once, and the automatic save writes them). They are deleted once the project has been saved without them - see OnceSavedBin. */
+    void deleteOnceSaved (const std::vector<juce::File>& files);
     std::function<void()> fixUndo;
     juce::String fixUndoLabel;
     /** Arms Undo fix: 'fn' puts the edit (or take window) 'id' back as it was before the fix. It is only good for the state the fix left - the hash of
@@ -279,9 +343,6 @@ public:
     bool deleteMixer (const juce::Uuid& mixerId);
     juce::Uuid recordTarget;                         // take window used by the main Record button (the one recorded into last)
     int alignTicks = 0;                              // (the watcher looks at which piece to align for three times a second)
-    struct DiscAlign { double end = 0.0; juce::String owner; };
-    std::vector<DiscAlign> discAlign;                // while a disc plays through the mixers: where each piece ends on the disc and the spot delays it has
-    juce::Uuid discToken;
     /** For the "Next Take / This Take" box: true while recording (number = the take being recorded), otherwise number = the next take of the take window
         counterTakeWindow() names - or 0 when no take window is open (the boxes, the Take Display and the Stream Deck then show a dash). */
     bool takeBoxInfo (int& number);
@@ -311,6 +372,29 @@ public:
     /** Plays the edit, crossfades included, from fromSec to toSec (-1 = to the end), on the edit timeline. goOnAfterLoop: a loop that is let go of
         (the edit window's Loop switched off) carries straight on past toSec; without it the pass finishes and it stops (the process windows). */
     juce::String playEdit (const juce::Uuid& editId, double fromSec, double toSec = -1.0, bool loop = false, bool goOnAfterLoop = false);
+    /** 3.42.0: plays a frozen earlier version of the edit ("Edit 2": version 2) from 'fromSec' on THAT version's timeline, through the edit's mixer as it is
+        now - to hear how a passage went before it was changed. The same arguments and rules as playEdit; the live version number plays the edit itself. */
+    juce::String playEditVersion (const juce::Uuid& editId, int version, double fromSec, double toSec = -1.0);
+
+    // ---- 3.54.0: look and listen (asked for on 11 November 2026). The Edit window's version keys show and play a frozen version without touching the
+    //      edit being worked on: 'pieces' is the frozen version the window shows and every play of the edit plays (0 = the working edit), 'mixer'
+    //      the frozen version whose settings the edit's mixer has for now (0 = the working mixer). The two are chosen separately: a key's left
+    //      half sets the pieces and leaves the mixer, its "+ Mixer" half sets both.
+    struct VersionView { int pieces = 0, mixer = 0; juce::var workingMixer; };
+    std::map<juce::Uuid, VersionView> versionViews;
+    int shownVersion (const juce::Uuid& editId) const { const auto it = versionViews.find (editId); return it != versionViews.end() ? it->second.pieces : 0; }
+    int shownMixer (const juce::Uuid& editId) const   { const auto it = versionViews.find (editId); return it != versionViews.end() ? it->second.mixer : 0; }
+    /** Shows version 'version' of the edit (its live number, or 0: the working edit), with its own mixer too when withMixer. An edit that is
+        playing goes on from the same music in what is shown now. Returns what went wrong ("" = done). */
+    juce::String showVersion (const juce::Uuid& editId, int version, bool withMixer);
+    /** Every edit back to its working pieces and its working mixer (the program closes, another project is opened, the Edit window closes: one edit). */
+    void endVersionViews();
+    void endVersionView (const juce::Uuid& editId);
+    /** After a project is opened: a mixer that was left with an older version's settings (the program stopped meanwhile) is put back as it was worked on. */
+    void restoreStashedMixers();
+private:
+    juce::String setShownMixer (const juce::Uuid& editId, int version);
+public:
     /** The edit window's visual guide on its own (its S button, 2.102): plays only the guide, where it stands on the edit's timeline, through the
         edit's own mixer on the guide's track - the same arguments and rules as playEdit. */
     juce::String playEditGuide (const juce::Uuid& editId, double fromSec, double toSec = -1.0, bool loop = false, bool goOnAfterLoop = false);
@@ -321,13 +405,11 @@ public:
     juce::String setEditGuide (const juce::Uuid& takeWindowId, const juce::Uuid& takeId, const juce::Uuid& trackId, juce::Uuid* editOut = nullptr);
     /** One clip of a disc audition: the edit and where it starts on the disc's timeline. */
     struct DiscPlayItem { juce::Uuid editId = juce::Uuid::null(); double startSeconds = 0.0; };
-    /** Plays the clips one after the other, each at its place on the disc timeline (the pauses between them are silence), through the mixers with the
-        edits' automation, from fromSec to toSec (-1 = to the end of the last clip). 'token' goes into playInfo.id so the caller knows it is its own playback. */
-    juce::String playDisc (const std::vector<DiscPlayItem>& items, double fromSec, double toSec, const juce::Uuid& token);
     /** One finished render (a stereo file made by the Mastering window) and where it starts on the disc's timeline. */
     struct RenderPlayItem { juce::File file; double startSeconds = 0.0; double rate = 0.0; juce::int64 frames = 0; };
     /** Plays the renders where they sit on the timeline (the pauses are silence; a tail that runs into the next piece is added to it), straight to the
-        driver outputs outFirst and outFirst + 1 at unity: no mixer, no gain change. Same position / token rules as playDisc. */
+        driver outputs outFirst and outFirst + 1 at unity: no mixer, no gain change. From fromSec to toSec (-1 = to the end of the last one); 'token' goes
+        into playInfo.id so the caller knows it is its own playback. */
     juce::String playRenders (const std::vector<RenderPlayItem>& items, double fromSec, double toSec, const juce::Uuid& token, int outFirst);
     /** Plays one region's raw files (no fades, no neighbours) on the timeline of the file's own samples:
         the trim window's 'play original A / B'. */
@@ -414,6 +496,8 @@ public:
     void rebuildPreampDriver();
     /** rate: the project's sample rate (3.9.0: chosen in ProjectRateChooser; 0 = not chosen yet - it is asked for before the first recording). */
     bool newProject (const juce::File& projectFile, double rate = 0.0);
+    /** 3.46.1: why a new project cannot be made at this file ("" = it can): a project is already there. New project never replaces one. */
+    static juce::String newProjectProblem (const juce::File& projectFile);
     bool openProject (const juce::File& projectFile);
     /** 3.9.0: puts up the sample-rate chooser for the open project (why: the sentence above the buttons) and, when a rate is picked, makes it the project's
         (only while it has no takes), the engine follows and the device is offered the rate (offerDeviceRate). */
@@ -446,6 +530,10 @@ public:
         int overruns = 0; juce::int64 lostSamples = 0; bool writeFailed = false;     // the main drive, this take
         int deviceStops = 0; bool deviceDown = false; bool deviceQuiet = false;      // the device: stopped during the take (count), down / not delivering right now
         int copiesBinned = 0; bool copyKept = false; double worstLagSeconds = 0.0;  // the second drive, this take
+        // 3.53.0: dropouts of this take (the audio thread's late blocks, and what the driver itself reports), each marked on the take where it
+        // happened (at most kMaxTakeMarks marks); the driver's count as last seen (-1: not looked at yet); the tick the take's notes are kept safe on
+        int dropouts = 0, takeMarks = 0, driverXruns = -1, notesTick = 0;
+        static constexpr int kMaxTakeMarks = 40;
         bool everRecorded = false;                   // (a take has run since the program started: the lamps show its outcome, not "idle")
         static constexpr size_t kMaxEvents = 200;
     } recordMonitor;
@@ -486,7 +574,6 @@ public:
     unsigned long messageThreadId = 0;                 // Windows' id of the main thread (for the thread listings)
     std::unique_ptr<StallWatch> stallWatch;           // logs every moment the message thread is held up (see StallWatch)
     bool skipFinalSave = false;                       // "Quit without saving": the last save when closing is left out
-    void restoreLastProject();
     /** After a plan rebuild: the mixers retired before it (a removed mixer, the mixers of a project that was open before) are freed with their
         plug-ins, a little later on the message thread (once every window has let go of them), if the rebuild freed the old plan. */
     void freeRetiredMixersSoon();
@@ -524,7 +611,16 @@ private:
     int minuteSeconds = 0;
     bool loadWasRecording = false;
     void tickLoad();
+    /** 3.53.0: every insert slot of the project - the strips' and the buses', of every mixer - with the name of its channel, its mixer and the
+        channel's colour (ARGB, 0 = none). fn returns true to stop. */
+    void forEachInsertSlot (const std::function<bool (InsertSlot&, const juce::String& channel, const MixerState&, juce::uint32 argb)>& fn);
+    void tellPluginsTheirChannels();                  // once a second: "Piano - The Egg Man EDIT" to every plug-in (PluginHost::setTrackName)
     void tickRecordMonitor();                        // the watcher, 10 Hz: samples the engine for the recording monitor and raises its notices
+    /** The takes whose files the engine has finished on the disk are taken in: their real waveforms are drawn, and a take whose file refused its last
+        moments is marked cut short. tellPerson: with a message (the watcher); without, only the log (closing). */
+    void takeInFinishedTakes (bool tellPerson);
+    /** 3.46.1: closing - waits until the last take's files (and the second drive's copies) are whole on the disk; see the function. */
+    void finishTakesBeforeClosing();
     void timerCallback() override;                   // autosave
     void changeListenerCallback (juce::ChangeBroadcaster*) override;   // re-plan the engine after structural edits
     // ---- saving (2.102). An automatic save is a snapshot taken here (a few tens of milliseconds) and written on the saver's thread, and it only
@@ -533,7 +629,10 @@ private:
     //      opening another project and closing wait for the saver, then write everything there and then.
     static constexpr juce::uint32 kAutosaveGapMs = 30000, kAutosaveLatestMs = 300000;
     void autosaveIfIdle();
-    void savedInBackground (BackgroundSaver::Result&, int generation);
+    void savedInBackground (BackgroundSaver::Result&, int generation, int snapshot);
+    OnceSavedBin onceSaved;                          // 3.46.1: files to delete once a save without them is on the disk
+    void savedWithout (int snapshot);                // the save made from that snapshot is on the disk
+    bool projectNamesFile (const juce::File&) const;
     void showSaveError (const juce::String& err, bool automatic);
     void retryFailedSave();                          // closing without saving: the automatic save that failed (if the last one did) is written again
     std::unique_ptr<Project::SaveJob> lastFailedJob; // the automatic save that failed, until a save gets through
@@ -543,6 +642,7 @@ private:
     std::shared_ptr<bool> saverAlive = std::make_shared<bool> (true);
     int saveGeneration = 0;                          // another project since a save was handed over: what it did is not this project's
     juce::uint32 lastAutosaveMs = 0, lastSaveErrorMs = 0;
+    juce::String channelsAskedFor, channelsGivenNoted;    // 3.78.1: "all channels" asked for once per device, rate and channel count (see syncWithDevice)
     juce::String channelsErrorShownFor;              // the device whose "not all channels could be enabled" message has been shown (once per device: see syncWithDevice)
     bool wholeSaveNext = false;                      // a window file could not be written: the next save is a full one, there and then
     void afterProjectReplaced();

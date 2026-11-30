@@ -1,6 +1,8 @@
 #pragma once
 #include "Common.h"
 #include "LowCut.h"
+#include "Surround.h"
+#include "HostTransport.h"
 #include <algorithm>
 
 namespace td
@@ -10,7 +12,9 @@ class InsertProcessor
 {
 public:
     virtual ~InsertProcessor() = default;
-    virtual void prepare (double sampleRate, int maxBlock, int numChannels) = 0;
+    /** layout: the channels it is given - 1 mono, 2 stereo, or a surround bus's format (BusFormat, 3.39.0: a plug-in on a 9.1.6 bus is told so;
+        Surround.h has the channel order). */
+    virtual void prepare (double sampleRate, int maxBlock, int layout) = 0;
     virtual void process (juce::AudioBuffer<float>&) = 0;   // audio thread
     virtual juce::String getName() const = 0;
     /** How many samples later this processor's output comes than its input (look-ahead, linear-phase filters ...). Valid after prepare(). */
@@ -33,6 +37,11 @@ public:
     virtual int          paramSteps (int) const             { return 0; }
     /** The plug-in's own words for a normalised value ("Off", "Bypassed", "Peak"), for the automation lanes; empty if it has none. */
     virtual juce::String paramText (int, float) const       { return {}; }
+    /** 3.39.0: the layout the plug-in is really running in, when it is not simply what prepare asked for ("stereo in, 9.1.6 out"; "stereo only: L and R
+        of the 9.1.6 bus"); empty when it is. For the slot's tooltip. Message thread. */
+    virtual juce::String layoutNote() const                  { return {}; }
+    /** 3.39.0: an offline render (a bounce): the plug-in may take its time (most do more when told). Called before prepare. */
+    virtual void setNonRealtime (bool)                       {}
 };
 
 /** A fixed delay for a block of channels: used to line up the paths of the mixer when plug-ins delay some of them (delay compensation).
@@ -66,6 +75,18 @@ struct PathDelay
     }
 };
 
+/** 3.81.1: what a plug-in did over a stretch of an offline render, counted by its slot (InsertSlot::countRender). Of the first two channels
+    handed to it. Bouncer::render writes it into the log, and compares the start of a render with the same start run again (see there). */
+struct RenderSums
+{
+    juce::int64 samples = 0, firstIn = -1, firstOut = -1;     // how much was counted; where sound (over -80 dB) first went in and first came out (-1: never)
+    float peakIn = 0.0f, peakOut = 0.0f;
+    double inSq = 0.0, outSq = 0.0, diffSq = 0.0;             // the energy that went in, that came out, and of the difference between the two
+    static constexpr int kSlices = 80;                        // the last two second by second (a block belongs to the second it starts in; all past the 80th in the last)
+    double outSl[kSlices] = {}, diffSl[kSlices] = {};
+    double inSl[kSlices] = {};                                // (3.83.0: and what went in, for the log's second-by-second lines)
+};
+
 /** One insert slot. The audio thread only ever try-locks, so loading a plugin can never block audio. The message thread's own locks give up after
     two seconds (a plug-in stuck inside its process call would otherwise hang the program along with the audio): set / take / reprepare then do
     nothing and say so. */
@@ -74,14 +95,15 @@ class InsertSlot
 public:
     static constexpr int kLockWaitMs = 2000;
 
-    /** Puts p in the slot (prepared first, outside the lock). False if the slot could not be locked in time: p is dropped and the slot is unchanged. */
-    bool set (std::unique_ptr<InsertProcessor> p, double sr, int maxBlock, int numCh) { return setKeeping (p, sr, maxBlock, numCh); }
+    /** Puts p in the slot (prepared first, outside the lock). False if the slot could not be locked in time: p is dropped and the slot is unchanged.
+        (The last argument is no longer used: a plug-in is prepared for the slot's own layout - see setLayout.) */
+    bool set (std::unique_ptr<InsertProcessor> p, double sr, int maxBlock, int = 2) { return setKeeping (p, sr, maxBlock); }
 
     /** As set(), but a plug-in the slot could not take stays in p (so the caller can put it back where it came from) instead of being dropped. */
-    bool setKeeping (std::unique_ptr<InsertProcessor>& p, double sr, int maxBlock, int numCh)
+    bool setKeeping (std::unique_ptr<InsertProcessor>& p, double sr, int maxBlock, int = 2)
     {
         if (p != nullptr)
-            p->prepare (sr, maxBlock, numCh);
+            p->prepare (sr, maxBlock, layoutCode);
         const int lat = p != nullptr ? juce::jmax (0, p->getLatencySamples()) : 0;
         std::unique_ptr<InsertProcessor> old;
         {
@@ -99,7 +121,7 @@ public:
         return true;
     }
 
-    bool clear (double sr, int maxBlock, int numCh) { return set (nullptr, sr, maxBlock, numCh); }
+    bool clear (double sr, int maxBlock, int = 2) { return set (nullptr, sr, maxBlock); }
 
     /** Message thread: takes the plug-in out of the slot (keeping all its settings) so it can be put in another slot. The slot is left empty.
         Null (and the slot unchanged) if it could not be locked in time. */
@@ -119,12 +141,29 @@ public:
     }
 
     /** The audio device (sample rate / buffer size) changed. Audio simply bypasses this slot meanwhile. */
-    void reprepare (double sr, int maxBlock, int numCh)
+    void reprepare (double sr, int maxBlock, int = 2)
     {
         TimedLock tl (lock);
         if (! tl.locked) { stuck(); return; }
-        if (proc != nullptr) { proc->prepare (sr, maxBlock, numCh); latency.store (juce::jmax (0, proc->getLatencySamples()), std::memory_order_relaxed); scratchSize (maxBlock); }
+        if (proc != nullptr) { proc->prepare (sr, maxBlock, layoutCode); latency.store (juce::jmax (0, proc->getLatencySamples()), std::memory_order_relaxed); scratchSize (maxBlock); }
     }
+
+    /** Message thread (3.39.0): the channels this slot's plug-in is given (see InsertProcessor::prepare): 2 = stereo, or the format of the surround
+        bus it sits on (or sends into). A plug-in already in the slot is prepared again for the new layout. False if the slot could not be locked in
+        time (the layout is not changed then). Project::applySlotLayouts keeps every slot's layout right. */
+    bool setLayout (int code, double sr, int maxBlock)
+    {
+        if (code == layoutCode) return true;
+        if (proc == nullptr) { layoutCode = code; return true; }      // (nothing to prepare: only the message thread changes 'proc')
+        TimedLock tl (lock);
+        if (! tl.locked) { stuck(); return false; }
+        layoutCode = code;
+        proc->prepare (sr, maxBlock, layoutCode);
+        latency.store (juce::jmax (0, proc->getLatencySamples()), std::memory_order_relaxed);
+        scratchSize (maxBlock);
+        return true;
+    }
+    int layout() const noexcept { return layoutCode; }        // message thread
 
     /** Message thread: asks the plug-in again how late it is (some change it while they work). Only the message thread ever changes 'proc', so no lock is needed. */
     void refreshLatency() noexcept
@@ -142,7 +181,13 @@ public:
     {
         const juce::SpinLock::ScopedTryLockType sl (lock);
         if (! sl.isLocked() || proc == nullptr) return;
-        if (! bypass.get()) { proc->process (b); return; }
+        currentSlotLatency() = posLat.load (std::memory_order_relaxed);      // (3.39.0: the plug-in's play head takes it off the transport position)
+        if (! bypass.get())
+        {
+            if (count == nullptr) { proc->process (b); return; }
+            countIn (b); proc->process (b); countOut (b);                // (3.81.1: only ever in a render's copy)
+            return;
+        }
         const int nc = juce::jmin (b.getNumChannels(), scratch.getNumChannels()), n = b.getNumSamples();
         if (nc < 1 || n > scratch.getNumSamples()) return;              // (no room: the plug-in misses this block, as before)
         for (int c = 0; c < nc; ++c) scratch.copyFrom (c, 0, b, c, 0, n);
@@ -176,8 +221,27 @@ public:
         compensation): written by the engine each time it builds its plan, read by the automation so a parameter move lands on the music drawn
         under it (see AutomationPlan). */
     std::atomic<int> autoLat { 0 };
+    /** 3.39.0: the same without the spot-mic alignment: what the plug-in in this slot is told as its play position is the transport's less this
+        (see currentSlotLatency). Written by the engine with autoLat. */
+    std::atomic<int> posLat { 0 };
     juce::String savedDescription, savedState;   // kept when a plugin could not be re-created
     juce::String savedName;                      // its name, for the slot to show as "<name> (not loaded)" (message thread; cleared with the two above)
+    /** 3.81.1: from now on this slot counts what its plug-in does (RenderSums). For a render's copy of the project only, before the render
+        runs: the live slots never count (their 'count' stays null, which is all the audio thread looks at). */
+    void countRender (int maxBlock, double sampleRate)
+    {
+        count = std::make_unique<RenderCount>();
+        count->in.setSize (2, juce::jmax (1, maxBlock));
+        count->sliceLen = juce::jmax ((juce::int64) 1, (juce::int64) std::llround (sampleRate));
+    }
+    juce::int64 countSliceLength() const noexcept { return count != nullptr ? count->sliceLen : 1; }
+    bool isCounting() const noexcept { return count != nullptr; }
+    /** The render's own thread, between blocks: what was counted since countRestart; the counting begun again; what was counted kept as "the
+        start" (for renderStart). */
+    RenderSums renderSums() const noexcept   { return count != nullptr ? count->now : RenderSums(); }
+    RenderSums renderStart() const noexcept  { return count != nullptr ? count->start : RenderSums(); }
+    void countRestart() noexcept             { if (count != nullptr) count->now = RenderSums(); }
+    void countMarkStart() noexcept           { if (count != nullptr) count->start = count->now; }
     /** How many times a message-thread lock gave up because the audio thread never let go (a plug-in stuck in its process call). */
     static std::atomic<int>& stuckCount() noexcept { static std::atomic<int> n { 0 }; return n; }
 private:
@@ -193,13 +257,61 @@ private:
         juce::SpinLock& lk; bool locked = false;
     };
     void stuck() { stuckCount().fetch_add (1); juce::Logger::writeToLog ("A plug-in did not let go of its insert slot for " + juce::String (kLockWaitMs) + " ms (stuck in its process call?): the slot was left as it was"); }
-    void scratchSize (int maxBlock) { if (maxBlock <= 0) scratch.setSize (0, 0); else if (scratch.getNumChannels() < kMaxTrackChannels || scratch.getNumSamples() < maxBlock) scratch.setSize (kMaxTrackChannels, maxBlock, false, false, true); }
+    void scratchSize (int maxBlock) { if (maxBlock <= 0) scratch.setSize (0, 0); else if (scratch.getNumChannels() < kMaxBusChannels || scratch.getNumSamples() < maxBlock) scratch.setSize (kMaxBusChannels, maxBlock, false, false, true); }
+    struct RenderCount { RenderSums now, start; juce::AudioBuffer<float> in; juce::int64 sliceLen = 48000; };
+    std::unique_ptr<RenderCount> count;           // (3.81.1) null except in a render's copy: see countRender
+    void countIn (const juce::AudioBuffer<float>& b) noexcept
+    {
+        auto& c = *count;
+        const int nc = juce::jmin (2, b.getNumChannels()), n = juce::jmin (b.getNumSamples(), c.in.getNumSamples());
+        double i2 = 0.0;
+        for (int ch = 0; ch < nc; ++ch)
+        {
+            c.in.copyFrom (ch, 0, b, ch, 0, n);
+            const float* x = b.getReadPointer (ch);
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = std::abs (x[i]);
+                if (a > c.now.peakIn) c.now.peakIn = a;
+                if (a > 1.0e-4f && c.now.firstIn < 0) c.now.firstIn = c.now.samples + i;
+                i2 += (double) x[i] * x[i];
+            }
+        }
+        c.now.inSq += i2;
+        c.now.inSl[(int) juce::jmin ((juce::int64) RenderSums::kSlices - 1, c.now.samples / c.sliceLen)] += i2;
+    }
+    void countOut (const juce::AudioBuffer<float>& b) noexcept
+    {
+        auto& c = *count;
+        const int nc = juce::jmin (2, b.getNumChannels()), n = juce::jmin (b.getNumSamples(), c.in.getNumSamples());
+        double o2 = 0.0, d2 = 0.0;
+        for (int ch = 0; ch < nc; ++ch)
+        {
+            const float* y = b.getReadPointer (ch); const float* x = c.in.getReadPointer (ch);
+            for (int i = 0; i < n; ++i)
+            {
+                const float a = std::abs (y[i]);
+                if (a > c.now.peakOut) c.now.peakOut = a;
+                if (a > 1.0e-4f && c.now.firstOut < 0) c.now.firstOut = c.now.samples + i;
+                o2 += (double) y[i] * y[i];
+                const double d = (double) y[i] - x[i];
+                d2 += d * d;
+            }
+        }
+        const int sl = (int) juce::jmin ((juce::int64) RenderSums::kSlices - 1, c.now.samples / c.sliceLen);
+        c.now.outSq += o2; c.now.diffSq += d2; c.now.outSl[sl] += o2; c.now.diffSl[sl] += d2;
+        c.now.samples += n;
+    }
     mutable juce::SpinLock lock;
     std::unique_ptr<InsertProcessor> proc;
     juce::AudioBuffer<float> scratch;             // the copy a bypassed plug-in is run on (sized on the message thread, in set / reprepare)
+    int layoutCode = 2;                           // message thread: see setLayout
     std::atomic<bool> loadedHint { false };
     std::atomic<int> latency { 0 };
 };
+
+/** A slot that holds something: a plug-in, or one kept with its settings that could not be started. Message thread. */
+inline bool slotInUse (const InsertSlot& s) { return s.isLoaded() || s.savedDescription.isNotEmpty(); }
 
 /** One send: a copy of a channel's signal going to another channel of the same mixer (an audio track, an internal bus or an external bus).
     Turned by a dial on the strip; can be taken before or after the fader and can have up to two VST3 inserts in its own path
@@ -219,6 +331,26 @@ struct SendState
         can bring it in (a send was only connected when it was on as the plan was built, so one faded up from off by a lane was never heard).
         Set and cleared by AutomationPlan::begin / end, message thread. */
     std::atomic<bool> autoHeld { false };
+    /** 3.39.0: where a mono or stereo source lands in a surround bus (see surround::PanPos and pointGains). Only used when this send (or this
+        output) goes into a surround bus from a mono / stereo channel; saved with the send once it differs from the defaults (front, ear level,
+        following the channel's own pan). */
+    Param panX { 0.0f }, panY { 1.0f }, panZ { 0.0f }, panWidth { 1.0f }, panSpread { 0.0f }, panCentre { 1.0f };
+    Flag  panFollow { true };
+    surround::PanPos panPos() const noexcept
+    {
+        surround::PanPos p;
+        p.x = panX.get(); p.y = panY.get(); p.z = panZ.get(); p.width = panWidth.get(); p.spread = panSpread.get(); p.centre = panCentre.get(); p.followPan = panFollow.get();
+        return p;
+    }
+    void setPanPos (const surround::PanPos& p) noexcept
+    {
+        panX.set (p.x); panY.set (p.y); panZ.set (p.z); panWidth.set (p.width); panSpread.set (p.spread); panCentre.set (p.centre); panFollow.set (p.followPan);
+    }
+    bool panIsDefault() const noexcept
+    {
+        const surround::PanPos d;
+        return panX.get() == d.x && panY.get() == d.y && panZ.get() == d.z && panWidth.get() == d.width && panSpread.get() == d.spread && panCentre.get() == d.centre && panFollow.get() == d.followPan;
+    }
     bool active() const noexcept      { return gainDb.get() > kSendOffDb; }
     bool inPlan() const noexcept      { return active() || autoHeld.load (std::memory_order_relaxed); }
 };
@@ -255,7 +387,9 @@ struct StripState
     SendState outSend;                // how the output is carried (always at unity, after the fader)
     SendList sends;
     LowCut lowCut;                    // the LC key: a high-pass before the inserts (zero latency; linear phase when asked for - see LowCut.h)
-    InsertSlot slots[kNumSlots];
+    Flag  polarity { false };         // 3.31.0: the polarity key (Ø): every channel of the strip inverted, just after the low cut (saved as "polarity" when on)
+    float lastPol = 1.0f;             // audio thread only: the polarity of the previous block (+1 / -1: a change is ramped through zero over one block)
+    InsertSlot slots[kChanSlots];     // [0 .. kNumSlots - 1] before the fader; [kPostSlot] after it (3.40.0: run only while the project's post-fader switch is on)
     Param meterL, meterR;             // peak since last read (UI resets)
     Param rmsL, rmsR;                 // RMS level (linear, about 300 ms window), updated every block
     std::atomic<juce::uint32> vcaMask { 0 };   // bit n set: this strip is controlled by VCA number n+1 (of this mixer)
@@ -279,7 +413,8 @@ struct BusState
     float lastIn = 1.0f;              // audio thread only
     Param gainDb { 0.0f };
     Flag  mute, solo;                 // solo: Int Bus only (soloing a bus keeps everything that feeds it open)
-    std::atomic<int> outFirst { -1 }; // Ext Bus only: first driver output of its stereo pair (-1 = goes nowhere)
+    std::atomic<int> outFirst { -1 }; // Ext Bus only: first driver output of its stereo pair (-1 = goes nowhere); a surround Ext Bus: of its speaker channels, one output each, in order (3.39.0)
+    std::atomic<int> hpFirst { -1 };  // Ext Bus in a monitor format (9.1.6 + headphones ...) only: first driver output of its headphone pair (-1 = goes nowhere)
     Flag  isMain { false };           // Ext Bus only: one of this mixer's MAIN outputs. Strips whose output is 'Main' go to every Ext Bus ticked so (several may be),
                                       // which also play whatever is sent to them. None ticked: 'Main' goes nowhere.
     Flag  outOn { false };             // Int Bus only: its output (after the fader) is connected to outDest
@@ -287,10 +422,18 @@ struct BusState
     SendState outSend;
     SendList sends;                   // Int Bus only
     LowCut lowCut;                    // Int Bus only: the LC key, before the inserts
-    InsertSlot slots[kNumSlots];
+    Flag  polarity { false };         // Int Bus only (3.31.0): the polarity key, just after the low cut
+    float lastPol = 1.0f;             // audio thread only (see StripState)
+    InsertSlot slots[kChanSlots];     // as StripState's: kPostSlot is the post-fader one (3.40.0)
     Param meterL, meterR;
     Param rmsL, rmsR;
     Param remotePkL, remotePkR;       // Ext Bus: peak since the control port (Stream Deck dials) last looked - its own meter, independent of the mixer window's
+    /** 3.39.0: the meter of each channel of a surround bus (fermata's channel order: Surround.h), peak since the mixer window last read and RMS, as
+        meterL / rmsL are for a stereo bus. For a surround bus meterL / meterR (and the remote ones) carry the loudest channel of each side (the centre
+        and LFE count for both), for everything that shows only two. */
+    Param chPeak[kMaxBusChannels];
+    Param chRms[kMaxBusChannels];
+    float chMs[kMaxBusChannels] {};            // audio thread only: the mean square behind chRms
     std::atomic<juce::uint32> vcaMask { 0 };   // Int Bus: bit n set = controlled by VCA number n+1 (an Ext Bus is never controlled)
     float lastGain = 0.0f, lastPre = 0.0f, msL = 0.0f, msR = 0.0f;
     std::atomic<int> autoLatIn { 0 }, autoLatOut { 0 };    // see StripState
@@ -330,6 +473,11 @@ struct MixerState
         again (the + button). Message thread only. */
     std::vector<juce::Uuid> hiddenStrips;
     bool isStripHidden (const juce::Uuid& trackId) const { return std::find (hiddenStrips.begin(), hiddenStrips.end(), trackId) != hiddenStrips.end(); }
+    /** 3.58.0: Int Buses, Ext Buses (not a main output) and VCAs moved sideways among the strips of THIS mixer's window: each sits right after the
+        strip 'after' (an audio track, a bus or a VCA; null = before all of them). One with no entry is in its usual place (Int Buses after the
+        audio tracks, then Ext Buses, then VCAs). Only where the window shows them: the sound does not change. See StripOrder.h. Message thread only. */
+    struct StripPlace { juce::Uuid strip = juce::Uuid::null(), after = juce::Uuid::null(); };
+    std::vector<StripPlace> stripPlaces;
 
     /** Audio thread: what the VCAs in 'mask' do to a strip: their gains multiplied together, or 0 when one of them is muted. For the VCAs in
         'ownMask' the strip's own automated value (own[i]) is used instead of the VCA's fader. */

@@ -53,6 +53,10 @@ struct EditorHost
     std::function<void()> cancel;                                            // the user pressed Cancel
     std::function<bool()> spaceIsTaken;                                      // true while the Space key belongs to the host (a take is recording: Space stops it): Space does nothing here then (3.1.2)
     bool leaveUnchangedOk = false;                                           // one stream window of an Out / In pair: "Write back to clip" with nothing changed means "leave this stream as it is" (the host handles that)
+    /** One stream window of an Out / In pair (3.41.0): how much of this stream is heard at this time (seconds from the start of the audio), 0..1 -
+        its take's own fades at the edit point. Drawn over the picture as a green layer: strongest where the take is heard in full, fading with the
+        take and gone where it has faded out, so it shows which take makes the sound at every moment. Null: no layer. */
+    std::function<float (double sec)> heardGain;
     std::function<void (const juce::String&)> log;                           // errors and notes for the log file
     std::function<juce::String (const juce::String& key)> loadSetting;       // remembered settings of the View block (empty = none saved)
     std::function<void (const juce::String& key, const juce::String& value)> saveSetting;
@@ -109,7 +113,6 @@ private:
     void clearChanges();
     void undoStep();
     void redoStep();
-    void pushHistory();
     void audition();
     void auditionAny();                              // the one Audition button: the note, the voices or the brush stroke, whichever is being worked on
     void afterAudition(); bool autoPlayNext = false, extProgress = false;
@@ -172,12 +175,13 @@ private:
 
     // ---- the parts
     std::unique_ptr<View> view;
-    std::unique_ptr<Worker> worker;
+    Worker* worker = nullptr;                 // the job started last (3.45.1: it deletes itself once let go - see Worker::release - and is never waited for)
     juce::Label status, noteInfo, tipLabel;
     juce::TextButton startBtn { "|<" }, endBtn { ">|" }, isoBtn { "Isolate" }, playBtn { "Play" }, stopBtn { "Stop" }, loopBtn { "Loop" }, originalBtn { "Original" }, writeBtn { "Write back to clip" }, cancelBtn { "Cancel" };
     double progressValue = 0.0; juce::ProgressBar bar;
     // Note Selection
     juce::Label nameCap { {}, "meant to be" }; juce::TextEditor nameBox; juce::TextButton downBtn { "dn" }, upBtn { "up" }, remeasureBtn { "Measure again" };
+    juce::TextButton togetherBtn { "Tune them together" };     // 3.80.0: beside Measure again while voices were kept apart - ticks "Tune it all together" and measures again
     juce::TextButton tipUse { "Use it" }, tipIgnore { "Ignore" };
     // sections
     std::vector<std::unique_ptr<Section>> sections; int openIdx = -1;
@@ -191,7 +195,7 @@ private:
     struct SeeStrip { juce::Label name; juce::TextButton m { "M" }, s { "S" }; juce::Slider g; };
     std::vector<std::unique_ptr<SeeStrip>> seeStrips; juce::Component seeHolder; juce::Viewport seeView;
     juce::ComboBox partialBox; juce::ToggleButton matchBox { "Level smoothing" }; juce::ToggleButton advancedBtn { "Advanced" };
-    juce::ToggleButton oneVoiceBox { "One voice only" };     // only one singer / instrument on this note: nothing is looked for beside it
+    juce::ToggleButton oneVoiceBox { "Tune it all together" };     // (3.80.0: was "One voice only") nothing is looked for beside the note, nothing is kept apart from it
     juce::TextButton auditionBtn { "Audition" }, applyBtn { "Apply correction" }, deselectBtn { "Deselect" }, clearBtn { "Clear changes" }, undoBtn { "Undo" }, redoBtn { "Redo" };
     juce::TextButton zoomTIn { "+" }, zoomTOut { "-" }, zoomPIn { "+" }, zoomPOut { "-" }, loopClearBtn { "Clear loop" };
     juce::Label zoomCap { {}, "Zoom time" }, pitchCap { {}, "pitch" }, loopCap { {}, "Loop markers" }, detailCap { {}, "Detail" };

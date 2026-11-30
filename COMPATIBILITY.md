@@ -1,0 +1,346 @@
+# fermata and fermata:Live: the compatibility contract
+
+This repository builds **two programs from one shared core**:
+
+| Program | Its own code (only its own work changes this) | Its version number is set in |
+|---|---|---|
+| **fermata**, the studio recording and editing program | `src/Main.cpp`, `src/ui/`, `src/reharmoniser/` | `CMakeLists.txt` (`FERMATA_VERSION`), history in `CHANGELOG.md` |
+| **fermata:Live**, the live-concert recorder (file name `fermata-Live.exe`) | `src/live/` | `src/live/Live.cmake` (`FERMATA_LIVE_VERSION`), history in `LIVE-CHANGELOG.md` |
+| **shared**, built into both | see [Shared code](#shared-code) below | `src/core/Compat.h` (the contract's numbers) |
+
+The two programs are worked on together (one conversation for both, since 6 November 2026) but built and released separately, each with its own version. They must always be able to open each other's projects. This file
+lists what they share and the rules that keep them compatible. **Read it before changing anything shared.**
+`tests/compat_test.cpp` checks the numbers in the box below against the code, so the two cannot drift apart without the check failing.
+
+## The numbers
+
+These lines are checked by `tests/compat_test.cpp`. Keep each line's wording exactly as it is and change only the values, together with the code
+they name (`src/core/Compat.h`, `Project::kProjectRates` in `src/core/Project.h`).
+
+```text
+Contract version: 3
+Project file: "Fermata project", version 1
+Sample rates (Hz): 44100 48000 96000 192000
+Live session index: "fermata:Live session", version 1
+```
+
+## Shared code
+
+Everything listed here is built into BOTH programs, so a change to any of it changes both.
+
+- `src/core/`: every file in it. That covers the project file and its takes, windows and mixers; the audio engine, playback and recording; the
+  preamps; ReTouch's, Denoise's and De-click's processing; the workers and CPU core reservation; the control port (`RemoteHub.h`, which the
+  recorder process also listens on); and the crash reports. Its `.cpp` files are listed once, in `cmake/SharedCore.cmake`.
+- `cmake/SharedCore.cmake`: that list, plus the JUCE settings and Windows audio drivers (ASIO, WASAPI) that both programs are built with.
+- `src/reharmoniser/third_party/pocketfft_hdronly.h`: the FFT the shared denoiser uses (`src/core/DenoiseFft.cpp`), and (fermata 3.37.0) the spectral
+  pictures' and the ReTouch fixes' (`dsp::FastFFT`, in the same file).
+- `src/core/DeHum.h` (fermata 3.44.0, fermata:Live 0.7.0): the De-Hummer - the hum finder and remover behind the De-hum tab of the shared ReTouch window
+  (`FixSpec::Kind::Dehum` in `src/core/AudioOps.h`). Header-only; it uses the shared denoiser's FFT. No file format: a de-hum is a fix like the others.
+- `third_party/signalsmith-stretch/`: the time-stretcher the shared ReTimEr code uses (`src/core/Retime.cpp`).
+- `tests/compat_test.cpp`, `tools/compat-check.sh`, `COMPATIBILITY.md`, `CLAUDE.md`: the check, and the rules themselves.
+- **fermata's look** (contract 3: fermata:Live's windows are drawn with it). These files stay in fermata's folder, unchanged, and are shared from
+  there: `src/ui/Uikit.h`, `src/ui/FermataLookAndFeel.h`, `src/ui/FontData.cpp`, `src/ui/FontData2.cpp`, `src/ui/WaveColor.h`, `src/ui/WaveStore.h`,
+  `src/ui/WaveThumb.h`, `src/ui/WinOwner.h`, `src/ui/WinOwner.cpp`, `src/ui/MixerLook.h`, `src/ui/DeskLook.h`, `src/ui/ValueEntry.h`,
+  `src/ui/WaveDraw.h`, `src/ui/MarkerStrip.h`, `src/ui/TimeReadout.h`, `src/ui/TalkbackGlow.h`, `src/ui/BusyWindow.h`, `src/ui/ThemeSwitch.h` (fermata:Live
+  0.9.0: the switching between the UI styles, the desk's colours and light and dark - fermata:Live offers the same choice). Each of them may include only
+  the others in this list and `src/core` (never `AppContext.h` or any other file of fermata's windows), and fermata:Live includes nothing else from
+  `src/ui`. The check enforces both. A change to one of them changes how both programs look: build and look at both.
+- **fermata's closing log and closing safety net** (fermata 3.15.0 / 3.17.0; shared from fermata:Live 0.3.1, which uses them in its window, its
+  recorder and its Fixer): `src/ui/ClosingLog.h`. It stays in fermata's folder, unchanged, under the same rules as the look files above. A change to
+  it changes how both programs close. (Its safety net's log lines name "Fermata" in fermata:Live's logs too.)
+- **fermata's ReTouch window** (fermata 3.35.0; shared from fermata:Live 0.4.0, whose Fixer opens it - the Primary has none): `src/ui/SpectralWindow.h`.
+  The spectral picture with its selection tools (Rectangle, Time, Brush, feathering) and harmonics, and the window round it (ReTouch, Gain,
+  De-click, Denoise, Consonants). It stays in fermata's folder under the same rules as the look files above (it includes only them and `src/core`).
+  From fermata 3.52.0 it includes `src/ui/BusyLabel.h` (the stall watch's label, header only), which is shared with it under the same rules.
+  It knows neither program: each hands it a `RepairContext` - how to read the audio, make the fixes, play them and keep them (fermata: new files
+  in the take or edit; the Fixer: a fix version). A change to it changes both programs' ReTouch: build and try both.
+
+- **The keys** (fermata 3.69.0, fermata:Live 0.10.16): `src/ui/KeyMap.h` (the keys that can be changed: what a key press becomes where the
+  keyboard is, and the key file both programs read - `Documents\Fermata\Hot keys in use.fermatakeys`), `src/ui/HotKeysLines.h` (every key of
+  both programs - fermata's list and fermata:Live's - with what it does: the standard keys) and `src/ui/HotKeysWindow.h` (the HotKeys window,
+  each program showing its own list). They stay in fermata's folder under the same rules as the look files above (they include only them and
+  `src/core`). Each program knows both lists, so each keeps the other's keys when it saves the file. A change to a window's keys in either
+  program is a change to its line in HotKeysLines.h.
+- **Windows that fit the screen** (fermata 3.71.0, fermata:Live 0.10.18): `src/ui/FitLayout.h`. A window's contents that would be squashed get a
+  scroll bar instead (`WindowFit`, in `ToolWindow` - `src/ui/Uikit.h` - and in every dialog and window of both programs), a page's rows close up
+  their gaps first (`fit::stack`), and no window is bigger than its screen (`fit::keepOnScreen`). It stays in fermata's folder under the same rules
+  as the look files above (it includes only JUCE). A change to it changes how every window of both programs fits: build and look at both
+  (`tools/fit-check.sh` looks at fermata's windows on small screens).
+A file from one program's own folder joins this list as soon as the other program uses it (as fermata's look did in contract 3). From then on it is
+shared, and the rules below apply to it.
+
+## The rules
+
+1. **Share, never copy.** When fermata:Live needs something fermata has, it uses fermata's file and that file joins the shared list. A copy would
+   drift apart from the original without anyone noticing.
+2. **Shared code uses only shared code.** Nothing in `src/core` includes or calls a program's own code (`src/ui`, `src/live`, `src/Main.cpp`,
+   Re-HarmoniSer's own files), because the other program does not have it. The check enforces this. A program hands the shared code what it needs
+   through the shared code's own interfaces (`std::function` hooks, abstract classes), as fermata already does with its plug-in hosting.
+3. **One project file, read and written only by the shared code.** Each program rebuilds the project file from what it understands when it saves,
+   and anything it does not understand is dropped. So everything either program keeps in a project must be in the shared model and in its loading
+   and saving in `src/core/Project.cpp`, never in a program's own code. This includes fermata:Live's takes, flags, Fixer replies and fix versions.
+   Otherwise the other program would silently lose them the first time it saved.
+4. **The project file only grows.** Keys are added and never renamed, removed or given a new meaning. A key that is missing means its old default,
+   so an older project still opens. That is why its version is still 1. A change that cannot follow this rule raises the project file's version (in
+   `src/core/Compat.h` and the box above), and both programs must then read both versions.
+5. **One list of sample rates.** Both programs offer `Project::kProjectRates` and nothing else. The number of channels at each rate comes from the
+   audio driver and is never written into the code.
+6. **A change to shared code keeps both programs building and the checks passing**: `tools/compat-check.sh`, `tools/sandbox-check.sh`, and the
+   syntax checks of both programs' windows (see `CLAUDE.md`). The GitHub build builds both programs and runs the compatibility check on every upload.
+7. **Numbers change on purpose.** A new shared file format, or a change to one, gets its name and number in `src/core/Compat.h` and a line in the
+   box above, raises the contract version, and gets a check in `tests/compat_test.cpp` showing that the other program reads it. The check fails
+   until all of these agree.
+8. **Each program keeps its own version and history.** fermata's version is in `CMakeLists.txt` and its history in `CHANGELOG.md`. fermata:Live's
+   version is in `src/live/Live.cmake` and its history in `LIVE-CHANGELOG.md`. A change to shared code goes in the history of the program whose
+   work it was, under a line that starts **Shared:**, so the other program's next build knows to mention it.
+
+## The files the programs share
+
+| File | What it is | Written and read by |
+|---|---|---|
+| `<project>.fermata` | the project file (JSON), `"format": "Fermata project"` | `src/core/Project.cpp` |
+| `Take Windows/*.fmtake`, `Edit Windows/*.fmedit`, `Mixer Windows/*.fmmix` | each take window, edit and mixer, in a file of its own | `src/core/Project.cpp` |
+| `Recorded Media/*.wav` | the recordings: one WAV (BWF) per track per take | `src/core/TakeWriter.h`, `src/core/AudioEngine.cpp` |
+| `Recorded Media/<window>/Live Chunks/<session>/` | a live recording as fermata:Live writes it (contract 2): `session.json`, the index (`"format": "fermata:Live session"`), and the chunk files `<track>.c000012.wav`, 30 seconds each, complete BWF WAVs | `src/live/SessionIndex.h`, `src/live/DriveWriter.cpp` - written and read by fermata:Live only |
+
+**The Live Chunks folder (contract 2).** fermata:Live records every session in chunks, in a `Live Chunks` folder inside the take window's
+folder (and in the same place on each backup drive, under a folder named after the project). After Stop it merges a take's chunks into ordinary
+take files in the take window's folder - named and tagged exactly as fermata records them (`005 - First half - Main pair.wav`, 24-bit BWF with
+the time of day and the "<window> / <take> / <track>" description) - checks them sample for sample against the chunks, and puts the take into the
+project with the shared `Project` code (`src/live/TakeRegister.h`): a take group with its files, length, time, and a marker per gap. So fermata
+opens a live recording as its own, with nothing to read in the index. fermata must leave a `Live Chunks` folder alone: it holds recordings not yet
+merged (fermata:Live merges them when it next opens the project), and the chunks of merged takes go by themselves. "Create copy of entire project"
+copies it like everything else, which is fine.
+
+**Flags, replies and fix versions (contract 3).** They live in the project file, read and written by the shared code, so fermata keeps them:
+- **A flag** is a take window marker (`Marker` in `src/core/Markers.h`) with `flag` set, the Primary's `note`, the time it was pinned
+  (`pinnedAt`) and the Fixer's `replies` (text, who, when). Its `name` is `flagName (note, replies)` - "Flag: horn crack bar 34 | Fixer: fixed" - so
+  fermata shows it as an ordinary marker. An ordinary marker is saved exactly as before (the new keys are only written for a flag).
+- **A note** (fermata:Live 0.5.0, still contract 3) is a take window marker with `liveNote` set: a station's own jotting, its text in `note`, who
+  wrote it (`by`, the name the station was given) and its station (`station`: "Primary" or "Fixer"), and `pinnedAt`. Its `name` is
+  `noteName (text, by)` - "Note (Sam): the cello's chair creaks" - so fermata shows it as an ordinary marker. A flag also keeps `by` and `station`
+  from 0.5.0. The keys are written only when set, so an older flag and an ordinary marker are saved exactly as before.
+- **A fix version** is an entry of the take window's `fixVersions` (`FixVersion` in `src/core/Takes.h`): the take, the span it replaces (the
+  take's samples), one file per track holding the fixed span, what was done, the flag it answers, the version it retries, and its `state`
+  (0 waiting for review, 1 approved, 2 not used). The recording itself is never changed. **fermata's part, still to be built:** a review that goes
+  through the versions one at a time, plays each against the original, and sets `state` (approve, or ask the Fixer for another attempt); an
+  approved version is put into an edit the way fermata puts any fix in. Until then fermata keeps the versions as they are.
+- fermata:Live's recorder also keeps the flags and versions of a session in its index (`flags`, `fixes`), so nothing is lost if the Primary's
+  window is closed while the Fixer works; the Primary's window puts them into the project.
+- **Reading a project another program writes**: `Project::readOnlyLoads` (off unless a program sets it) makes `Project::load` mend nothing on
+  disk - a file it cannot read is read from its `.bak`, but neither is moved or copied (`filesync::readJsonWithBackup`'s `repair`). fermata:Live's
+  Fixer sets it: a read that fell between the Primary's two renames of a save would otherwise put the previous save back. fermata does not set it.
+
+## Still to decide
+
+- **A project open in two programs at once.** Nothing stops fermata and fermata:Live from opening the same project together today, and their saves
+  would overwrite each other. A project lock in the shared code, which both programs respect, is still to be added (fermata:Live's Primary window
+  build is the natural place). Until then: open a project in one program at a time.
+- **The program's name in recorded files.** fermata:Live's own recorder writes "fermata:Live <version>" as the software and "Fermata" as the BWF
+  originator (as fermata does, so re-linking reads the files the same way). The shared audio engine is not used for recording by fermata:Live.
+
+## History
+
+- **Contract 1** (fermata 3.30.2, fermata:Live 0.1.0): the repository holds both programs. The shared core is `src/core` as it was in fermata
+  3.30.1, with nothing in it changed. Added: `src/core/Compat.h`, this file, the check, and the frame of fermata:Live.
+- **Contract 2** (fermata 3.30.2, fermata:Live 0.2.0): the live session index and the Live Chunks folder (above). `src/core/Compat.h` names the
+  index's format; nothing else in the shared core changed.
+- **Contract 3** (fermata 3.30.2, fermata:Live 0.3.0): flags (with notes and replies) on take window markers, fix versions in take windows (above),
+  and fermata's look shared with fermata:Live (the `src/ui` files listed under Shared code). fermata's own behaviour is unchanged: an ordinary marker
+  and a take window without fix versions are saved byte for byte as before.
+  - Still contract 3 (fermata 3.35.0, fermata:Live 0.4.0): fermata's ReTouch window (`src/ui/SpectralWindow.h`) joined the shared files, for the
+    Fixer. No file format changed, so the number stays.
+  - Still contract 3 (fermata 3.39.0): surround Int and Ext Buses (`docs/SURROUND.md`). The project file gained keys, none changed: a bus's
+    `"format"` ("9.1.6" ...; missing = stereo, as every bus was), a send's `"surroundPan"` and an output's `"outSurroundPan"` (missing = the
+    defaults), an Ext Bus's `"hpFirst"` (missing = -1). fermata:Live reads and writes them through the shared code and never looks at them: its own
+    mixer only uses a project's first mixer's main Ext Bus, which is always stereo (a surround Ext Bus is never a main output). The shared engine
+    runs a stereo project exactly as before.
+  - Still contract 3 (fermata:Live 0.5.0): notes on take window markers (`liveNote`, `by`, `station`; above). The project file gained keys, none
+    changed, written only when set. fermata keeps them when it saves (through `src/core/Project.cpp`) and shows a note as an ordinary marker.
+    fermata's WaveColour analysis of one block became `WaveColorCache::BlockAnalyser` (`src/ui/WaveColor.h`), unchanged in what it gives, so
+    fermata:Live colours its live waveforms the same way.
+  - Still contract 3 (fermata 3.40.0): the post-fader slot. The project file gained keys, none changed: the project's `"postFaderSlots"` (true;
+    missing = off) and a strip's or bus's `"postSlot"` (a list of one slot, as `"slots"`; missing = empty). Both are written only when used, so a
+    project that does not use them is saved as before, and the `"slots"` list still holds the four slots before the fader (an older version reads a
+    project with a post-fader plug-in as one without it). The shared engine runs a project without the switch exactly as before; fermata:Live has no
+    switch for it.
+  - Still contract 3 (fermata 3.40.0): the Atmos tab. The mastering settings gained one key, `"atmos"` (the ticked buses, the LFE low-pass and its
+    frequency, dither, the folder), written only once something differs from the defaults, and `"view"` can now be 3 (an older fermata clamps it
+    to its own tabs). New shared file `src/core/AdmWriter.h / .cpp`, in `cmake/SharedCore.cmake`, used by fermata's Mastering window only.
+  - Still contract 3 (fermata 3.42.0): edit versions ("Edit 1", "Edit 2" ...). An edit (in its `.fmedit` file) gained keys, none changed, written
+    only when used: `"versions"` (a list of the frozen earlier versions, each `{number, subheading, frozenAt, laneShown, edit, mixer}` - `edit` a
+    whole edit in the same shape as the edit itself, with no versions of its own; `mixer` a mixer snapshot), `"subheading"` and `"compareWith"`.
+    Missing = no versions: the edit is Edit 1, as every edit was. A program from before reads such an edit as it is (the live version) and would
+    drop the frozen ones if it saved it; fermata:Live carries them through unchanged (`src/core/Project.cpp`) and shows nothing of them. The
+    listening copy's page and its notes file gained `"version"` (missing = not said: the comments go to the live version). New shared header
+    `src/core/EditVersions.h` (freezing, comparing, putting back; header only), used by fermata's windows only.
+  - Still contract 3 (fermata 3.50.0, fermata:Live 0.10.0): volume areas (`VolumeArea`, `src/core/Edit.h`; `src/core/VolumeAreas.h`). The project
+    file gained a key, none changed: an edit's `"volumeAreas"` (missing = none), written only when the edit has one. fermata:Live reads and
+    writes it through the shared code and never looks at it. The shared player multiplies an edit's areas into what it plays
+    (`segmentsForEdit`); an edit without areas plays exactly as before. An older fermata does not read the key: it plays such an edit
+    without its areas and drops them when it saves. Also shared from here on: Inter Medium in `src/ui/FontData.cpp` and
+    `theme::figureFont` in `src/ui/Uikit.h` (the Fermata style UI's type, in both programs).
+  - Still contract 3 (fermata 3.51.0, fermata:Live 0.10.1): the conversation with the listeners and an edit's score. The project file
+    gained keys, none changed, each written only when it is set: on a comment (an edit's `"feedback"` list, and each frozen version's)
+    `"editor"` (the editor's own note), `"replyTo"` (the key of the comment it answers) and `"madeIn"` (the version that was being made
+    when the editor wrote it); on an edit `"score"` (the NAME of a PDF in the project's new `PDFs` folder - `Project::pdfsFolder`,
+    `addScore`), `"scoreTop"` and `"scoreZoom"` (where its window was looking: a view, not part of undo). fermata:Live reads and writes
+    them through the shared code and never looks at them. The listening copy's page gained `"history"` on a piece (`reviewpage::PastLane`;
+    new shared header `src/core/ReviewHistory.h`, header only), written only when there are comments, and a note in the notes file that
+    comes back may have `"re"` (what it answers). An older fermata reads such a project, ignores those keys and drops them when it
+    saves - the replies then become ordinary comments, and the edit loses its score (the PDF stays in the folder). The page's source,
+    `tools/review_page.html`, is the truth for `src/core/ReviewPageTemplate.inc` again (three lines of 3.42.0 had been made in the
+    template only). Also shared from here on: `Pins` in `src/ui/Uikit.h` - any number of windows pinned, in both programs.
+  - Still contract 3 (fermata 3.52.0, fermata:Live 0.10.2): the comments workflow and a listening copy of any version. The project file
+    gained one key, written only when it is set: `"formVersion"` on a Mastering piece (the frozen version its listening copy is made of;
+    absent = the newest). An older fermata ignores it and drops it when it saves. Nothing else in the file changed: `"madeIn"` is still
+    written, but the listening copy now shows a reply in the lane of the comment it answers (`reviewpage::historyFor`). The comments'
+    safety copy (`comments.json` in the project's comments folder) now follows a freeze (`Project::refreshCommentsCopy`), and on opening
+    a project a listener's comment that is on a frozen version AND on the live edit is taken off the live edit (the repair for projects
+    saved by fermata 3.51.0; fermata:Live opens such a project the same way). New in the shared code: `BounceSettings::overrides` (a
+    frozen version rendered in the render's own copy of the project), `editversions::removeVersion`, `src/ui/BusyLabel.h`,
+    `ProcessWindows` in `src/ui/Uikit.h`. The listening copy's page changed (two lines for each version, tabs); its `"history"` and the
+    notes file that comes back did not.
+  - Still contract 3 (fermata 3.53.0, fermata:Live 0.10.3): recording reliability. Nothing in the project file changed. New beside it:
+    `<project folder>/Recovery/take-<id>.json`, what was written on a take while it recorded (`Project::saveTakeNotes`), read back by
+    `Project::load` only for a take saved with length 0 and removed otherwise - either program opening the project does the same. New
+    in the shared code: `CoreReservation::keepAwake` (both programs call it, each from its own message thread),
+    `AudioEngine::RecEvent` / `takeRecEvents` / `noteLateBlock` and the silence for a stopped device (`TakeWriter::addSilence`), and
+    `crashreport::closingFinished` / `closingHasFinished`. A take a stopped device left silence in is an ordinary take to both programs.
+    Also: `"madeIn"` of a reply is never above the edit's live version number - brought down when a freeze is undone and when a project
+    is read (`editversions::settleMadeIn`), so a project either program opens may be marked changed for that once.
+  - Still contract 3 (fermata 3.54.0, fermata:Live 0.10.4): look and listen. Nothing in the project file changed (`"laneShown"` of a
+    frozen version is still written; fermata no longer uses it). New beside the project: `<project folder>/Recovery/mixer-<mixer id>.json`,
+    an edit's working mixer while fermata has an older version's settings in that mixer (`Project::stashMixer`). Only fermata's window
+    code reads it back (`AppContext::restoreStashedMixers`, when a project opens); fermata:Live leaves it alone.
+    Also new beside the project, and fermata's alone: `PDFs/<the PDF's name>.bars.json`, the bars fermata found on a score's pages and
+    what the user put right (new header `src/core/ScoreBars.h`, header only, included by fermata's score window and the core tests;
+    fermata:Live does not build it). It is made again from the PDF if it is missing, so a program that does not copy it loses only the
+    corrections made by hand. The takes' bars the brackets are drawn from are the same `"barIn"` / `"barOut"` as before.
+  - Still contract 3 (fermata 3.55.0, fermata:Live 0.10.5): nothing in the project file changed. `PDFs/<name>.bars.json` is now made
+    by finder 2 (`"finder": 2`; one made by finder 1 is thrown away and made again) and gained, per page, `"reads"` (the numbers seen
+    printed), per system `"above"` (the paper above it, packed), and `"looks"`, `"markScale"` and `"useReads"`. Still fermata's alone.
+    New in the shared folder, all header-only and included only by fermata's score window and the core tests: `src/core/ScoreDigits.h`,
+    `src/core/ScoreDigitShapes.inc` (generated by `tools/make_digit_shapes.py`; do not edit by hand) and `src/core/PdfWrite.h`.
+    A PDF the user saves from the score window ("... - takes marked.pdf") is an ordinary file wherever they put it; nothing reads it back.
+  - Still contract 3 (fermata 3.56.0, fermata:Live 0.10.6): timecode as MIDI (MTC). New in the shared folder: `src/core/Mtc.h` (header-only:
+    reading MIDI timecode, making LTC that follows it, sending MIDI timecode). The shared engine (`src/core/AudioEngine.h/.cpp`) gained an
+    input number of its own, `AudioEngine::kLtcFromMidi` (the last of the 256), whose audio is the LTC it makes from MIDI timecode while a
+    MIDI port is open for it, and can send its LTC generator's time as MIDI timecode on a port. `src/core/Ltc.h/.cpp`: the generator says where
+    it is (`positionSeconds`, `formatCode`), and the timecode numbers both ways (`timecodeFields`, `frameIndexOf`). The project file gained two
+    keys, none changed, written only when set: `"ltcInPort"` and `"ltcOutPort"` (MIDI port names); with `"ltcInPort"` set, `"ltcInput"` is
+    255 and the LTC track's input is 255. fermata:Live opens no MIDI timecode port, so in it that LTC track records silence; nothing else in
+    fermata:Live changes. A project that never chose a MIDI port is saved byte for byte as before.
+  - Still contract 3 (fermata 3.57.0, fermata:Live 0.10.7): an import laid out like a take window. The project file gained, on a track,
+    `"mics"`, `"micsL"` and `"micsR"` (the mics remembered for it, joined by "|"; written only when there are some) and, at the top,
+    `"lastImportWindow"` (the take window last imported into); none changed. `TrackDef` has `mics`, `micsLeft`, `micsRight`; `Project` has
+    `lastImportWindow`. `ImportPart` has `kOneSide` / `sourceRight` (a stereo track of which a take has only one side: `copyImportFiles`
+    writes silence on the other); `joinStereoPairs` / `stereoPairCandidates` name a pair "<name> L-R" when a file of its own already has the
+    pair's name (a Decca tree's centre). New header `src/core/TrackLayout.h` (fermata's import and take window only); `src/core/StereoJoin.h` gained
+    `writeJobs`, `planInto` and `applyInto` (fermata only). Nothing in fermata:Live uses them; its projects keep the new keys as they are.
+  - Still contract 3 (fermata 3.58.0, fermata:Live 0.10.8): the strips' order in a mixer window, a bus solo, two shared UI files. A mixer in
+    the project file gained `"stripPlaces"` (a list of `{ "strip", "after" }`: an Int Bus, an Ext Bus that is not a main output, or a VCA
+    shown right after another strip, "after" left out = first; written only when there are some); nothing changed. `MixerState` has
+    `StripPlace` / `stripPlaces` (message thread only, never read by the audio thread); new header `src/core/StripOrder.h` (the order, a move,
+    back to the usual place, and `forget` for strips that go); `Project::forgetStrips`, called by `removeTrack`, `removeEmptyTracks`,
+    `removeBus` and `removeVca`; `StereoJoin` moves a place after one of the two mono tracks onto the stereo track. fermata:Live keeps the
+    key as it is and shows its strips in the usual order. `AudioEngine`: a strip that feeds a soloed channel plays only the sends and output
+    that lead to it (`Node::soloSelf`, `soloAfter`); a soloed track or anything after a soloed channel plays as before. `src/ui/SpectralWindow.h`:
+    `JobDialogBase`'s bar shows the moving stripes and the seconds while a job's progress has not moved for a second. `src/ui/WaveColor.h`:
+    `WaveColorCache` keeps a queue (newest first), can run up to four workers (`setWorkers`, fermata only; one by default), each with its own
+    format manager, at low priority, and waits while `holdOff` says so (fermata: while recording).
+  - Still contract 3 (fermata 3.59.0, fermata:Live 0.10.9): WaveColour while recording. Nothing in the project file changed.
+    `AudioEngine::LiveFeed`: per recorded track, the mean of its first two channels in a ring of about 1.5 s (`std::atomic<float>`, written by
+    the audio thread - by the message thread at Stop, once the audio thread has left the take - read by one other thread, which can tell when
+    it fell behind: `begun` / `count` and fences, as a seqlock), with the colours worked out from it under its own lock and `ended` /
+    `fileDone`. Made only after `setLiveFeeds (true)` (fermata, while WaveColour is on); fermata:Live never calls it. `RecTrack::feed` is fed
+    wherever the take's file and live waveform are (`deliverFromRing`, the direct path, the silence for a device that was away); the direct
+    path's outsize block (written to the file as silence) now gives the live waveform and the feed that silence too. `WaveColorCache::put`
+    (`src/ui/WaveColor.h`): colours for a file worked out elsewhere, kept and saved as its own (fermata only).
+  - Still contract 3 (fermata 3.60.0, fermata:Live 0.10.10): automation snap. `AutoLane::snap` (on by default). The project file (an edit's
+    automation lane) gains `"snap": false` only on a lane with snap off; a lane without the key has it on, so older files read as before and an
+    older fermata ignores the key. The undo hash changes only for a lane with snap off. Stereo-linked preamps: `Project::preampLinks` (pairs of
+    driver inputs, left and right), saved as `"preampLinks": [ { "left", "right" } ]` only when there are any (an older program ignores it);
+    `setPreamp` on an input of a pair sets the other the same (fermata:Live's strips call it too, so a pair made in fermata is honoured there);
+    `adoptPreamp` (what the hardware reports) is not copied. `desk::DeskScale::fine` (`src/ui/DeskLook.h`): more marks on a tall scale, off unless
+    set (fermata's input strip with no preamp controls); fermata:Live does not set it.
+  - Still contract 3 (fermata 3.61.0, fermata:Live 0.10.11): the knock weighting. Nothing in the project file changed. `src/ui/WaveColor.h`:
+    `knockweight` (a weighting 0 - 3 each program sets from its own settings, read when drawing: `shownAt (argb, levels, lows, k)`); every
+    block's share of sound below 100 Hz (`WaveColorData::low`, `BlockAnalyser::colour (..., lowShare, before)` - `before`, the half block before
+    the block, lets a knock at a block's edge be measured fully; each program's live colours pass it), written as one byte a block at the END of a `.fwcol`
+    colour file - an older program reads the colours and levels and stops there; a file without the shares is worked out again by the new one.
+    `AudioEngine::LiveFeed::low` (fermata's colours while recording). `src/ui/Uikit.h`: `RainbowButton::onMenu` (right-click) and its dots.
+    The listening copy (`src/core/ReviewPage*`): `Spec::editor`, written into the page as `"editor"` when given; `MasterJobSpec::editorName`.
+    Notes returned from a page (`.fmnotes`) are unchanged.
+  - Still contract 3 (fermata 3.62.0; fermata:Live unchanged at 0.10.11): `src/core/AudioGather.h` is new - "Import source tracks to project
+    folders" (the audio a project plays from outside its folder, copied in, checked, and the project pointed at the copies). Header only and
+    included by fermata only, so fermata:Live's build is unchanged. Nothing in the project file changed: the copies are ordinary paths inside
+    the folder, saved as before.
+  - Still contract 3 (fermata 3.66.0, fermata:Live 0.10.12): an edit's pages of its score. `EditDef::scoreFirstPage` / `scoreLastPage` (counted
+    from 1; 0 = from the first page / to the last). An edit in the project file gains `"scoreFirstPage"` and `"scoreLastPage"` only when they
+    are set (inside the score's keys, so only for an edit with a score); an edit without them reads as before (the whole PDF), and an older
+    program ignores them. They are view keys (`kEditViewKeys`: saved, never undone; an undo keeps the live edit's). `Project::addScore` sets
+    them back to 0 when the edit gets another PDF. fermata:Live has no score window and no edits of its own; it reads and writes the keys
+    like the others. Nothing else changed.
+  - Still contract 3 (fermata 3.67.0, fermata:Live 0.10.14): the pass with Fable over the MIDI timecode. Nothing in the project file changed
+    (the offset of MIDI timecode is a setting of the computer, kept by fermata in its own settings). `src/core/Mtc.h`: `mtc::BlockClock`
+    (the blocks' steadied clock); `MtcReader::read (Ref&)` (the audio thread's read: false = not read this time, the caller keeps what it
+    had - `ref()` is for the message thread and the tests); a release fence in both seqlock writers; the 24 / 23.976 decision takes eight
+    messages in a row; `MtcChase::fill (..., offset)` trims the generator's speed and counts the times it was set (`timesSet`); `LtcCompare`
+    (the LTC on an audio input against a generator, for measuring the offset); `MtcInput` / `MtcOutput`: `isOpen()` is an atomic flag,
+    `closeIfGone()`. `LtcGenerator::setSpeed` (`Ltc.h`; 1 after `start` / `startExact`, and then every bit is as long as before).
+    `AudioEngine`: `setDeviceLatencies` (called by `audioDeviceAboutToStart`; 0 without a device), `setLtcMidiInOffset`,
+    `setLtcCompareInput` / `ltcCompareResult`, `closeLtcMidiPortsThatAreGone`. fermata:Live calls none of them. `Project.cpp`
+    (`relinkAudio`): a take file counts as recorded here only when it has neither of its two original names.
+  - Still contract 3 (fermata 3.68.0, fermata:Live 0.10.15): video in the edit. `EditVideo` (`src/core/Edit.h`) and `EditDef::videos`,
+    `showVideo`. An edit in the project file gains `"video"` (its clips: id, file / rel, start, length, fps, width, height, locked only when
+    false, synced, and "sound" - the camera's sound, a WAV in the project's "Video Sound" folder, with "channels" so a project copy takes it)
+    only when it has clips, `"videoSound"` (each clip's sound on / level: a view key, never undone) only when one is set, and `"showVideo":
+    false` only when the lane is hidden. An edit without them reads as before, and an older program ignores them (and drops them when it
+    saves). Part of undo: the clips. `src/core/VideoSync.h` is new (lining a clip up: header only, included by fermata and the tests, so
+    fermata:Live's build is unchanged). fermata:Live shows no video; it reads and writes the keys like the others.
+    The clip's "sound" may also hold "ltc" (the channel of the camera's sound that carries timecode; absent: none). Playback gained a track
+    beyond the project's own for that sound (`PlaySegment::cameraRate` / `cameraSkip`, `PlaybackSession::monitorTrack` / `monitorGain`,
+    `cameraSoundSegments`, and in the engine `playMixerLatency`, `heardDelaySeconds`, `setPlaybackMonitorGain`): only a play that asks for
+    it has one, so every other play - and all of fermata:Live - is as before; it reaches no mixer and so no bounce or export.
+    `ToolWindow` (`src/ui/Uikit.h`) knows when it is JUCE's kiosk window (`isKiosk`): no window of fermata:Live is.
+  - Still contract 3 (fermata 3.69.0, fermata:Live 0.10.16): the keys can be changed. Nothing in the project file changed: the keys are the
+    computer's, in a file of their own both programs read and write (`Documents\Fermata\Hot keys in use.fermatakeys`, JSON: `"fermataHotKeys": 1`,
+    `"name"`, and `"keys"` - one entry for each key that is not the standard one: `"section"` (a list of HotKeysLines.h), `"default"` (its standard
+    key, as the list writes it), `"key"` (the key that does it now, "" for none)). An entry a program does not know (a later program's window) is
+    kept when it saves. New shared files: `src/ui/KeyMap.h`, `src/ui/HotKeysLines.h`; `src/ui/HotKeysWindow.h` joined them (fermata:Live shows it).
+    `src/ui/SpectralWindow.h` marks the ReTouch window's keys as its list's (`KeyMap::setSection`).
+  - Still contract 3 (fermata 3.70.0, fermata:Live 0.10.17): `desk::PeakHold` in `src/ui/DeskLook.h` - the HEADROOM display of both programs'
+    input strips (the peak held since a reset; each program keeps its own peaks: fermata's AppContext, fermata:Live's StationModel). Nothing in
+    a project file changed.
+  - Still contract 3 (fermata 3.71.0, fermata:Live 0.10.18): `src/ui/FitLayout.h` joins the shared files (windows that fit the screen: a scroll
+    bar instead of squashed controls, no window bigger than its screen); `ToolWindow` (`src/ui/Uikit.h`) and the ReTouch window's own window in
+    each program fit their contents. Nothing in a project file changed.
+  - Still contract 3 (fermata 3.76.0, fermata:Live 0.10.21): two things more in a project file, both written only when there is something to
+    write, both read as "none" when missing - so a project made before reads as it did, and an older program reads a new one as it always
+    did (it does not know them, and a project it then saves has lost them: the fixes themselves stay, only their memory goes).
+    In a piece's file (an edit's `regions` / `overdubs` > `files`): `"before"` - what that track of the piece played before each offline
+    change swapped a file in, oldest first: `"file"` (a path, as the file's own), `"channels"`, `"fileStart"` (when not 0), `"name"` (the
+    piece's name then). In an edit: `"specGains"` - the Mastering window's gain boxes: `"id"`, `"when"`, `"gainDb"`, `"at"`, `"shaped"`,
+    `"boxes"` (`t0 t1 f0 f1`), `"tracks"`, `"files"`. Shared code: `RegionFile::before` / `swapIn`, `EditDef::revertToOriginal`,
+    `takeOffFiles`, `healFixJoin`, `mergePieces` (glueSnip's body), `EditDef::SpecGain` (`src/core/Edit.h`); `applyRegionJob` remembers
+    (`src/core/EditFix.h`); `Project::originalFileOf`. `SpectrogramView::selectBoxes` / `selectedBoxes` (`src/ui/SpectralWindow.h`).
+  - Still contract 3 (fermata 3.82.0, fermata:Live 0.10.25): a mixer file for the mixer of every Edit. Nothing that was written
+    changed: an Edit's `.fmedit` still holds its mixer under `"mixer"`, and that is still the copy that is read. New beside it:
+    `Mixer Windows/<the Edit's name>.fmmix`, the same mixer as an ordinary mixer file (`"format": "Fermata mixer"`, `"mixer"`, `"tracks"`,
+    `"buses"` - what `Project::importMixerFile` reads), written by the same save, after the Edits' files. New in the project file:
+    `"editMixerFiles": [ { "id", "name", "file", "print", "edit" } ]` (the mixer's id, its file, the mixer's fingerprint when the file was
+    written, its Edit's id), only when there are Edits. **They are NOT in `"mixerFiles"`**: a program reads every file in that list as one
+    more mixer, so an older one would have each Edit's mixer twice. An older program does not know the new key: it opens the project as
+    it always did, drops the key when it saves and leaves the files where they are; the newer one, opening the project after that, takes
+    each file back under its name when it holds that mixer (`Project::refreshWindowFileHashes`) and writes it again. A project without the
+    files gets them when it is opened (`Project::writeEditMixerFiles`: only those files, never the project file, never when
+    `readOnlyLoads` - fermata:Live's Fixer). Also shared: `Project::mixerSheet` (a mixer in words, for the log).
+  - Still contract 3 (fermata 3.83.0, fermata:Live 0.10.26): in the project file's `"mastering"`, `"prepare": true` (only when ticked) and
+    `"prepareSeconds"` (only when not 5): "Give plug-ins time to prepare" (`MasteringDef::prepareOn` / `prepareSeconds`; the shared
+    `Bouncer` waits that long after starting its copy's plug-ins before it renders through them). Missing = off, so a project made
+    before reads as it did; an older program ignores the keys and drops them when it saves. fermata:Live reads and writes them through
+    the shared code and never looks at them.
+  - Still contract 3 (fermata 3.84.0, fermata:Live 0.10.27): in an edit, `"showFxJoins": false` (only when off) - fermata's edit window
+    hides the joins offline fixes made (`EditDef::showFxJoins`, `isHiddenJoin`). A view key like `"showMarkers"`: in `kEditViewKeys`
+    (saved, never an undo step). Missing = shown, as before; an older program ignores it and drops it when it saves.

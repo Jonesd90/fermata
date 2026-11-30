@@ -1,4 +1,5 @@
 #include "WaveDraw.h"
+#include "XfadeWave.h"
 #include "EditWindow.h"
 #include "PaintProfile.h"
 #include <set>
@@ -12,11 +13,21 @@
 #include "VolumeDialog.h"
 #include "MarkerStrip.h"
 #include "FeedbackUi.h"
+#include "HeldPicture.h"
+#include "../core/EditVersions.h"
 #include "../core/AudioFormats.h"
 #include "../core/TextBytes.h"
+#include "ClipName.h"
+#include "TuningLine.h"
+#include "Video.h"
+#include "KeyMap.h"
 
 namespace td
 {
+/** 3.39.0, the Atmos pass (EditWindowComponent::playAtmosPass): how long before the edit's first sound the pass starts (the Composer must see the play
+    position before its in-point; its Beams settle), and how long after its last it goes on (the reverbs ring out, and the position passes the out-point). */
+static constexpr double kAtmosLeadSeconds = 3.0, kAtmosTailSeconds = 10.0;
+
 /** How many different takes the edit is made from (a take used in several pieces counts once; so does a take that was fixed or retimed in places:
     a retimed piece has a take id of its own, 2.103, but its take's window and name). */
 static int takesInEdit (const EditDef& e)
@@ -26,24 +37,46 @@ static int takesInEdit (const EditDef& e)
     return (int) t.size();
 }
 static constexpr int kInsH = 14;                                           // the strip with the flag that shows where the next take goes
-static constexpr int kFbH = 14;                                            // the strip with the listeners' comment flags (its own line, under the markers)
-static constexpr int kInsY = markerui::kStripH + kFbH;                     // where the insert strip starts
-static constexpr int kRulerTop = kInsY + kInsH;                            // where the ruler's numbers start
-static constexpr int kRulerH = 22 + kRulerTop, kLaneH = 38;                // (the top band: the marker strip, then the feedback strip, then the insert flag, then the ruler)
+static constexpr int kLaneH = 38;                                          // the pieces' banners (and a version's lane in the versions strip)
+// (the top band: the marker strip, then the feedback strip (14), then the insert flag, then the ruler - 3.35.1: its times on a line of their own, above
+//  the edit points' numbers, which hid them. 3.72.0: the first two can be folded away, so their heights are the timeline's own: EditTimeline::refreshBand)
 static int kNameW = 210;                        // width of the track-name column (drag its right edge to change it; shared by all edit windows)
 
-class EditTimeline : public juce::Component, private juce::ChangeListener, private juce::Timer
+/** 3.51.0: what the editor's own notes need (FeedbackUi.h): the name they are signed with, kept in the program's settings for every project. */
+static feedbackui::EditorHand editorHand (AppContext& app, juce::Component* over, int versionNow)
+{
+    feedbackui::EditorHand h;
+    h.version = versionNow;
+    auto* a = &app;                                                        // (the application's: it outlives every window)
+    h.name = [a] { auto* st = a->props.getUserSettings(); return st != nullptr ? st->getValue ("editorName") : juce::String(); };
+    h.setName = [a] (const juce::String& n) { if (auto* st = a->props.getUserSettings()) if (st->getValue ("editorName") != n) { st->setValue ("editorName", n); a->props.saveIfNeeded(); } };
+    h.over = over;
+    return h;
+}
+/** Who wrote the comment with this key, in any version of the edit: "Sarah (Edit 1)". Empty when it is not there any more. */
+static juce::String commentWriter (const EditDef& live, const juce::String& key)
+{
+    for (int n = 1; n <= live.versionNumber(); ++n)
+        if (auto* ve = live.versionEdit (n))
+            for (auto& f : ve->feedback)
+                if (f.key == key) return (f.who.isNotEmpty() ? f.who : juce::String ("someone")) + " (Edit " + juce::String (n) + ")";
+    return {};
+}
+
+class EditTimeline : public juce::Component, public juce::TooltipClient, private juce::ChangeListener, private juce::Timer
 {
 public:
     EditTimeline (AppContext& a, const juce::Uuid& eid, juce::Viewport& vp)
         : app (a), editId (eid), viewport (vp)
     {
+        refreshBand();                                  // (3.72.0: nothing folded until the window gives the timeline its folds)
         td::registerAudioFormats (formatManager);
         setWantsKeyboardFocus (true);
         startTimerHz (30);
         app.project.addChangeListener (this);
+        xfadeWaves.onReady = [this] { repaint(); };                                    // 3.45.0: a crossfade's mix has been worked out
     }
-    ~EditTimeline() override { app.project.removeChangeListener (this); }
+    ~EditTimeline() override { juce::Desktop::getInstance().removeGlobalMouseListener (&guideDeselect); app.project.removeChangeListener (this); }
 
     double pixelsPerSecond = 12.0;
     int rowH = 52;                              // height of one track row (changed with the up / down arrow keys)
@@ -62,22 +95,767 @@ public:
     bool isSelected (const juce::Uuid& id) const { return std::find (selectedRegions.begin(), selectedRegions.end(), id) != selectedRegions.end() || id == selectedRegion; }
     int selectedJoin = -1;                 // the selected edit point: 0 = the start of the edit, k = the join before regions[k], n = the end of the edit; -1 = none
     bool slipLeft = false, slipRight = false, shuffleMode = false;
+    // ---- 3.35.0: glue mode (the glue button, F3): a click on a snip glues its two sides back together; the snips are lit and the cursor is the glue pot
+    bool glueMode = false;
+    int glueHover = -1;                    // (the snip under the mouse in glue mode)
+    std::function<void (int)> onGlue;      // glues the snip at join k (the window does it: EditWindowComponent::glueSnip)
+    void setGlueMode (bool on)
+    {
+        if (on == glueMode) return;
+        glueMode = on; glueHover = -1;
+        setMouseCursor (on ? glueCursor() : juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+    static juce::MouseCursor glueCursor()
+    {
+        static const juce::MouseCursor c = []
+        {
+            juce::Image im (juce::Image::ARGB, 28, 28, true);
+            { juce::Graphics g (im); drawIcon (g, Icon::Glue, juce::Rectangle<float> (0, 0, 28, 28)); }
+            return juce::MouseCursor (im, 5, 5);                       // (the hot spot: the tip of the nozzle)
+        }();
+        return c;
+    }
+    /** The snip a click at p means: its flag or line within 10 pixels, or a point inside its crossfade. -1 = none there. */
+    int snipNear (const EditDef& ed, juce::Point<int> p, double rate) const
+    {
+        int best = -1; double bestD = 10.5;
+        for (int k = 1; k < (int) ed.regions.size(); ++k)
+        {
+            if (! ed.isSnipJoin (k)) continue;
+            const auto& a = ed.regions[(size_t) k - 1]; const auto& b = ed.regions[(size_t) k];
+            double d = std::abs ((double) xOf ((double) editPointSample (ed, k) / rate) - p.x);
+            const int x0 = xOf ((double) juce::jmin (a.fadeOutBegin(), b.fadeInBegin()) / rate), x1 = xOf ((double) juce::jmax (a.fadeOutFinish(), b.fadeInFinish()) / rate);
+            if (p.x >= x0 - 1 && p.x <= x1 + 1) d = juce::jmin (d, 0.5);
+            if (d < bestD) { bestD = d; best = k; }
+        }
+        return best;
+    }
+    /** Right-click on a snip's flag: Remove snip (glue), or open it in the Trim window. */
+    void showSnipMenu (const EditDef& ed, int k)
+    {
+        if (! ed.isSnipJoin (k)) return;
+        const auto bid = ed.regions[(size_t) k].id;
+        juce::PopupMenu m;
+        m.addSectionHeader ("Snip (F1)");
+        m.addItem (1, "Remove snip (glue it back together)");
+        m.addItem (2, "Open it in the Trim window");
+        juce::Component::SafePointer<EditTimeline> me (this);
+        m.showMenuAsync (juce::PopupMenu::Options(), [me, bid] (int r)
+        {
+            if (me == nullptr || r == 0) return;
+            auto* e2 = me->edit(); if (e2 == nullptr) return;
+            const int k2 = e2->indexOf (bid);
+            if (k2 < 1 || ! e2->isSnipJoin (k2)) return;
+            if (r == 1 && me->onGlue) me->onGlue (k2);
+            if (r == 2 && me->app.showTrim) me->app.showTrim (me->editId, bid, false);
+        });
+    }
     double cursorSeconds = -1.0;
     juce::String selectedFeedback;              // the key of the first comment of the flag that was clicked last
 
-    EditDef* edit() const { return app.project.findEdit (editId); }
+    // ---- 3.54.0: look and listen (asked for on 11 November 2026). The window can show a FROZEN version of its edit instead of the edit being
+    //      worked on: 'viewing' is that version's number (0 = the working edit). Everything here draws edit() - which is then a COPY of the frozen
+    //      version, made when the view begins. A copy on purpose: nothing in this window can then alter the frozen version itself, whatever
+    //      code path is reached. And nothing is meant to be reached: while viewing, the mouse only moves the playhead (viewClick) and the
+    //      window lets through only the keys that look and listen (EditWindowComponent::keyPressed, applyViewLock).
+    //      The edit's playhead (EditDef::playheadSeconds of the LIVE edit, which is what the application moves) is the view's playhead meanwhile.
+    int viewing = 0;
+    std::unique_ptr<EditDef> viewCopy;
+    EditDef* liveEdit() const { return app.project.findEdit (editId); }
+    EditDef* edit() const { return viewing > 0 && viewCopy != nullptr ? viewCopy.get() : liveEdit(); }
+    void setViewing (int version)
+    {
+        auto* live = liveEdit();
+        const EditDef* src = live != nullptr && version > 0 ? live->versionEdit (version) : nullptr;
+        if (src == nullptr) version = 0;
+        if (version == viewing && (version == 0 || viewCopy != nullptr)) return;
+        viewing = version;
+        refreshBand();                                  // (3.72.0: a frozen version's notice line stays open)
+        if (version > 0)
+        {
+            viewCopy = std::make_unique<EditDef> (*src);
+            viewCopy->versions.clear(); viewCopy->compareWith = 0;
+            viewCopy->feedback.clear();                       // (every version's comments are in the lanes above the timeline)
+            viewCopy->fixIn = -1.0; viewCopy->fixOut = -1.0; viewCopy->fixTracks.clear(); viewCopy->insertIndex = -1;
+            viewCopy->playheadSeconds = live->playheadSeconds;
+        }
+        else viewCopy.reset();
+        selectedRegion = juce::Uuid::null(); moveRegion = juce::Uuid(); selectedRegions.clear(); selectedJoin = -1; selectedFeedback.clear();
+        if (glueMode) setGlueMode (false);
+        if (live != nullptr) { cursorSeconds = live->playheadSeconds; lastHead = live->playheadSeconds; }
+        updateSize(); repaint();
+    }
+    /** While a frozen version is shown: a click along the timeline puts the playhead there. Nothing else. */
+    void viewClick (const juce::MouseEvent& e)
+    {
+        grabKeyboardFocus();
+        if (e.mods.isPopupMenu() || e.x <= viewport.getViewPositionX() + kNameW) return;
+        const double sec = juce::jmax (0.0, (double) (e.x - kNameW) / pixelsPerSecond);
+        if (auto* w = findParentComponentOfClass<EditWindowComponent>()) w->goToSeconds (sec);
+    }
 
     // ---- the visual guide (2.102): a lane of its own under the top band, above the tracks. It belongs to the band, so it stays in view however
     //      far down the tracks are scrolled. Drag anywhere along it to slide it; its S plays it on its own instead of the edit.
-    static constexpr int kGuideTop = kRulerH + kLaneH;
+    // 3.72.0: the top band's heights - fixed until the markers' and the comments' strips could be folded away (LaneFold.h); refreshBand() works them out
+    int markH = markerui::kStripH, fbH = 14, insY = 0, rulerTop = 0, rulerH = 0, guideTop = 0;
+    lanefold::Folds* folds = nullptr;           // the window's folded lanes (EditWindowComponent's; set when it makes the timeline)
+    bool isFolded (const char* lane) const { return folds != nullptr && folds->isFolded (lane); }
+    std::function<int()> lanesFolded;                               // how many of the window's lanes are folded (lights the LANES key)
+    std::function<void (juce::Rectangle<int>)> onLanesKey;         // the LANES key clicked: the window shows its menu (by this area, on the screen)
+    juce::Rectangle<int> lanesKeyBox (int sx) const { return lanefold::keyBox (sx, rulerTop + 7); }      // (in the names column, beside the ruler)
+    /** 3.84.0 (asked for on 29 November 2026: "a show/hide fx crossfades ... That tick box will make the vertical line disappear and the fx
+        box at the top be hidden from view so it looks like just one clip of audio"): the "fx joins" tick box, beside the LANES key - painted
+        and clicked like it, so it takes no room from the window's keys (as a key up there it pushed them onto a third line at 1280 wide).
+        Ticked (EditDef::showFxJoins): the joins offline fixes made are shown. In a narrow names column it is "fx", then the box alone. */
+    juce::Rectangle<int> fxTickBox (int sx) const
+    {
+        const auto k = lanesKeyBox (sx);
+        const int room = sx + kNameW - 4 - k.getRight();
+        const int w = room >= 8 + 76 ? 76 : room >= 8 + 36 ? 36 : 14;
+        return { k.getRight() + (w == 14 ? 5 : 8), k.getY(), w, k.getHeight() };
+    }
+    void paintFxTick (juce::Graphics& g, juce::Rectangle<int> b, bool on) const
+    {
+        const auto box = b.withWidth (14).withSizeKeepingCentre (13, 13).toFloat();
+        g.setColour (juce::Colour (0xff2a2f36)); g.fillRoundedRectangle (box, 2.5f);
+        g.setColour (on ? theme::accent.brighter (0.3f) : theme::border); g.drawRoundedRectangle (box.reduced (0.5f), 2.5f, 1.0f);
+        if (on)
+        {
+            juce::Path tick; tick.startNewSubPath (box.getX() + 3.0f, box.getCentreY()); tick.lineTo (box.getX() + 5.6f, box.getBottom() - 3.4f); tick.lineTo (box.getRight() - 2.8f, box.getY() + 3.2f);
+            g.setColour (theme::accent.brighter (0.5f)); g.strokePath (tick, juce::PathStrokeType (1.8f));
+        }
+        if (b.getWidth() <= 14) return;
+        g.setColour (on ? theme::text : theme::dimText); g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
+        g.drawText (b.getWidth() >= 76 ? "fx joins" : "fx", b.withTrimmedLeft (18), juce::Justification::centredLeft, false);
+    }
+    static juce::String fxTickTip()
+    {
+        return "Show or hide the \"fx\" joins: the little crossfades that ReTouch, Noise mode, a pitch correction or a gain box leave in the edit. "
+               "Not ticked: their lines and \"fx\" tags are gone and the pieces either side look like one clip (a piece you click still shows its own orange frame). "
+               "Your edits (the numbered flags) and snips (\"sn\") always show. Nothing of the sound changes.";
+    }
+    bool foldGesture = false;                                       // the mouse went down on a triangle, a folded lane or the LANES key
+    // ---- 3.79.0: a lane's height, by dragging the line under it (LaneFold.h: onJoin) - the guide, the tuning lane, the video lane
+    int laneHeight (const char* lane, int usual) const { return folds != nullptr ? folds->height (lane, usual) : usual; }
+    struct LaneJoin { const char* id = nullptr; int h = 0, minH = 0; };
+    /** The lane whose bottom line is under the mouse (e: in the band's own coordinates). */
+    LaneJoin laneJoinAt (const juce::MouseEvent& e) const
+    {
+        if (folds == nullptr || edit() == nullptr || e.y < guideTop || e.y > bandH() + 2) return {};
+        if (std::abs (e.x - (viewport.getViewPositionX() + kNameW)) <= 4) return {};        // (the names column's own width handle)
+        struct L { const char* id; int top, h, minH; };
+        for (const L l : { L { "guide", guideTop, guideH(), 40 }, L { "tuning", tuneTop(), tuneH(), 46 }, L { "video", videoTop(), videoH(), 56 } })
+            if (l.h > 0 && ! isFolded (l.id) && lanefold::onJoin (e.y, l.top + l.h)) return { l.id, l.h, l.minH };
+        return {};
+    }
+    const char* laneDragId = nullptr; int laneDragH0 = 0, laneDragY0 = 0, laneDragMin = 0;
+    void setLaneHeight (const char* id, int h, bool keep)
+    {
+        if (folds == nullptr) return;
+        if (juce::String (id) == "guide") guideOwnH = h;
+        folds->setHeight (id, h, keep);
+        updateSize(); repaint();
+    }
+    void laneDragTo (int screenY, bool done)
+    {
+        if (laneDragId == nullptr) return;
+        const int now = juce::String (laneDragId) == "guide" ? guideH() : juce::String (laneDragId) == "tuning" ? tuneH() : videoH();
+        const int room = viewport.getMaximumVisibleHeight() - 80 - (bandH() - now);           // (the tracks keep 80 pixels at least)
+        setLaneHeight (laneDragId, juce::jlimit (laneDragMin, juce::jmax (laneDragMin, room), laneDragH0 + (screenY - laneDragY0)), done);
+    }
+    /** 3.72.0: a click on a lane's triangle, on a folded lane or on the LANES key does that (true: it was one of them). e: in the band's own
+        coordinates (shifted down by 'shift' when the band is held at the top of a scrolled window). */
+    bool foldClick (const juce::MouseEvent& e, int shift)
+    {
+        auto* ed = edit();
+        if (folds == nullptr || ed == nullptr || e.y < 0 || e.y >= bandH()) return false;
+        const int sx = viewport.getViewPositionX();
+        const auto p = e.getPosition();
+        const bool inNames = e.x >= sx && e.x < sx + kNameW - 4;           // (the column's right edge is its width handle)
+        if (inNames && lanesKeyBox (sx).contains (p))
+        {
+            if (onLanesKey) onLanesKey (localAreaToGlobal (lanesKeyBox (sx).translated (0, shift)));
+            return true;
+        }
+        if (inNames && ! e.mods.isPopupMenu() && fxTickBox (sx).expanded (2, 3).contains (p))       // 3.84.0: the "fx joins" tick box
+        {
+            ed->showFxJoins = ! ed->showFxJoins;
+            if (selectedJoin >= 0 && ed->isHiddenJoin (selectedJoin)) selectedJoin = -1;              // (a selected join that is no longer shown)
+            app.project.markDirty(); repaint();
+            return true;
+        }
+        auto tri = [&] (int top, int h) { return inNames && lanefold::triangleBox (sx, kNameW, top).withHeight (juce::jmin (h, 16)).expanded (3, 0).contains (p); };
+        auto in = [&] (int top, int h) { return h > 0 && e.y >= top && e.y < top + h; };
+        auto fold = [&] (const char* lane, bool f) { if (e.mods.isPopupMenu()) { if (onLanesKey) onLanesKey (localAreaToGlobal (juce::Rectangle<int> (p.x, p.y + shift, 1, 1))); } else folds->set (lane, f); return true; };
+        if (in (0, markH) && tri (0, markH)) return fold ("markers", true);
+        if (viewing <= 0 && in (markH, fbH) && tri (markH, fbH)) return fold ("feedback", true);
+        struct L { const char* id; int top, h; };
+        for (const L l : { L { "guide", guideTop, guideH() }, L { "tuning", tuneTop(), tuneH() }, L { "video", videoTop(), videoH() } })
+        {
+            if (! in (l.top, l.h)) continue;
+            if (isFolded (l.id)) { if (inNames) fold (l.id, false); return true; }       // (folded: its name opens it; the rest of its line does nothing)
+            if (tri (l.top, l.h)) return fold (l.id, true);
+        }
+        return false;
+    }
+    void refreshBand()
+    {
+        markH = isFolded ("markers") ? 0 : markerui::kStripH;
+        fbH = isFolded ("feedback") && viewing <= 0 ? 0 : 14;      // (a frozen version's notice is on that line: it stays while one is shown)
+        insY = markH + fbH; rulerTop = insY + kInsH; rulerH = 32 + rulerTop; guideTop = rulerH + kLaneH;
+    }
     bool guideSolo = false;                     // its S (starts off in every window, so an edit never opens playing the guide)
     bool guideDrag = false, guideMoved = false;
     juce::int64 guideDragBase = 0;
-    int guideH() const { auto* e = edit(); return e != nullptr && e->guide.active() && e->showGuide ? juce::jlimit (40, 90, rowH) : 0; }
+    int guideH() const
+    {
+        auto* e = edit();
+        if (e == nullptr || ! e->guide.active() || ! e->showGuide) return 0;
+        if (isFolded ("guide")) return lanefold::kFoldedH;
+        const int own = guideOwnH > 0 ? guideOwnH : laneHeight ("guide", 0);                   // (3.79.0: the height it was dragged to, kept with the window)
+        return own > 0 ? own : juce::jlimit (40, 90, rowH);
+    }
+    // ---- 3.43.0: the guide's own height and waveform size. Click its name box (GUIDE, its S, the take's name) to select it: while it is selected the
+    //      keys that size the tracks (Up / Down) and their waveforms (. / ,) size the guide alone - from then on it keeps its own (this window, as the
+    //      tracks' heights). A click anywhere else ends it (any window: a global mouse listener while it is selected).
+    bool guideSelected = false;
+    int guideOwnH = 0;                          // 0: as the tracks (40 - 90 px)
+    float guideWaveZoom = 0.0f;                 // 0: as every waveform (app.waveZoom)
+    float guideZoomNow() const { return guideWaveZoom > 0.0f ? guideWaveZoom : app.waveZoom; }
+    bool guideIsSelected() const { return guideSelected && guideH() > 0; }
+    /** The guide's name box where it is on the timeline now (it stays at the left as the view scrolls across, and at the top as it scrolls down). */
+    juce::Rectangle<int> guideNameBox() const { return { viewport.getViewPositionX(), guideTop + viewport.getViewPositionY(), kNameW, guideH() }; }
+    void selectGuide (bool on)
+    {
+        if (on && guideH() <= 0) on = false;
+        if (on == guideSelected) return;
+        guideSelected = on;
+        if (on) juce::Desktop::getInstance().addGlobalMouseListener (&guideDeselect);
+        else juce::Desktop::getInstance().removeGlobalMouseListener (&guideDeselect);
+        if (on) app.setNotice ("Guide selected: Up / Down make the guide alone shorter / taller, and , / . its waveform smaller / bigger. Click anywhere else to finish.");
+        repaint (guideNameBox().expanded (2));
+    }
+    void guideHeightBy (double f)
+    {
+        const int now = guideH(); if (now <= 0 || isFolded ("guide")) return;
+        const int maxH = juce::jmax (90, viewport.getMaximumVisibleHeight() / 2);
+        guideOwnH = juce::jlimit (40, maxH, (int) std::lround ((double) now * f + (f > 1.0 ? 1.0 : -1.0)));
+        updateSize(); repaint();
+    }
+    void guideWaveBy (float f) { guideWaveZoom = juce::jlimit (0.25f, 40.0f, guideZoomNow() * f); repaint(); }
+    struct GuideDeselect : public juce::MouseListener
+    {
+        explicit GuideDeselect (EditTimeline* owner) : t (owner) {}
+        EditTimeline* t = nullptr;
+        void mouseDown (const juce::MouseEvent& e) override
+        {
+            if (t == nullptr) return;
+            const auto box = t->guideNameBox().translated (t->getScreenX(), t->getScreenY());
+            if (! t->isShowing() || ! box.contains (e.getScreenPosition())) t->selectGuide (false);
+        }
+    } guideDeselect { this };
     /** The top band's height: markers, comments, insert flag, ruler and the pieces' banners, then the guide's lane when there is one. The tracks start under it. */
-    int bandH() const { return kRulerH + kLaneH + guideH(); }
-    bool inGuideLane (int y) const { const int h = guideH(); return h > 0 && y >= kGuideTop && y < kGuideTop + h; }
-    juce::Rectangle<int> guideSoloRect (int sx) const { return { sx + 30, kGuideTop + 3, 18, 16 }; }       // (where the tracks' S is)
+    int bandH() const { return rulerH + kLaneH + guideH() + tuneH() + videoH(); }
+    // ---- 3.63.0: the tuning line, in a lane of its own under the guide (TuningLine.h): each piece shows its take's line over the part it plays
+    int tuneH() const { return app.tuningShow ? (isFolded ("tuning") ? lanefold::kFoldedH : laneHeight ("tuning", tuning::kLaneH)) : 0; }
+    int tuneTop() const { return guideTop + guideH(); }
+    int shownTuneH = -1, shownTuningGen = -1, shownLiveGen = -1; tuning::Mode shownTuningMode = tuning::Mode::relative; double shownTuningA = 440.0;
+    struct TuneSeg { const TakeGroup* take = nullptr; std::shared_ptr<const tuning::Line> line; double from = 0, to = 0, offset = 0; int x0 = 0, x1 = 0; const EditRegion* piece = nullptr; };
+    // (3.67.0) for the pieces of an edit imported from an AAF, which name no take: the take each take file of the project belongs to, by the
+    // file's path. Made when first needed and forgotten when the project changes (changeListenerCallback) - it used to be made again at every
+    // repaint. Ids, not pointers: a take looked up by an id that has gone is simply not found.
+    std::map<juce::String, juce::Uuid> tuneTakeOfFile; bool tuneTakeOfFileKnown = false;
+    /** Each piece with a take behind it: its take's line, the part of the take it plays (from .. to, seconds into the take) and where that is
+        on this edit's timeline (a reading at t is drawn at t + offset). Pieces in time order.
+
+        3.67.0: this runs at every repaint that touches the lane - the playhead's narrow one too, many times a second while the edit plays - and
+        it used to find every piece's take and ask for every take's line each time: milliseconds of work on a long edit, for a strip a few
+        pixels wide. With 'clip' (the part being painted), the pieces' places are worked out first (which is cheap), and a take and its line
+        are looked up only for the pieces that are needed: those the clip touches, and, from the start of the edit, as far as the first piece
+        that has a reading - the edit's starting pitch, which Relative measures every piece from (tuningValue). Without 'clip': all of them. */
+    std::vector<TuneSeg> tuningSegs (const EditDef& e, const juce::Rectangle<int>* clip = nullptr)
+    {
+        std::vector<TuneSeg> out;
+        const double rate = e.sampleRate > 0.0 ? e.sampleRate : 48000.0;
+        out.reserve (e.regions.size());
+        for (auto& r : e.regions)
+        {
+            const double sr = r.sampleRate > 0.0 ? r.sampleRate : rate;
+            TuneSeg s; s.piece = &r;
+            s.from = (double) r.srcIn / sr; s.to = (double) r.srcOut / sr; s.offset = (double) r.startSample / rate - s.from;
+            s.x0 = xOf (s.from + s.offset); s.x1 = xOf (s.to + s.offset);
+            out.push_back (std::move (s));
+        }
+        std::sort (out.begin(), out.end(), [] (const TuneSeg& a, const TuneSeg& b) { return a.from + a.offset < b.from + b.offset; });
+        auto takeById = [this] (const juce::Uuid& id) -> const TakeGroup*
+        {
+            for (auto& w : app.project.takeWindows) if (auto* g = w->findGroup (id)) return g;
+            return nullptr;
+        };
+        auto takeOf = [&] (const EditRegion& r) -> const TakeGroup*
+        {
+            if (! r.takeId.isNull()) return takeById (r.takeId);
+            // a piece imported from an AAF names no take: its take is the one whose files it plays (looked up by the file's path)
+            if (! tuneTakeOfFileKnown)
+            {
+                tuneTakeOfFileKnown = true; tuneTakeOfFile.clear();
+                for (auto& w : app.project.takeWindows) for (auto& g : w->groups) for (auto& tf : g.files) tuneTakeOfFile.emplace (tf.file.getFullPathName(), g.id);
+            }
+            for (auto& f : r.files)
+                if (auto it = tuneTakeOfFile.find (f.file.getFullPathName()); it != tuneTakeOfFile.end() && f.fileStart == 0) return takeById (it->second);
+            return nullptr;
+        };
+        bool startKnown = false;                                         // a piece with a reading has been met: the edit's starting pitch
+        for (auto& s : out)
+        {
+            const bool painted = clip == nullptr || ! (s.x0 > clip->getRight() || s.x1 < clip->getX());
+            if (! painted && startKnown) continue;
+            s.take = takeOf (*s.piece);
+            if (s.take == nullptr) continue;
+            s.line = app.tuningOf (*s.take);
+            if (! startKnown && s.line != nullptr)
+                for (auto& p : s.line->pts) if ((double) p.t >= s.from && (double) p.t < s.to) { startKnown = true; break; }
+        }
+        out.erase (std::remove_if (out.begin(), out.end(), [] (const TuneSeg& s) { return s.take == nullptr; }), out.end());     // (no take behind it, or not needed this time)
+        return out;
+    }
+    /** What a reading of a piece's line shows here: Absolute as in the take window; Relative from the EDIT's starting pitch (the first reading
+        of the first piece that has one), each take's line moved by whole semitones to sit nearest it (a line is only known within a semitone). */
+    std::function<float (float)> tuningValue (const std::vector<TuneSeg>& segs, const TuneSeg& s) const
+    {
+        const auto set = app.tuningSet;
+        const auto L = s.line;
+        if (set.mode == tuning::Mode::absolute) return [L, set] (float c) { return tuning::shown (*L, c, set); };
+        float ref = 0.0f; bool have = false;
+        for (auto& q : segs)
+        {
+            if (q.line == nullptr) continue;
+            for (auto& p : q.line->pts) if ((double) p.t >= q.from && (double) p.t < q.to) { ref = p.cents; have = true; break; }
+            if (have) break;
+        }
+        std::vector<float> mine; for (auto& p : L->pts) if ((double) p.t >= s.from && (double) p.t < s.to) mine.push_back (p.cents);
+        if (! have || mine.empty()) return [] (float) { return 0.0f; };
+        std::sort (mine.begin(), mine.end());
+        const float k = 100.0f * std::round ((mine[mine.size() / 2] - ref) / 100.0f);
+        return [ref, k] (float c) { return c - k - ref; };
+    }
+    void paintTuningLane (juce::Graphics& g, const EditDef& e)
+    {
+        const int h = tuneH();
+        if (h <= 0) return;
+        const auto clip = g.getClipBounds();
+        const int y0 = tuneTop();
+        if (clip.getBottom() < y0 || clip.getY() >= y0 + h) return;
+        const auto laneR = juce::Rectangle<int> (0, y0, getWidth(), h);
+        if (isFolded ("tuning")) { lanefold::paintFoldedBand (g, laneR); return; }        // (3.72.0: folded - one thin line)
+        tuning::paintLaneBack (g, laneR, app.tuningSet.scale);
+        const auto plot = laneR.reduced (0, 2);
+        const auto segs = tuningSegs (e, &clip);                          // (3.67.0: only what this repaint shows)
+        const int visibleLeft = viewport.getViewPositionX() + kNameW;
+        const juce::String arrow (juce::CharPointer_UTF8 (" \xe2\x86\x92 "));
+        std::vector<int> hiddenX;                                         // (3.84.0: where pieces start at a join the "fx" key hides - no line there)
+        if (! e.showFxJoins && e.sampleRate > 0.0)
+            for (int k = 1; k < (int) e.regions.size(); ++k)
+                if (e.isHiddenJoin (k)) hiddenX.push_back (xOf ((double) e.regions[(size_t) k].startSample / e.sampleRate));
+        for (auto& s : segs)
+        {
+            if (s.x0 > clip.getRight() || s.x1 < clip.getX()) continue;
+            g.setColour (juce::Colours::white.withAlpha (0.05f)); g.fillRect (s.x0, plot.getY(), juce::jmax (1, s.x1 - s.x0), plot.getHeight());
+            if (std::none_of (hiddenX.begin(), hiddenX.end(), [&] (int hx) { return std::abs (hx - s.x0) <= 1; }))
+            { g.setColour (juce::Colours::white.withAlpha (0.18f)); g.fillRect (s.x0, plot.getY(), 1, plot.getHeight()); }      // (where the piece starts)
+            if (s.line == nullptr || s.line->pts.empty()) continue;
+            const auto value = tuningValue (segs, s);
+            const double off = s.offset;
+            tuning::paintLine (g, plot, *s.line, s.from, s.to, [this, off] (double t) { return (float) xOf (t + off); }, value, app.tuningSet.scale);
+            const tuning::Point* first = nullptr; const tuning::Point* last = nullptr;
+            for (auto& p : s.line->pts) if ((double) p.t >= s.from && (double) p.t < s.to) { if (first == nullptr) first = &p; last = &p; }
+            const int tx = juce::jmax (s.x0, visibleLeft) + 3;
+            if (first != nullptr && s.x1 - tx > 90)
+                tuning::paintTag (g, tx, plot.getY() + 1, tuning::centsText (value (first->cents)) + arrow + tuning::centsText (value (last->cents)), tuning::colourFor (value (last->cents)));
+        }
+    }
+    juce::String getTooltip() override
+    {
+        if (folds != nullptr)                                                  // 3.72.0: the LANES key, the triangles and the folded lanes
+        {
+            auto p = getMouseXYRelative();
+            const int sy = viewport.getViewPositionY();
+            if (sy > 0 && p.y >= sy && p.y < sy + bandH()) p.y -= sy;
+            const int sx = viewport.getViewPositionX();
+            if (p.y < bandH() && p.x >= sx && p.x < sx + kNameW)
+            {
+                if (lanesKeyBox (sx).contains (p)) return lanefold::keyTip();
+                if (fxTickBox (sx).expanded (2, 3).contains (p)) return fxTickTip();
+                auto over = [&] (int top, int h) { return h > 0 && p.y >= top && p.y < top + h; };
+                for (auto [id, top, h] : { std::tuple<const char*, int, int> { "guide", guideTop, guideH() }, { "tuning", tuneTop(), tuneH() }, { "video", videoTop(), videoH() } })
+                    if (over (top, h) && isFolded (id)) return "Folded: click to open this lane again (the LANES key, beside the ruler, opens them all).";
+                const bool onTri = (over (0, markH) && lanefold::triangleBox (sx, kNameW, 0).expanded (3, 0).contains (p))
+                                || (over (markH, fbH) && viewing <= 0 && lanefold::triangleBox (sx, kNameW, markH).expanded (3, 0).contains (p))
+                                || (over (guideTop, guideH()) && lanefold::triangleBox (sx, kNameW, guideTop).expanded (3, 0).contains (p))
+                                || (over (tuneTop(), tuneH()) && lanefold::triangleBox (sx, kNameW, tuneTop()).expanded (3, 0).contains (p))
+                                || (over (videoTop(), videoH()) && lanefold::triangleBox (sx, kNameW, videoTop()).expanded (3, 0).contains (p));
+                if (onTri) return "Fold this lane away, to give the tracks more room (right-click: the lanes' menu - fold or open them all).";
+            }
+        }
+        if (const auto vt = videoTip(); vt.isNotEmpty()) return vt;           // 3.68.0
+        if (tuneH() <= 0) return {};
+        auto p = getMouseXYRelative();
+        const int sy = viewport.getViewPositionY();
+        const int y = (sy > 0 && p.y >= sy && p.y < sy + bandH()) ? p.y - sy : p.y;
+        if (y < tuneTop() || y >= tuneTop() + tuneH() || p.x <= viewport.getViewPositionX() + kNameW) return {};
+        auto* e = edit();
+        if (e == nullptr) return {};
+        const auto segs = tuningSegs (*e);
+        const double at = (double) (p.x - kNameW) / pixelsPerSecond;
+        for (auto& s : segs)
+        {
+            if (at < s.from + s.offset || at >= s.to + s.offset) continue;
+            const juce::String name = "Take " + pad3 (s.take->number);
+            if (s.line == nullptr) return name + ": its tuning line is being measured.";
+            const tuning::Point* best = nullptr;
+            for (auto& q : s.line->pts)
+                if ((double) q.t >= s.from && (double) q.t < s.to && (best == nullptr || std::abs ((double) q.t + s.offset - at) < std::abs ((double) best->t + s.offset - at))) best = &q;
+            if (best == nullptr || std::abs ((double) best->t + s.offset - at) > 3.0) return name + ": no reading here (nothing steady enough to measure).";
+            auto abs = app.tuningSet; abs.mode = tuning::Mode::absolute;
+            auto relSet = app.tuningSet; relSet.mode = tuning::Mode::relative;
+            juce::String t = name + ":  " + tuning::centsText (tuning::shown (*s.line, best->cents, abs)) + " from A = "
+                             + juce::String (app.tuningSet.aHz, app.tuningSet.aHz == std::floor (app.tuningSet.aHz) ? 0 : 1) + " Hz;  "
+                             + tuning::centsText (tuning::shown (*s.line, best->cents, relSet)) + " from where the take started";
+            if (app.tuningSet.mode == tuning::Mode::relative) t << ";  " << tuning::centsText (tuningValue (segs, s) (best->cents)) << " from where the edit starts";
+            return t + ".";
+        }
+        return {};
+    }
+    // ---- 3.68.0: the video lane, under the tuning line (Video.h): the edit's video clips with small pictures along them and the camera's sound
+    //      under the pictures. A clip is locked to where it was lined up; unlocked, it is dragged sideways. A click puts the playhead there.
+    int videoH() const { auto* e = edit(); return e != nullptr && e->showVideo && ! e->videos.empty() ? (isFolded ("video") ? lanefold::kFoldedH : laneHeight ("video", video::kLaneH)) : 0; }
+    int videoTop() const { return tuneTop() + tuneH(); }
+    int shownVideoH = -1, shownStillsGen = -1, missingTicks = 0;
+    std::map<juce::Uuid, bool> videoMissing;                   // (each clip's file there or not: looked at every 2 s, not at every repaint)
+    juce::Uuid videoDragId = juce::Uuid::null();
+    double videoDragBase = 0.0, videoDownT = 0.0;
+    bool videoMoved = false, videoLockSaid = false;
+    juce::Rectangle<int> videoPictureRect (int sx) const { return { sx + 10, videoTop() + 23, 66, 18 }; }
+    juce::Rectangle<int> videoSoundRect (int sx) const   { return { sx + 82, videoTop() + 23, 58, 18 }; }
+    /** The part of a clip on screen (it is not drawn before 0:00). */
+    juce::Rectangle<int> videoClipRect (const EditVideo& v) const
+    {
+        const int xs = xOf (juce::jmax (0.0, v.start)), xe = juce::jmax (xs + 2, xOf (v.end()));
+        return { xs, videoTop() + 2, xe - xs, (isFolded ("video") ? video::kLaneH : videoH()) - 6 };       // (3.79.0: the lane's own height)
+    }
+    juce::Rectangle<int> videoLockRect (const EditVideo& v) const
+    {
+        const auto r = videoClipRect (v);
+        return { juce::jmax (r.getX(), viewport.getViewPositionX() + kNameW) + 4, r.getY() + 3, 14, 16 };
+    }
+    /** The clip under x (the one drawn on top: the later in the list), or nullptr. */
+    EditVideo* videoClipAt (EditDef& e, int x)
+    {
+        for (auto it = e.videos.rbegin(); it != e.videos.rend(); ++it)
+            if (const auto r = videoClipRect (*it); x >= r.getX() && x < r.getRight()) return &*it;
+        return nullptr;
+    }
+    static void drawPadlock (juce::Graphics& g, juce::Rectangle<int> r, bool locked)
+    {
+        const auto b = r.toFloat();
+        const auto c = locked ? juce::Colour (0xff9fc4ff) : juce::Colour (0xffffc83d);
+        const auto body = juce::Rectangle<float> (b.getX() + 1.0f, b.getCentreY() - 1.0f, b.getWidth() - 2.0f, b.getHeight() * 0.5f + 1.0f);
+        juce::Path shackle;
+        const float sw = body.getWidth() * 0.62f, cx = locked ? body.getCentreX() : body.getCentreX() + sw * 0.45f;
+        shackle.addCentredArc (cx, body.getY(), sw * 0.5f, b.getHeight() * 0.32f, 0.0f, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+        g.setColour (c); g.strokePath (shackle, juce::PathStrokeType (1.8f));
+        g.fillRoundedRectangle (body, 2.0f);
+        g.setColour (juce::Colours::black.withAlpha (0.6f)); g.fillRect (body.getCentreX() - 0.8f, body.getCentreY() - 1.5f, 1.6f, 3.5f);
+    }
+    void paintVideoLane (juce::Graphics& g, const EditDef& e)
+    {
+        const int h = videoH();
+        if (h <= 0) return;
+        const auto clip = g.getClipBounds();
+        const int y0 = videoTop();
+        if (clip.getBottom() < y0 || clip.getY() >= y0 + h) return;
+        if (isFolded ("video")) { lanefold::paintFoldedBand (g, { 0, y0, getWidth(), h }); return; }       // (3.72.0)
+        g.setColour (juce::Colours::black.withAlpha (0.22f)); g.fillRect (0, y0, getWidth(), h);
+        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (0, y0 + h - 2, getWidth(), 2);
+        auto& st = video::stills (app);
+        const int visibleLeft = viewport.getViewPositionX() + kNameW;
+        for (auto& v : e.videos)
+        {
+            if (! v.active()) continue;
+            const auto rr = videoClipRect (v);
+            if (rr.getRight() < clip.getX() || rr.getX() > clip.getRight()) continue;
+            const bool missing = videoMissing.count (v.id) != 0 && videoMissing.at (v.id);
+            const bool dragging = videoDragId == v.id && videoMoved;
+            g.setColour (missing ? juce::Colour (0xff3a2224) : juce::Colour (0xff1b2027)); theme::fillBox (g, rr);       // (3.73.0: rounded)
+            // the small pictures, side by side from the clip's own start (a picture covers its slot's middle moment)
+            const auto strip = missing ? nullptr : st.get (v.file, v.length);
+            const double aspect = strip != nullptr ? strip->aspect : (v.width > 0 && v.height > 0 ? (double) v.width / v.height : 16.0 / 9.0);
+            const int picH = juce::jmax (8, rr.getHeight() - video::kWaveH - 2);          // (3.79.0: the pictures take what the lane's height leaves - 48 at the usual 72)
+            const int pw = juce::jmax (12, (int) std::lround (picH * aspect));
+            const int xc0 = xOf (v.start), picY = rr.getY() + 1;
+            if (strip != nullptr && ! strip->pics.empty())
+            {
+                juce::Graphics::ScopedSaveState ss (g);
+                g.reduceClipRegion (rr.withHeight (picH + 2));
+                const int iFrom = juce::jmax (0, (juce::jmax (clip.getX(), rr.getX()) - xc0) / pw), iTo = (juce::jmin (clip.getRight(), rr.getRight()) - xc0) / pw;
+                for (int i = iFrom; i <= iTo; ++i)
+                {
+                    const double t = ((double) i + 0.5) * pw / pixelsPerSecond;
+                    if (t >= v.length) break;
+                    const int k = juce::jlimit (0, (int) strip->pics.size() - 1, (int) std::lround (t / strip->step));
+                    if (t > (double) strip->pics.size() * strip->step + strip->step) break;      // (not read that far yet)
+                    const auto& pic = strip->pics[(size_t) k];
+                    const auto slot = juce::Rectangle<int> (xc0 + i * pw, picY, pw - 1, picH);
+                    if (pic.isValid()) g.drawImage (pic, slot.toFloat(), juce::RectanglePlacement::centred | juce::RectanglePlacement::fillDestination);
+                    else { g.setColour (juce::Colour (0xff2a3038)); g.fillRect (slot); }
+                }
+            }
+            else
+            {
+                g.setColour (theme::dimText.withAlpha (0.8f)); g.setFont (juce::FontOptions (11.0f));
+                const auto why = strip != nullptr && strip->done ? "no pictures: " + strip->why : juce::String (missing ? "" : "making the small pictures...");
+                g.drawText (why, juce::jmax (rr.getX(), visibleLeft) + 22, picY + 20, juce::jmax (0, rr.getRight() - juce::jmax (rr.getX(), visibleLeft) - 26), 14, juce::Justification::centredLeft, true);
+            }
+            // the camera's sound, faint, under the pictures
+            const auto wr = juce::Rectangle<int> (rr.getX(), rr.getBottom() - video::kWaveH - 1, rr.getWidth(), video::kWaveH);
+            if (v.hasSound() && ! missing)
+            {
+                juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (wr);
+                setWaveColour (g, juce::Colour (v.soundOn ? 0xffcfe0ff : 0xff7f8a99));
+                const double f0 = juce::jmax (0.0, -v.start), f1 = v.length;     // (seconds in the sound file, from the part on screen)
+                if (! directWave.draw (g, wr, v.sound, f0, f1, 1.0f, nullptr, v.soundRate, app.waveShape()))
+                    if (auto* th = thumbnailFor (v.sound)) drawThumbnailEnvelope (g, wr, *th, f0, f1, 1.0f, nullptr, app.waveShape());
+            }
+            // its edge, the padlock and its name
+            const auto edge = missing ? juce::Colour (0xffe0605a) : v.locked ? juce::Colour (0xff6d8fc2) : juce::Colour (0xffffc83d);
+            g.setColour (edge); theme::drawBox (g, rr, dragging || ! v.locked ? 2.0f : 1.0f);
+            if (v.start < 0.0) for (int y = rr.getY(); y < rr.getBottom(); y += 6) g.fillRect (rr.getX(), y, 2, 3);       // (it began before 0:00)
+            const auto lk = videoLockRect (v);
+            g.setColour (juce::Colour (0xd0101418)); g.fillRoundedRectangle (lk.expanded (3, 2).toFloat(), 3.0f);
+            drawPadlock (g, lk, v.locked);
+            const juce::String name = missing ? "MISSING: " + v.file.getFileName() + "  (right-click: Find the video file)" : v.file.getFileName();
+            const juce::Font nf (juce::FontOptions (10.5f, juce::Font::bold));
+            const int nw = juce::jmin (juce::GlyphArrangement::getStringWidthInt (nf, name) + 10, juce::jmax (0, rr.getRight() - lk.getRight() - 8));
+            if (nw > 20)
+            {
+                g.setColour (juce::Colour (0xc0000000)); g.fillRoundedRectangle ((float) lk.getRight() + 5.0f, (float) lk.getY() + 1.0f, (float) nw, 14.0f, 3.0f);
+                g.setColour (missing ? juce::Colour (0xffffb0a8) : juce::Colours::white); g.setFont (nf);
+                g.drawText (name, lk.getRight() + 9, lk.getY() + 1, nw - 6, 14, juce::Justification::centredLeft, true);
+            }
+            if (dragging)                                                        // while it is dragged: where it starts now
+            {
+                const juce::String txt = "starts at " + (v.start < 0.0 ? "-" + formatTimeShort (-v.start, 3) + "  (before 0:00)" : formatTimeShort (v.start, 3));
+                const auto box = juce::Rectangle<int> (juce::jmax (rr.getX(), visibleLeft) + 6, rr.getY() + 24, 200, 18);
+                g.setColour (juce::Colour (0xf0101418)); g.fillRoundedRectangle (box.toFloat(), 4.0f);
+                g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+                g.drawText (txt, box.reduced (6, 0), juce::Justification::centredLeft, false);
+            }
+        }
+    }
+    void paintVideoName (juce::Graphics& g, const EditDef& e, int sx)
+    {
+        const int h = videoH();
+        if (h <= 0) return;
+        const int y0 = videoTop();
+        const auto r = juce::Rectangle<int> (sx, y0, kNameW, h);
+        const auto tint = juce::Colour (0xff8f7ad6);
+        if (isFolded ("video")) { lanefold::paintFoldedName (g, r, "VIDEO  (" + juce::String ((int) e.videos.size()) + (e.videos.size() == 1 ? " clip)" : " clips)"), tint.brighter (0.4f)); return; }
+        g.setColour (theme::panel); g.fillRect (r);
+        g.setColour (tint.withAlpha (0.14f)); g.fillRect (r);
+        g.setColour (tint); g.fillRect (r.withWidth (6));
+        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (sx, y0 + h - 2, kNameW, 2);
+        g.setColour (theme::text); g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
+        g.drawText ("VIDEO", sx + 12, y0 + 3, kNameW - 18, 16, juce::Justification::centredLeft, true);
+        auto key = [&] (juce::Rectangle<int> b, const juce::String& t, bool on, bool enabled)
+        {
+            const auto c = juce::Colour (0xffb9a8ff);
+            g.setColour (on ? c : juce::Colour (0xff2a2f36)); g.fillRoundedRectangle (b.toFloat(), 3.0f);
+            g.setColour (on ? c.brighter (0.3f) : theme::border); g.drawRoundedRectangle (b.toFloat(), 3.0f, 1.0f);
+            g.setColour (on ? juce::Colours::black : theme::text.withAlpha (enabled ? 1.0f : 0.35f)); g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            g.drawText (t, b, juce::Justification::centred, false);
+        };
+        bool anySound = false; for (auto& v : e.videos) anySound = anySound || v.hasSound();
+        key (videoPictureRect (sx), "Picture", video::pictureOpen (app, editId), true);
+        key (videoSoundRect (sx), "Sound", video::soundOn (e), anySound);
+        g.setColour (theme::dimText); g.setFont (juce::FontOptions (11.0f));
+        const int n = (int) e.videos.size();
+        g.drawText (juce::String (n) + (n == 1 ? " clip" : " clips") + "   (right-click: menu)", sx + 12, y0 + 46, kNameW - 18, 14, juce::Justification::centredLeft, true);
+        lanefold::paintTriangle (g, lanefold::triangleBox (sx, kNameW, y0), true, tint.brighter (0.4f));          // (3.72.0: fold it)
+    }
+    juce::String videoTip()
+    {
+        if (videoH() <= 0) return {};
+        auto p = getMouseXYRelative();
+        const int sy = viewport.getViewPositionY();
+        const int y = (sy > 0 && p.y >= sy && p.y < sy + bandH()) ? p.y - sy : p.y;
+        if (y < videoTop() || y >= videoTop() + videoH()) return {};
+        auto* e = edit();
+        if (e == nullptr) return {};
+        const int sx = viewport.getViewPositionX();
+        if (p.x < sx + kNameW)
+        {
+            const juce::Point<int> q (p.x, y);
+            if (videoPictureRect (sx).contains (q)) return "The video's picture in a window of its own (click: open / close). It follows the edit's playhead. "
+                                                           "Double-click the picture for full screen; it remembers which screen you put it on.";
+            if (videoSoundRect (sx).contains (q)) return "The camera's own sound, heard with the edit while it plays (click: on / off). It is never in a bounce or an export.";
+            return "The edit's video: its clips, lined up with the music. Right-click for the menu: add a video file, the picture, the camera's sound, hide the lane.";
+        }
+        auto* c = videoClipAt (*e, p.x);
+        if (c == nullptr) return "Right-click: add a video file.";
+        if (videoLockRect (*c).expanded (3).contains (juce::Point<int> (p.x, y)))
+            return c->locked ? "Locked to where it was lined up. Click to unlock it, then drag it sideways." : "Unlocked: drag it sideways to move it. Click to lock it again.";
+        return c->file.getFileName() + "  -  " + video::syncedText (*c) + (c->locked ? ", locked" : ", unlocked")
+               + ".  Starts at " + (c->start < 0.0 ? "-" + formatTimeShort (-c->start, 3) : formatTimeShort (c->start, 3)) + ", " + formatTimeShort (c->length, 0) + " long."
+               + "  Click: the playhead here. Right-click: its menu.";
+    }
+    void videoMouseDown (const juce::MouseEvent& e, EditDef& ed)
+    {
+        const int sx = viewport.getViewPositionX();
+        videoDragId = juce::Uuid::null(); videoMoved = false; videoLockSaid = false;
+        if (e.x >= sx && e.x < sx + kNameW)                                  // the name column: Picture, Sound, and the menu
+        {
+            if (e.mods.isPopupMenu()) { showVideoLaneMenu (nullptr); return; }
+            if (videoPictureRect (sx).contains (e.getPosition())) { video::togglePicture (app, editId); repaint (sx, videoTop(), kNameW, videoH()); return; }
+            if (videoSoundRect (sx).contains (e.getPosition()))
+            {
+                bool anySound = false; for (auto& v : ed.videos) anySound = anySound || v.hasSound();
+                if (! anySound) { app.setNotice ("These video clips have no sound of their own."); return; }
+                video::setSound (app, ed, ! video::soundOn (ed));
+                repaint();
+            }
+            return;
+        }
+        auto* c = videoClipAt (ed, e.x);
+        if (e.mods.isPopupMenu()) { if (c != nullptr) showVideoClipMenu (c->id); else showVideoLaneMenu (nullptr); return; }
+        videoDownT = juce::jmax (0.0, (double) (e.x - kNameW) / pixelsPerSecond);
+        if (c == nullptr) { if (auto* w = findParentComponentOfClass<EditWindowComponent>()) w->goToSeconds (videoDownT); return; }
+        if (videoLockRect (*c).expanded (3).contains (e.getPosition()))
+        {
+            c->locked = ! c->locked;
+            app.project.changed();
+            app.setNotice (c->locked ? "The video is locked where it is." : "The video is unlocked: drag it sideways to move it (the padlock locks it again).");
+            repaint (); return;
+        }
+        videoDragId = c->id; videoDragBase = c->start;
+    }
+    void videoMouseDrag (const juce::MouseEvent& e, EditDef& ed)
+    {
+        if (! videoMoved && std::abs (e.getDistanceFromDragStartX()) < 3) return;
+        auto* c = ed.findVideo (videoDragId);
+        if (c == nullptr) return;
+        if (c->locked)
+        {
+            if (! videoLockSaid) { videoLockSaid = true; app.setNotice ("The video's sync is locked. Click its padlock (or right-click it: Unlock the sync) to move it."); }
+            return;
+        }
+        if (! videoMoved) setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+        videoMoved = true;
+        c->start = juce::jmax (-c->length + 0.5, videoDragBase + (double) e.getDistanceFromDragStartX() / pixelsPerSecond);
+        app.project.markDirty();
+        repaint (viewport.getViewArea().withHeight (bandH()));
+    }
+    void videoMouseUp()
+    {
+        auto* ed = edit();
+        if (ed != nullptr && videoMoved)
+        {
+            if (auto* c = ed->findVideo (videoDragId)) c->synced = EditVideo::byHand;
+            app.project.changed();                                            // (one undo step for the whole drag)
+            setMouseCursor (juce::MouseCursor::NormalCursor);
+        }
+        else if (! videoDragId.isNull()) { if (auto* w = findParentComponentOfClass<EditWindowComponent>()) w->goToSeconds (videoDownT); }      // (a click on a clip: the playhead there)
+        videoDragId = juce::Uuid::null(); videoMoved = false;
+        repaint();
+    }
+    /** The video lane's menu (also the edit window's Video key's right-click: 'target' is the key). */
+    void showVideoLaneMenu (juce::Component* target)
+    {
+        auto* e = edit();
+        if (e == nullptr) return;
+        bool anySound = false; for (auto& v : e->videos) anySound = anySound || v.hasSound();
+        const bool open = video::pictureOpen (app, editId);
+        juce::PopupMenu m;
+        m.addSectionHeader ("Video");
+        m.addItem (1, "Add video file(s)...  (each is lined up by itself: timecode, then sound)");
+        m.addSeparator();
+        m.addItem (2, open ? "Close the picture" : "Open the picture", ! e->videos.empty());
+        m.addItem (3, "Bring the picture here  (from another screen)", open);
+        m.addItem (4, "Hear the camera's sound with the edit", anySound, video::soundOn (*e));
+        m.addSeparator();
+        m.addItem (5, "Show the video lane", ! e->videos.empty(), e->showVideo);
+        juce::Component::SafePointer<EditTimeline> safe (this);
+        juce::Component::SafePointer<juce::Component> tgt (target);
+        m.showMenuAsync (target != nullptr ? juce::PopupMenu::Options().withTargetComponent (target) : juce::PopupMenu::Options(), [safe, tgt] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto* ed = safe->edit(); if (ed == nullptr) return;
+            auto& a = safe->app;
+            if (r == 1) video::addVideos (a, safe->editId, safe->getTopLevelComponent());
+            else if (r == 2) video::togglePicture (a, safe->editId);
+            else if (r == 3) { if (a.bringWindowOver) a.bringWindowOver (video::windowKey (safe->editId), safe->getTopLevelComponent()); }
+            else if (r == 4) video::setSound (a, *ed, ! video::soundOn (*ed));
+            else if (r == 5) { ed->showVideo = ! ed->showVideo; a.project.markDirty(); }
+            safe->updateSize(); safe->repaint();
+        });
+    }
+    void showVideoClipMenu (const juce::Uuid& clipId)
+    {
+        auto* e = edit();
+        auto* c = e != nullptr ? e->findVideo (clipId) : nullptr;
+        if (c == nullptr) return;
+        const bool missing = ! c->file.existsAsFile();
+        const double head = juce::jmax (0.0, cursorSeconds >= 0.0 ? cursorSeconds : e->playheadSeconds);
+        const double fr = c->frameSeconds();
+        juce::PopupMenu m;
+        m.addSectionHeader (c->file.getFileName());
+        m.addItem (1, c->locked ? "Unlock the sync  (then drag it sideways)" : "Lock the sync");
+        m.addItem (2, "Line it up again  (timecode, then the camera's sound)", ! missing);
+        m.addSeparator();
+        m.addItem (3, "One frame earlier", ! c->locked);
+        m.addItem (4, "One frame later", ! c->locked);
+        m.addItem (5, "Its start at the playhead  (" + formatTimeShort (head, 2) + ")", ! c->locked);
+        m.addItem (6, "Type where it starts...", ! c->locked);
+        m.addSeparator();
+        m.addItem (90, juce::String ("It was ") + video::syncedText (*c) + ".", false);
+        m.addItem (91, "Starts at " + (c->start < 0.0 ? "-" + formatTimeShort (-c->start, 3) : formatTimeShort (c->start, 3)) + ", " + formatTimeShort (c->length, 0) + " long"
+                       + (c->fps > 0.0 ? ", " + juce::String (c->fps, 3).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " fps" : juce::String())
+                       + (c->width > 0 ? ", " + juce::String (c->width) + " x " + juce::String (c->height) : juce::String()), false);
+        m.addItem (7, "Show the file in its folder", ! missing);
+        m.addItem (8, "Find the video file...", true);
+        m.addSeparator();
+        m.addItem (9, "Take this clip out of the edit  (Ctrl + Z puts it back)");
+        juce::Component::SafePointer<EditTimeline> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe, clipId, head, fr] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto* ed = safe->edit(); if (ed == nullptr) return;
+            auto* v = ed->findVideo (clipId); if (v == nullptr) return;
+            auto& a = safe->app;
+            auto* top = safe->getTopLevelComponent();
+            switch (r)
+            {
+                case 1: v->locked = ! v->locked; a.project.changed(); break;
+                case 2: video::lineUpAgain (a, safe->editId, clipId, top); return;
+                case 3: v->start = juce::jmax (-v->length + 0.5, v->start - fr); v->synced = EditVideo::byHand; a.project.changed(); break;
+                case 4: v->start += fr; v->synced = EditVideo::byHand; a.project.changed(); break;
+                case 5: v->start = head; v->synced = EditVideo::byHand; a.project.changed(); break;
+                case 6: video::typeStart (a, safe->editId, clipId, top); return;
+                case 7: v->file.revealToUser(); return;
+                case 8: video::findFile (a, safe->editId, clipId, top); return;
+                case 9:
+                    ed->videos.erase (std::remove_if (ed->videos.begin(), ed->videos.end(), [&clipId] (const EditVideo& x) { return x.id == clipId; }), ed->videos.end());
+                    a.project.changed(); a.project.structureChanged();
+                    a.setNotice ("The video clip was taken out of the edit. Ctrl + Z puts it back.");
+                    break;
+                default: return;
+            }
+            safe->updateSize(); safe->repaint();
+        });
+    }
+
+    bool inGuideLane (int y) const { const int h = guideH(); return h > 0 && y >= guideTop && y < guideTop + h; }
+    juce::Rectangle<int> guideSoloRect (int sx) const { return { sx + 30, guideTop + 3, 18, 16 }; }       // (where the tracks' S is)
 
     /** One row of the window: the track / bus / VCA it belongs to, and which of that node's rows it is (0 = its own row, 1.. = the extra lane rows under it). */
     struct RowInfo { juce::Uuid node = juce::Uuid::null(); int lane = 0; NodeKind kind = NodeKind::None; int block = 0; };
@@ -211,8 +989,30 @@ public:
     void zoomVertical (double f)
     {
         const int maxH = juce::jmax (60, viewport.getMaximumVisibleHeight() - bandH());
+        const double keep = rowToKeepInTheMiddle();
         rowH = juce::jlimit (12, maxH, (int) std::lround ((double) rowH * f + (f > 1.0 ? 1.0 : -1.0)));
-        updateSize(); repaint();
+        updateSize();
+        // 3.48.0 (asked for on 10 November 2026): the rows grow or shrink round the track that was clicked - it is put in the middle of the window.
+        // (The window used to keep its place in pixels, so with taller rows it showed the tracks nearer the top: the one being looked at was gone.)
+        const int visH = viewport.getMaximumVisibleHeight(), rowsH = visH - bandH();
+        viewport.setViewPosition (viewport.getViewPositionX(), juce::jlimit (0, juce::jmax (0, getHeight() - visH), (int) std::lround (keep * (double) rowH - (double) rowsH * 0.5)));
+        repaint();
+    }
+    /** 3.48.0: the row the up / down arrows keep in the middle of the window, in rows from the first one's top (2.5 = the middle of the third): the
+        row last clicked (its name, or anywhere along it) while any of it can be seen; otherwise - none clicked yet, or scrolled away from - whatever
+        is in the middle now. */
+    int clickedRow = -1;
+    double rowToKeepInTheMiddle() const
+    {
+        const int sy = viewport.getViewPositionY(), rowsH = viewport.getMaximumVisibleHeight() - bandH(), h = juce::jmax (1, rowH);
+        if (juce::isPositiveAndBelow (clickedRow, (int) rowTracks().size()) && (clickedRow + 1) * h > sy && clickedRow * h < sy + rowsH) return (double) clickedRow + 0.5;
+        return ((double) sy + (double) rowsH * 0.5) / (double) h;
+    }
+    void noteClickedRow (const juce::MouseEvent& e)                // (the event as it came: the band at the top is pinned over the rows under it)
+    {
+        if (e.y - viewport.getViewPositionY() < bandH()) return;
+        const int row = (e.y - bandH()) / juce::jmax (1, rowH);
+        if (juce::isPositiveAndBelow (row, (int) rowTracks().size())) clickedRow = row;
     }
 
     /** How long the timeline is: the material (or the playhead / cursor, if that is further) and then as much empty room again (at least 10 minutes), so
@@ -238,7 +1038,22 @@ public:
     void paint (juce::Graphics& g) override
     {
         BusyLabel busyLabel ("drawing the edit window");
-        const auto tPaint0 = juce::Time::getMillisecondCounterHiRes();          // (always timed: one call, to tell a slow redraw from a late clock in the hitch report)
+        // 3.52.0: while a process window (noise mode, ReTouch ...) plays, this window holds the picture it has: see HeldPicture.h
+        const auto visible = viewport.getViewArea();
+        const auto tPaint0 = juce::Time::getMillisecondCounterHiRes();
+        if (held.show (g, visible, app.isPlaying()))
+        {
+            if (paintprof::enabled()) paintprof::paintDone ("edit window (held picture)", juce::Time::getMillisecondCounterHiRes() - tPaint0, g.getClipBounds().getWidth(), g.getClipBounds().getHeight());
+            return;
+        }
+        paintNow (g);
+        const double paintMs = juce::Time::getMillisecondCounterHiRes() - tPaint0;
+        if (paintprof::enabled()) paintprof::paintDone ("edit window", paintMs, g.getClipBounds().getWidth(), g.getClipBounds().getHeight());
+        held.keep (g, visible, [this] (juce::Graphics& ig) { paintNow (ig); });       // (only while a process window is in use)
+    }
+    HeldPicture held;
+    void paintNow (juce::Graphics& g)
+    {
         headerPass = false;
         paintAll (g);
         const int sy = viewport.getViewPositionY();
@@ -254,12 +1069,9 @@ public:
         if (lassoMoved)                                              // Alt + drag: the lasso
         {
             const auto lr = lassoRect();
-            g.setColour (theme::accent.withAlpha (0.13f)); g.fillRect (lr);
-            g.setColour (theme::accent.withAlpha (0.9f));  g.drawRect (lr, 1);
+            g.setColour (theme::accent.withAlpha (0.13f)); theme::fillBox (g, lr);
+            g.setColour (theme::accent.withAlpha (0.9f));  theme::drawBox (g, lr);
         }
-        const double paintMs = juce::Time::getMillisecondCounterHiRes() - tPaint0;
-        if (hitch.active) hitch.painted (paintMs);
-        if (paintprof::enabled()) paintprof::paintDone ("edit window", paintMs, g.getClipBounds().getWidth(), g.getClipBounds().getHeight());
     }
     // ---- Alt + drag: a lasso; every piece it touches is selected (whole pieces, overdubs too)
     bool lassoActive = false, lassoMoved = false; juce::Point<int> lassoFrom, lassoTo;
@@ -306,7 +1118,7 @@ public:
             {
                 case ctrl:         return { "Click an automation point: delete it", "Ctrl + Z / Ctrl + Y: undo / redo" };
                 case shift:        return { "Click an automation point: delete it" };
-                case alt:          return { "While dragging an automation point: fine steps" };
+                case alt:          return { "While dragging an automation point: fine steps (snap catches nothing)" };
                 case ctrl | shift: return { "Ctrl + Shift + Z: redo" };
                 default:           return {};
             }
@@ -339,33 +1151,34 @@ public:
         const int h = guideH();
         if (h <= 0) return;
         const auto clip = g.getClipBounds();
-        if (clip.getBottom() < kGuideTop || clip.getY() >= kGuideTop + h) return;
+        if (clip.getBottom() < guideTop || clip.getY() >= guideTop + h) return;
+        if (isFolded ("guide")) { lanefold::paintFoldedBand (g, { 0, guideTop, getWidth(), h }); return; }     // (3.72.0)
         const auto& gd = e.guide;
-        g.setColour (juce::Colours::black.withAlpha (0.14f)); g.fillRect (0, kGuideTop, getWidth(), h);
-        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (0, kGuideTop + h - 2, getWidth(), 2);     // (a firm line under it: the tracks begin there)
+        g.setColour (juce::Colours::black.withAlpha (0.14f)); g.fillRect (0, guideTop, getWidth(), h);
+        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (0, guideTop + h - 2, getWidth(), 2);     // (a firm line under it: the tracks begin there)
         const double gr = gd.sampleRate;
         const double startSec = (double) gd.start / gr, endSec = (double) gd.end() / gr;
         const double visStart = juce::jmax (0.0, startSec);
         if (endSec <= visStart) return;
         const int x0 = xOf (visStart), x1 = juce::jmax (x0 + 2, xOf (endSec));
-        const auto rr = juce::Rectangle<int> (x0, kGuideTop + 3, x1 - x0, h - 7);
+        const auto rr = juce::Rectangle<int> (x0, guideTop + 3, x1 - x0, h - 7);
         if (rr.getRight() < clip.getX() || rr.getX() > clip.getRight()) return;
         const auto grey = juce::Colour (0xffa9afb8);
-        g.setColour (grey.withAlpha (guideDrag ? 0.32f : 0.20f)); g.fillRect (rr);
+        g.setColour (grey.withAlpha (guideDrag ? 0.32f : 0.20f)); theme::fillBox (g, rr);          // (3.73.0: rounded)
         {
             setWaveColour (g, juce::Colour (0xffdfe3e8));
             juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (rr.reduced (1));
             const double f0 = (double) gd.srcIn / gr + (visStart - startSec), f1 = (double) gd.srcOut / gr;       // (seconds in the file)
-            if (! directWave.draw (g, rr.reduced (1), gd.file, f0, f1, app.waveZoom, nullptr, gr, app.waveShape()))
-                if (auto* th = thumbnailFor (gd.file)) drawThumbnailEnvelope (g, rr.reduced (1), *th, f0, f1, app.waveZoom, nullptr, app.waveShape());
+            if (! directWave.draw (g, rr.reduced (1), gd.file, f0, f1, guideZoomNow(), nullptr, gr, app.waveShape()))          // (3.43.0: its own size, once it has one)
+                if (auto* th = thumbnailFor (gd.file)) drawThumbnailEnvelope (g, rr.reduced (1), *th, f0, f1, guideZoomNow(), nullptr, app.waveShape());
         }
         g.setColour (grey.withAlpha (0.95f));
-        g.drawRect (rr.withTrimmedLeft (startSec < 0.0 ? 2 : 0), 1);
+        theme::drawBox (g, rr.withTrimmedLeft (startSec < 0.0 ? 2 : 0));
         if (startSec < 0.0) for (int y = rr.getY(); y < rr.getBottom(); y += 6) g.fillRect (rr.getX(), y, 2, 3);       // cut off at 0:00
         if (guideDrag)                                                       // while it is dragged: where it starts now
         {
             const juce::String txt = "starts at " + (startSec < 0.0 ? "-" + formatTimeShort (-startSec, 2) + "  (before 0:00)" : formatTimeShort (startSec, 2));
-            const auto box = juce::Rectangle<int> (juce::jmax (x0, viewport.getViewPositionX() + kNameW) + 6, kGuideTop + 5, 190, 18);
+            const auto box = juce::Rectangle<int> (juce::jmax (x0, viewport.getViewPositionX() + kNameW) + 6, guideTop + 5, 190, 18);
             g.setColour (juce::Colour (0xf0101418)); g.fillRoundedRectangle (box.toFloat(), 4.0f);
             g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
             g.drawText (txt, box.reduced (6, 0), juce::Justification::centredLeft, false);
@@ -376,12 +1189,13 @@ public:
     {
         const int h = guideH();
         if (h <= 0) return;
-        const auto r = juce::Rectangle<int> (sx, kGuideTop, kNameW, h);
+        const auto r = juce::Rectangle<int> (sx, guideTop, kNameW, h);
         const auto grey = juce::Colour (0xffa9afb8);
+        if (isFolded ("guide")) { lanefold::paintFoldedName (g, r, "GUIDE  -  " + e.guide.takeName, grey); return; }      // (3.72.0)
         g.setColour (theme::panel); g.fillRect (r);
         g.setColour (grey.withAlpha (0.16f)); g.fillRect (r);
         g.setColour (grey); g.fillRect (r.withWidth (6));
-        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (sx, kGuideTop + h - 2, kNameW, 2);
+        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRect (sx, guideTop + h - 2, kNameW, 2);
         auto drawS = [&] (juce::Rectangle<int> b, bool on)
         {
             const auto c = juce::Colour (0xfff2c200);
@@ -392,11 +1206,17 @@ public:
         };
         drawS (guideSoloRect (sx), guideSolo);
         g.setColour (theme::text); g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
-        g.drawText ("GUIDE", sx + 54, kGuideTop + 3, kNameW - 60, 16, juce::Justification::centredLeft, true);
+        g.drawText ("GUIDE", sx + 54, guideTop + 3, kNameW - 60, 16, juce::Justification::centredLeft, true);
         g.setColour (theme::dimText); g.setFont (juce::FontOptions (11.5f));
-        g.drawText (e.guide.takeName + "  -  " + e.guide.trackName, sx + 10, kGuideTop + 21, kNameW - 16, 16, juce::Justification::centredLeft, true);
+        g.drawText (e.guide.takeName + "  -  " + e.guide.trackName, sx + 10, guideTop + 21, kNameW - 16, 16, juce::Justification::centredLeft, true);
         if (h >= 58)
-            g.drawText (guideSolo ? "S on: Space plays the guide only" : "drag it sideways to line it up", sx + 10, kGuideTop + 37, kNameW - 16, 16, juce::Justification::centredLeft, true);
+            g.drawText (guideSelected ? "Up / Down, , / . size the guide" : guideSolo ? "S on: Space plays the guide only" : "drag it sideways to line it up", sx + 10, guideTop + 37, kNameW - 16, 16, juce::Justification::centredLeft, true);
+        if (guideSelected)                                                     // 3.43.0: selected - the keys size the guide alone
+        {
+            g.setColour (theme::accent.withAlpha (0.16f)); theme::fillBox (g, r.withTrimmedLeft (6).withTrimmedBottom (2));
+            g.setColour (theme::accent); theme::drawBox (g, r.withTrimmedBottom (2), 2.0f);
+        }
+        lanefold::paintTriangle (g, lanefold::triangleBox (sx, kNameW, guideTop), true, grey);                // (3.72.0: fold it)
     }
     /** Right-click on the guide: take it away, put its start at 0:00 or at the playhead, hide it. */
     void showGuideMenu()
@@ -441,9 +1261,10 @@ public:
     {
         const int sx = viewport.getViewPositionX();
         if (e.mods.isPopupMenu()) { showGuideMenu(); return; }
-        if (e.x >= sx && e.x < sx + kNameW)                                  // the name column: only the S does anything
+        if (e.x >= sx && e.x < sx + kNameW)                                  // the name column: the S, and (3.43.0) a click anywhere in it selects the guide for sizing
         {
             if (guideSoloRect (sx).expanded (2).contains (e.getPosition())) setGuideSolo (! guideSolo);
+            selectGuide (true);
             return;
         }
         if (guideSolo && app.isPlaying() && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId) app.stopPlayback();   // (what plays would no longer be where it is drawn)
@@ -483,9 +1304,9 @@ public:
             g.setColour (((blk & 1) ? theme::waveAlt : theme::wave).withMultipliedBrightness (0.97f));
             g.fillRect (0, y, getWidth(), rowH);
         }
-        g.setColour (theme::ruler); g.fillRect (0, 0, getWidth(), kRulerH);
-        g.setColour (juce::Colours::black.withAlpha (0.22f)); g.fillRect (0, 0, getWidth(), markerui::kStripH);          // the marker strip
-        g.setColour (theme::manuscript() ? theme::accent.withAlpha (0.10f) : juce::Colour (0x2635b7c9)); g.fillRect (0, markerui::kStripH, getWidth(), kFbH);   // the feedback strip (its own line, tinted)
+        g.setColour (theme::ruler); g.fillRect (0, 0, getWidth(), rulerH);
+        g.setColour (juce::Colours::black.withAlpha (0.22f)); g.fillRect (0, 0, getWidth(), markH);          // the marker strip
+        g.setColour (theme::manuscript() ? theme::accent.withAlpha (0.10f) : juce::Colour (0x2635b7c9)); g.fillRect (0, markH, getWidth(), fbH);   // the feedback strip (its own line, tinted)
         // the labelled lines, and fainter unlabelled ones between them: 5 s -> every 1 s, 1 s -> every 0.5 s, then 0.25 s (two zoom steps), then 0.1 s however far in.
         // 3.23.0: far out the labels step on past 5 minutes (10, 15, 30 min, 1 h ...) so the times never run into each other (timefmt::rulerSteps)
         const auto ruler = timefmt::rulerSteps (pixelsPerSecond);
@@ -494,17 +1315,19 @@ public:
         for (int n = 0; (double) n * minor * pixelsPerSecond < getWidth(); ++n)
         {
             if (n % minorPer == 0) continue;
-            g.setColour (theme::grid.withAlpha (0.45f)); g.drawVerticalLine (xOf ((double) n * minor), (float) kRulerH - 6, (float) getHeight());
+            g.setColour (theme::grid.withAlpha (0.45f)); g.drawVerticalLine (xOf ((double) n * minor), (float) rulerH - 6, (float) getHeight());
         }
         g.setFont (11.0f);
         for (double s = 0; s * pixelsPerSecond < getWidth(); s += step)
         {
             const int x = xOf (s);
-            g.setColour (theme::grid); g.drawVerticalLine (x, (float) kRulerH - 8, (float) getHeight());
-            g.setColour (theme::dimText); g.drawText (formatTimeShort (s, 0), x + 3, 2 + kRulerTop, 60, 16, juce::Justification::left);
+            g.setColour (theme::grid); g.drawVerticalLine (x, (float) rulerH - 8, (float) getHeight());
+            g.setColour (theme::dimText); g.drawText (formatTimeShort (s, 0), x + 3, rulerTop, 64, 14, juce::Justification::left);
         }
 
         paintGuideLane (g, *e);
+        paintTuningLane (g, *e);                                   // 3.63.0
+        paintVideoLane (g, *e);                                    // 3.68.0
         if (e->isEmpty())
         {
             g.setColour (theme::dimText); g.setFont (16.0f);
@@ -519,21 +1342,73 @@ public:
         const bool lanesVisible = clip.getY() < top;
         std::vector<juce::Colour> rowColour; for (auto& t : tracks) rowColour.push_back (chan::of (app.project, t.id));
         paintprof::Scope profPieces ("edit window", "pieces");
+        // 3.84.0, the "fx" key off (EditDef::showFxJoins): the joins an offline fix made are not shown, and the pieces either side of one are
+        // drawn as one clip - one banner over the run of them, no frame ends or rounded corners where they meet, no fade tints, hatching,
+        // line or "fx" tag (below). Each piece still draws its own file's wave, so what is seen is what plays. A SELECTED piece keeps its own
+        // orange frame and its own stretch of the banner: what a click took hold of is the real piece, and it shows.
+        const bool hidingFx = ! e->showFxJoins;
+        if (hidingFx && lanesVisible)
+            for (size_t k = 0; k < e->regions.size();)
+            {
+                size_t j = k;
+                while (j + 1 < e->regions.size() && e->isHiddenJoin ((int) j + 1)) ++j;          // the run k..j is one clip to the eye
+                const auto& first = e->regions[k]; const auto& last = e->regions[j];
+                const int x0 = xOf ((double) first.startSample / rate);
+                const int x1 = xOf ((double) last.startSample / rate) + juce::jmax (3, (int) ((double) last.length() / rate * pixelsPerSecond));
+                const auto lane = juce::Rectangle<int> (x0, rulerH + 11, juce::jmax (3, x1 - x0), kLaneH - 13);
+                if (lane.getX() - 60 <= clip.getRight() && lane.getRight() + 60 >= clip.getX())
+                {
+                    const bool one = j == k, selOne = one && isSelected (first.id);
+                    const auto plate = selOne ? juce::Colour (0xffc26500) : theme::accent;
+                    g.setColour (plate); theme::fillBox (g, lane);
+                    const EditRegion* longest = &first;
+                    for (size_t i = k; i <= j; ++i)
+                    {
+                        const auto& ri = e->regions[i];
+                        if (ri.length() > longest->length()) longest = &ri;
+                        if (one || ! isSelected (ri.id)) continue;
+                        juce::Graphics::ScopedSaveState ss (g);                                    // the selected piece's own stretch of the banner
+                        const int sx = xOf ((double) ri.startSample / rate);
+                        const int sr = i < j ? xOf ((double) e->regions[i + 1].startSample / rate) : lane.getRight();
+                        g.reduceClipRegion (juce::Rectangle<int>::leftTopRightBottom (sx, lane.getY(), juce::jmax (sx + 2, sr), lane.getBottom()));
+                        g.setColour (juce::Colour (0xffc26500)); theme::fillBox (g, lane);
+                    }
+                    g.setColour (theme::manuscript() ? theme::inkOn (plate) : juce::Colours::white); g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
+                    // the name: of the longest piece of the run (the take the fixes were made in). The times in the take only when the run
+                    // begins and ends in the same take - otherwise they would be of two different files
+                    const auto title = one ? first.takeName + "   " + formatTimeShort ((double) first.srcIn / rate, 2) + " - " + formatTimeShort ((double) first.srcOut / rate, 2)
+                                           : longest->takeName + (first.takeName == last.takeName ? "   " + formatTimeShort ((double) first.srcIn / rate, 2) + " - " + formatTimeShort ((double) last.srcOut / rate, 2) : juce::String());
+                    g.drawText (title, lane.reduced (6, 0), juce::Justification::centredLeft, true);
+                    drawFadeHandles (g, lane, first, rate, k == 0, false);
+                    drawFadeHandles (g, lane, last, rate, false, j + 1 == e->regions.size());
+                }
+                k = j + 1;
+            }
         for (size_t k = 0; k < e->regions.size(); ++k)
         {
             const auto& r = e->regions[k];
+            const bool hidL = e->isHiddenJoin ((int) k), hidR = e->isHiddenJoin ((int) k + 1);    // (3.84.0: this piece's start / end is a join that is not shown)
             const int x0 = xOf ((double) r.startSample / rate);
-            const int wpx = juce::jmax (3, (int) ((double) r.length() / rate * pixelsPerSecond));
+            const int wpx = hidR ? juce::jmax (1, xOf ((double) e->regions[k + 1].startSample / rate) - x0)       // (it meets the next piece to the pixel)
+                                 : juce::jmax (3, (int) ((double) r.length() / rate * pixelsPerSecond));
             const int fadeReach = (int) (juce::jmax (r.inEnd - r.inStart, r.outEnd - r.outStart) * pixelsPerSecond) + 60;      // (the fades and handles reach outside the piece)
             if (x0 - fadeReach > clip.getRight() || x0 + wpx + fadeReach < clip.getX()) continue;
             const bool selected = isSelected (r.id);
+            // a box of this piece, open at the ends that are not shown: drawn wider there and cut off at the piece's own edge
+            auto openBox = [&] (juce::Rectangle<int> rr, bool frame, float thickness)
+            {
+                if (! hidL && ! hidR) { if (frame) theme::drawBox (g, rr, thickness); else theme::fillBox (g, rr); return; }
+                juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (rr);
+                const auto wide = rr.withLeft (rr.getX() - (hidL ? 14 : 0)).withRight (rr.getRight() + (hidR ? 14 : 0));
+                if (frame) theme::drawBox (g, wide, thickness); else theme::fillBox (g, wide);
+            };
 
-            auto lane = juce::Rectangle<int> (x0, kRulerH + 11, wpx, kLaneH - 13);   // below the flags, so the title has a line to itself
-            if (lanesVisible)
+            auto lane = juce::Rectangle<int> (x0, rulerH + 11, wpx, kLaneH - 13);   // below the flags, so the title has a line to itself
+            if (lanesVisible && ! hidingFx)
             {
                 const auto plate = selected ? juce::Colour (0xffc26500) : theme::accent;
                 g.setColour (plate);
-                g.fillRect (lane);
+                theme::fillBox (g, lane);                                                   // (3.73.0: rounded)
                 g.setColour (theme::manuscript() ? theme::inkOn (plate) : juce::Colours::white); g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
                 g.drawText (r.takeName + "   " + formatTimeShort ((double) r.srcIn / rate, 2) + " - " + formatTimeShort ((double) r.srcOut / rate, 2),
                             lane.reduced (6, 0), juce::Justification::centredLeft, true);
@@ -559,19 +1434,22 @@ public:
                 }
                 const auto tc = rowColour[ti];
                 g.setColour (selected ? chan::clipFill (tc, true) : chan::clipFill (tc));
-                g.fillRect (rr);
+                openBox (rr, false, 0.0f);                                                   // (3.73.0: rounded)
+                // the wave's room: a pixel inside the box - but right up to an end that is not shown (3.84.0), or the wave would have a gap there
+                const auto wr = rr.reduced (0, 1).withLeft (rr.getX() + (hidL ? 0 : 1)).withRight (rr.getRight() - (hidR ? 0 : 1));
                 if (r.waiting.active() && (r.waiting.tracks.empty() || std::find (r.waiting.tracks.begin(), r.waiting.tracks.end(), rf->trackId) != r.waiting.tracks.end()))
                     drawWaitingBlock (g, rr.reduced (1), r.waiting.name, theme::text, r.waiting.rx);
                 else
                 {
                     setWaveColour (g, chan::waveColour (tc));
-                    juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (rr.reduced (1));
+                    juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (wr);
                     const auto wcd = app.waveColourOf (rf->file);
-                    if (! directWave.draw (g, rr.reduced (1), rf->file, (double) (srcA - rf->fileStart) / rate, (double) (srcB - rf->fileStart) / rate, app.waveZoom, wcd.get(), rate, app.waveShape()))
-                        if (auto* th = thumbnailFor (rf->file)) drawThumbnailEnvelope (g, rr.reduced (1), *th, (double) (srcA - rf->fileStart) / rate, (double) (srcB - rf->fileStart) / rate, app.waveZoom, wcd.get(), app.waveShape());
+                    if (! directWave.draw (g, wr, rf->file, (double) (srcA - rf->fileStart) / rate, (double) (srcB - rf->fileStart) / rate, app.waveZoom, wcd.get(), rate, app.waveShape()))
+                        if (auto* th = thumbnailFor (rf->file)) drawThumbnailEnvelope (g, wr, *th, (double) (srcA - rf->fileStart) / rate, (double) (srcB - rf->fileStart) / rate, app.waveZoom, wcd.get(), app.waveShape());
                 }
                 g.setColour (selected ? juce::Colour (0xffc26500) : tc.withAlpha (0.9f));         // the selected piece gets an orange frame
-                g.drawRect (rr, selected ? 2 : 1);
+                if (selected) theme::drawBox (g, rr, 2.0f);                                       // (all round it, whatever is hidden: the real piece)
+                else openBox (rr, true, 1.0f);
             }
 
             // this piece's fades: fade-in (yellow) and fade-out (orange)
@@ -581,8 +1459,89 @@ public:
                 g.setColour (c);
                 g.fillRect (juce::Rectangle<int> (xOf ((double) a / rate), top, juce::jmax (2, xOf ((double) b / rate) - xOf ((double) a / rate)), rowsEnd - top));
             };
-            shade (r.fadeInBegin(), r.fadeInFinish(), selectedJoin == (int) k ? juce::Colour (0x77ffd24a) : juce::Colour (0x44ffd24a));
-            shade (r.fadeOutBegin(), r.fadeOutFinish(), selectedJoin == (int) k + 1 ? juce::Colour (0x77ff9d2e) : juce::Colour (0x44ff9d2e));
+            if (! hidL) shade (r.fadeInBegin(), r.fadeInFinish(), selectedJoin == (int) k ? juce::Colour (0x77ffd24a) : juce::Colour (0x44ffd24a));
+            if (! hidR) shade (r.fadeOutBegin(), r.fadeOutFinish(), selectedJoin == (int) k + 1 ? juce::Colour (0x77ff9d2e) : juce::Colour (0x44ff9d2e));
+        }
+
+        // 3.45.0: through every crossfade, the sound it makes on each track - both pieces' audio through their fades, added (XfadeWaveCache) - instead of
+        // one file up to the join and the other after it; hatched, with the fades' tint over it. Until the mix is worked out (a moment, on its own thread)
+        // the old picture stays. Not where the crossfade is under 4 pixels wide (nothing to see), on the LTC track (cut hard), or on a part out for processing.
+        profPieces.next ("crossfades");
+        for (size_t k = 1; k < e->regions.size(); ++k)
+        {
+            const auto& a = e->regions[k - 1]; const auto& b = e->regions[k];
+            const juce::int64 z0 = juce::jmax (a.startSample, juce::jmin (a.fadeOutBegin(), b.fadeInBegin()));
+            const juce::int64 z1 = juce::jmin (b.endSample(), juce::jmax (a.fadeOutFinish(), b.fadeInFinish()));
+            if (z1 <= z0) continue;
+            const int xa = xOf ((double) z0 / rate), xb = xOf ((double) z1 / rate);
+            if (xb - xa < 4 || xb < clip.getX() || xa > clip.getRight()) continue;
+            const int xj = juce::jlimit (xa, xb, xOf ((double) b.startSample / rate));
+            const bool selA = isSelected (a.id), selB = isSelected (b.id);
+            auto waitingOn = [] (const EditRegion& r, const RegionFile* f)
+            {
+                return f != nullptr && r.waiting.active() && (r.waiting.tracks.empty() || std::find (r.waiting.tracks.begin(), r.waiting.tracks.end(), f->trackId) != r.waiting.tracks.end());
+            };
+            for (size_t ti = 0; ti < tracks.size(); ++ti)
+            {
+                if (tracks[ti].id.isNull() || tracks[ti].isLtc) continue;
+                const auto row = juce::Rectangle<int> (xa, top + (int) ti * rowH + 3, xb - xa, rowH - 6);
+                if (row.getBottom() < clip.getY() || row.getY() > clip.getBottom() || row.getHeight() < 4) continue;
+                const RegionFile* fa = nullptr; const RegionFile* fb = nullptr;
+                for (auto& f : a.files) if (f.trackId == tracks[ti].id) fa = &f;
+                for (auto& f : b.files) if (f.trackId == tracks[ti].id) fb = &f;
+                if ((fa == nullptr && fb == nullptr) || waitingOn (a, fa) || waitingOn (b, fb)) continue;
+                XfadeWaveCache::Side sa, sb;
+                sa.fades = XfadeWaveCache::Fades::of (a); sb.fades = XfadeWaveCache::Fades::of (b);
+                if (fa != nullptr) { sa.file = fa->file; sa.offset = a.srcIn - a.startSample - fa->fileStart; }
+                if (fb != nullptr) { sb.file = fb->file; sb.offset = b.srcIn - b.startSample - fb->fileStart; }
+                const auto mix = xfadeWaves.get (sa, sb, z0, z1);
+                if (mix == nullptr) continue;
+                const auto tc = rowColour[ti];
+                const auto inner = row.reduced (0, 1);                                   // (the frame's top and bottom lines stay)
+                g.setColour (chan::clipFill (tc, selA)); g.fillRect (inner.withRight (xj));
+                g.setColour (chan::clipFill (tc, selB)); g.fillRect (inner.withLeft (xj));
+                {
+                    juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (inner);
+                    setWaveColour (g, chan::waveColour (tc));
+                    const auto wcA = fa != nullptr ? app.waveColourOf (fa->file) : nullptr, wcB = fb != nullptr ? app.waveColourOf (fb->file) : nullptr;
+                    drawXfadeMix (g, inner, *mix, rate, wcA.get(), wcB.get(), sa, sb);
+                    const bool hid = e->isHiddenJoin ((int) k);                          // (3.84.0: the sound through it still, but not marked as a crossfade)
+                    g.setColour (theme::text.withAlpha (0.14f));                         // the hatching: a crossfade, not one take
+                    for (int hx = inner.getX() - inner.getHeight(); hx < inner.getRight() && ! hid; hx += 7)
+                        g.drawLine ((float) hx, (float) inner.getBottom(), (float) (hx + inner.getHeight()), (float) inner.getY(), 1.0f);
+                    auto tint = [&] (juce::int64 s0, juce::int64 s1, juce::Colour col)
+                    {
+                        if (s1 <= s0 || hid) return;
+                        g.setColour (col); g.fillRect (juce::Rectangle<int>::leftTopRightBottom (xOf ((double) s0 / rate), inner.getY(), juce::jmax (xOf ((double) s0 / rate) + 2, xOf ((double) s1 / rate)), inner.getBottom()));
+                    };
+                    tint (a.fadeOutBegin(), a.fadeOutFinish(), selectedJoin == (int) k ? juce::Colour (0x77ff9d2e) : juce::Colour (0x44ff9d2e));
+                    tint (b.fadeInBegin(), b.fadeInFinish(), selectedJoin == (int) k ? juce::Colour (0x77ffd24a) : juce::Colour (0x44ffd24a));
+                }
+                if (selA) { g.setColour (juce::Colour (0xffc26500)); g.fillRect (xa, row.getY() + 1, xj - xa, 1); g.fillRect (xa, row.getBottom() - 2, xj - xa, 1); }     // (a selected piece's frame is 2 px)
+                if (selB) { g.setColour (juce::Colour (0xffc26500)); g.fillRect (xj, row.getY() + 1, xb - xj, 1); g.fillRect (xj, row.getBottom() - 2, xb - xj, 1); }
+            }
+        }
+
+        // 3.62.0: the name of the file each piece plays, small, at its top-left on every track (after the crossfades, which are drawn over the pieces' starts)
+        profPieces.next ("file names");
+        {
+            const int visibleLeft = viewport.getViewPositionX() + kNameW;
+            for (size_t k = 0; k < e->regions.size(); ++k)
+            {
+                const auto& r = e->regions[k];
+                if (e->isHiddenJoin ((int) k)) continue;                                           // (3.84.0: one name for what looks like one clip - its first piece's)
+                const int x0 = xOf ((double) r.startSample / rate);
+                const int wpx = juce::jmax (3, (int) ((double) r.length() / rate * pixelsPerSecond));
+                if (x0 > clip.getRight() || x0 + wpx < clip.getX()) continue;
+                for (size_t ti = 0; ti < tracks.size(); ++ti)
+                {
+                    if (tracks[ti].id.isNull() || tracks[ti].isLtc) continue;
+                    const auto rr = juce::Rectangle<int> (x0, top + (int) ti * rowH + 3, wpx, rowH - 6);
+                    if (rr.getY() + 16 < clip.getY() || rr.getY() > clip.getBottom()) continue;
+                    for (auto& f : r.files)
+                        if (f.trackId == tracks[ti].id) { clipname::draw (g, rr.reduced (1), f.file, visibleLeft); break; }
+                }
+            }
         }
 
         profPieces.next ("edit points and the rest");
@@ -592,6 +1551,7 @@ public:
         int editNumber = 0;                                                                     // joins made by an offline fix (pitch, repair, de-click, export for processing) are not edits: no number
         for (int k = 0; k <= (int) e->regions.size() && ! e->regions.empty(); ++k)
         {
+            if (e->isHiddenJoin (k)) continue;                                                  // (3.84.0: the "fx" key is off - no line, no tag; it never had a number)
             const int x = xOf ((double) editPointSample (*e, k) / rate);
             const bool js = selectedJoin == k;
             if (x + 12 < clip.getX() || x - 12 > clip.getRight())                                // (3.27.1: a flag off the clip is not drawn - every one used to be, at every playhead frame; the numbers still count)
@@ -599,13 +1559,30 @@ public:
                 if (! e->isUnnumberedJoin (k)) ++editNumber;
                 continue;
             }
+            if (glueMode && e->isSnipJoin (k))                                                  // 3.35.0: glue mode - every snip lit, the one under the glue pot most
+            {
+                const bool hot = glueHover == k;
+                const auto glue = juce::Colour (0xffe8b923);
+                const auto& a = e->regions[(size_t) k - 1]; const auto& b = e->regions[(size_t) k];
+                const int x0 = xOf ((double) juce::jmin (a.fadeOutBegin(), b.fadeInBegin()) / rate), x1 = xOf ((double) juce::jmax (a.fadeOutFinish(), b.fadeInFinish()) / rate);
+                g.setColour (glue.withAlpha (hot ? 0.30f : 0.12f)); g.fillRect (x0, rulerH, juce::jmax (2, x1 - x0), rowsEnd - rulerH);
+                g.setColour (glue.withAlpha (hot ? 1.0f : 0.8f)); g.fillRect (x - (hot ? 1 : 0), rulerH, hot ? 3 : 1, rowsEnd - rulerH);
+                juce::Path tri; tri.addTriangle ((float) x - 5, (float) rulerH, (float) x + 5, (float) rulerH, (float) x, (float) rulerH + 8);
+                g.fillPath (tri);
+                const auto badge = juce::Rectangle<int> (x - 9, rulerH - 14, 18, 13);
+                g.setColour (glue); g.fillRoundedRectangle (badge.toFloat(), 3.0f);
+                if (hot) { g.setColour (juce::Colours::white); g.drawRoundedRectangle (badge.toFloat().expanded (1.0f), 3.5f, 1.2f); }
+                g.setColour (juce::Colour (0xff20242c)); g.setFont (juce::FontOptions (9.0f, juce::Font::bold));
+                g.drawText ("sn", badge, juce::Justification::centred);
+                continue;
+            }
             if (e->isUnnumberedJoin (k))                                                         // an offline fix's join ("fx") or a snip ("sn"): no number
             {
                 g.setColour (js ? juce::Colour (0xffc26500) : theme::dimText.withAlpha (0.7f));
-                g.fillRect (x, kRulerH, 1, rowsEnd - kRulerH);
-                juce::Path tri; tri.addTriangle ((float) x - 4, (float) kRulerH, (float) x + 4, (float) kRulerH, (float) x, (float) kRulerH + 6);
+                g.fillRect (x, rulerH, 1, rowsEnd - rulerH);
+                juce::Path tri; tri.addTriangle ((float) x - 4, (float) rulerH, (float) x + 4, (float) rulerH, (float) x, (float) rulerH + 6);
                 g.fillPath (tri);
-                const auto badge = juce::Rectangle<int> (x - 8, kRulerH - 13, 16, 11);          // a small grey "fx" tag instead of a number
+                const auto badge = juce::Rectangle<int> (x - 8, rulerH - 13, 16, 11);          // a small grey "fx" tag instead of a number
                 g.setColour (js ? juce::Colour (0xffc26500) : theme::dimText.withAlpha (0.55f)); g.fillRoundedRectangle (badge.toFloat(), 3.0f);
                 g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (8.5f, juce::Font::bold));
                 g.drawText (e->isSnipJoin (k) ? "sn" : "fx", badge, juce::Justification::centred);
@@ -613,10 +1590,10 @@ public:
             }
             ++editNumber;
             g.setColour (js ? juce::Colour (0xffc26500) : theme::text);
-            g.fillRect (x - 1, kRulerH, 2, rowsEnd - kRulerH);
-            juce::Path tri; tri.addTriangle ((float) x - 6, (float) kRulerH, (float) x + 6, (float) kRulerH, (float) x, (float) kRulerH + 9);
+            g.fillRect (x - 1, rulerH, 2, rowsEnd - rulerH);
+            juce::Path tri; tri.addTriangle ((float) x - 6, (float) rulerH, (float) x + 6, (float) rulerH, (float) x, (float) rulerH + 9);
             g.fillPath (tri);
-            const auto badge = juce::Rectangle<int> (x - 11, kRulerH - 16, 22, 15);              // the number, above the flag
+            const auto badge = juce::Rectangle<int> (x - 11, rulerH - 16, 22, 15);              // the number, above the flag
             g.setColour (js ? juce::Colour (0xffc26500) : theme::accent); g.fillRoundedRectangle (badge.toFloat(), 3.0f);
             g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
             g.drawText (juce::String (editNumber), badge, juce::Justification::centred);
@@ -628,8 +1605,8 @@ public:
             const int x0 = xOf ((double) r.startSample / rate);
             const int wpx = juce::jmax (3, (int) ((double) r.length() / rate * pixelsPerSecond));
             const bool selected = isSelected (r.id);
-            auto lane = juce::Rectangle<int> (x0, kRulerH + 14, wpx, kLaneH - 18);
-            g.setColour (selected ? juce::Colour (0xffc26500) : juce::Colour (0xff6a4cc2)); g.fillRect (lane);
+            auto lane = juce::Rectangle<int> (x0, rulerH + 14, wpx, kLaneH - 18);
+            g.setColour (selected ? juce::Colour (0xffc26500) : juce::Colour (0xff6a4cc2)); theme::fillBox (g, lane);       // (3.73.0: rounded)
             g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
             g.drawText ("OVERDUB  " + r.takeName, lane.reduced (4, 0), juce::Justification::centredLeft, true);
             drawFadeHandles (g, lane, r, rate, true, true);
@@ -641,7 +1618,7 @@ public:
                 if (rf == nullptr) continue;
                 auto rr = overdubBand (top + (int) ti * rowH, x0, wpx);
                 const auto tc = chan::of (app.project, tracks[ti].id);
-                g.setColour (selected ? chan::clipFill (tc, true) : chan::clipFill (tc)); g.fillRect (rr);
+                g.setColour (selected ? chan::clipFill (tc, true) : chan::clipFill (tc)); theme::fillBox (g, rr);
                 {
                     setWaveColour (g, chan::waveColour (tc));
                     juce::Graphics::ScopedSaveState ss (g); g.reduceClipRegion (rr.reduced (1));
@@ -649,43 +1626,61 @@ public:
                     if (! directWave.draw (g, rr.reduced (1), rf->file, (double) (r.srcIn - rf->fileStart) / rate, (double) (r.srcOut - rf->fileStart) / rate, app.waveZoom, wcd.get(), rate, app.waveShape()))
                         if (auto* th = thumbnailFor (rf->file)) drawThumbnailEnvelope (g, rr.reduced (1), *th, (double) (r.srcIn - rf->fileStart) / rate, (double) (r.srcOut - rf->fileStart) / rate, app.waveZoom, wcd.get(), app.waveShape());
                 }
-                g.setColour (selected ? juce::Colour (0xffc26500) : juce::Colour (0xff6a4cc2)); g.drawRect (rr, selected ? 2 : 1);
+                g.setColour (selected ? juce::Colour (0xffc26500) : juce::Colour (0xff6a4cc2)); theme::drawBox (g, rr, selected ? 2.0f : 1.0f);
+                clipname::draw (g, rr.reduced (1), rf->file, viewport.getViewPositionX() + kNameW);          // (3.62.0)
             }
         }
-        // volume changes: a teal line where each one starts, with the glide shaded
+        // volume changes (3.45.0): a teal box round only the tracks the change moves - from where it starts to where it ends (a change between the 1/2
+        // marks: to the end of its glide back), its glides shaded inside the box - and a triangle at the top of the rows where it starts and ends
+        // (double-click either, or the box's edge, to change it or remove it). The level a piece starts with keeps its small mark on the lane.
         {
-            auto marks = [&] (const EditRegion& r)
+            const auto teal = juce::Colour (0xff1aa39a);
+            auto smallMarks = [&] (const EditRegion& r)
             {
                 for (auto& gc : r.gains)
-                {
-                    if (gc.at == 0 && gc.ramp == 0.0) { g.setColour (juce::Colour (0xff1aa39a)); g.fillRect (xOf ((double) r.startSample / rate), kRulerH + kLaneH - 4, 7, 3); continue; }
-                    const int x = xOf ((double) (r.startSample + gc.at) / rate);
-                    const int gw = (int) (gc.ramp * pixelsPerSecond);
-                    if (gw > 1) { g.setColour (juce::Colour (0x331aa39a)); g.fillRect (x, top, gw, rowsEnd - top); }
-                    g.setColour (juce::Colour (0xff1aa39a)); g.fillRect (x, top, 1, rowsEnd - top);
-                    juce::Path tri; tri.addTriangle ((float) x - 4, (float) top, (float) x + 5, (float) top, (float) x, (float) top + 7); g.fillPath (tri);
-                }
+                    if (gc.group.isEmpty() && gc.at == 0 && gc.ramp == 0.0) { g.setColour (teal); g.fillRect (xOf ((double) r.startSample / rate), rulerH + kLaneH - 4, 7, 3); }
             };
-            for (auto& r : e->regions)  marks (r);
-            for (auto& r : e->overdubs) marks (r);
+            for (auto& r : e->regions)  smallMarks (r);
+            for (auto& r : e->overdubs) smallMarks (r);
+            for (auto& u : gainUnits (*e, tracks, rate))
+            {
+                if (u.x1 + 8 < clip.getX() || u.x0 - 8 > clip.getRight()) continue;
+                for (auto& run : u.boxes)
+                {
+                    g.setColour (teal.withAlpha (0.07f)); theme::fillBox (g, run);
+                    for (auto& pt : u.points) if (pt.glide > 1) { g.setColour (teal.withAlpha (0.20f)); g.fillRect (juce::Rectangle<int> (pt.x, run.getY(), pt.glide, run.getHeight()).getIntersection (run)); }
+                    for (auto& pt : u.points) if (pt.x > u.x0 + 1 && pt.x < u.x1 - 1 && pt.triangle) { g.setColour (teal.withAlpha (0.8f)); g.fillRect (pt.x, run.getY(), 1, run.getHeight()); }
+                    g.setColour (teal); theme::drawBox (g, run, 2.0f);
+                }
+                if (u.boxes.empty()) { g.setColour (teal.withAlpha (0.6f)); g.fillRect (u.x0, top, 1, rowsEnd - top); }          // (a change that moves nothing: a thin line, so it can still be found)
+                g.setColour (teal);
+                for (auto& pt : u.points)
+                    if (pt.triangle)
+                    {
+                        juce::Path tri; tri.addTriangle ((float) pt.x - 7.0f, (float) top, (float) pt.x + 8.0f, (float) top, (float) pt.x + 0.5f, (float) top + 11.0f);
+                        g.fillPath (tri);
+                        g.setColour (juce::Colours::black.withAlpha (0.45f)); g.strokePath (tri, juce::PathStrokeType (1.0f)); g.setColour (teal);
+                    }
+            }
         }
+        paintLevelLines (g, *e, tracks, rate, clip);                 // 3.49.0: the level each track really plays at (3.50.0: drawn over the boxes, so no edge runs through a figure)
 
         // where the next take will be placed: a flag in its own strip under the markers (drag it; it snaps to the starts and ends of the pieces)
-        if (app.showInsertFlag)
+        if (app.showInsertFlag && viewing == 0)                      // (3.54.0: nothing is placed into a frozen version)
         {
             const juce::int64 at = e->insertIndex < 0 || e->insertIndex >= (int) e->regions.size()
                                        ? (e->regions.empty() ? 0 : e->regions.back().endSample()) : e->regions[(size_t) e->insertIndex].startSample;
             int x = xOf ((double) at / rate);
             bool snapped = true;
             if (insertDrag) { x = insertShownX; snapped = insertSnapped; }
-            const int sy = kInsY;
+            const int sy = insY;
             g.setColour (juce::Colours::black.withAlpha (0.12f)); g.fillRect (0, sy, getWidth(), kInsH);
             const auto orange = juce::Colour (0xffc26500);
             g.setColour (snapped ? orange : orange.withAlpha (0.55f));
             for (int y = sy + kInsH; y < rowsEnd; y += 8) g.fillRect (x - 1, y, 2, 4);
             g.fillRect (x - 1, sy, 2, kInsH);
             auto flag = juce::Rectangle<int> (x + 1, sy + 1, 52, kInsH - 3);
-            g.fillRect (flag);
+            theme::fillBox (g, flag, 3.0f);                                                  // (3.73.0: rounded)
             g.setColour (juce::Colours::white); g.setFont (juce::FontOptions (9.5f, juce::Font::bold));
             g.drawText ("INSERT", flag, juce::Justification::centred, false);
             g.setColour (snapped ? orange : orange.withAlpha (0.55f));
@@ -693,26 +1688,26 @@ public:
             g.drawText ("next take goes here", x + 4, rowsEnd - 16, 130, 14, juce::Justification::left);
         }
         if (shownPhX != kNoLine)                                     // the moving playhead, where movePlayhead last put it
-            theme::paintPlayhead (g, shownPhX, kRulerH, rowsEnd - kRulerH);
+            theme::paintPlayhead (g, shownPhX, rulerH, rowsEnd - rulerH);
         if (cursorSeconds >= 0)
         {
-            g.setColour (theme::text); g.fillRect (xOf (cursorSeconds), kRulerH, 1, rowsEnd - kRulerH);
+            g.setColour (theme::text); g.fillRect (xOf (cursorSeconds), rulerH, 1, rowsEnd - rulerH);
         }
         if (e->playheadSeconds > 0)                                  // where key 4 / an overdub in the take window will be placed
         {
             const int x = xOf (e->playheadSeconds);
-            g.setColour (juce::Colour (0xff6a4cc2)); g.fillRect (x, kRulerTop, 1, kRulerH - kRulerTop);
-            juce::Path tri; tri.addTriangle ((float) x - 5, (float) kRulerTop, (float) x + 6, (float) kRulerTop, (float) x, (float) kRulerTop + 9.0f); g.fillPath (tri);
+            g.setColour (juce::Colour (0xff6a4cc2)); g.fillRect (x, rulerTop, 1, rulerH - rulerTop);
+            juce::Path tri; tri.addTriangle ((float) x - 5, (float) rulerTop, (float) x + 6, (float) rulerTop, (float) x, (float) rulerTop + 9.0f); g.fillPath (tri);
         }
         if (e->fixIn >= 0 || e->fixOut >= 0)                         // keys 1 / 2: the part to correct or repair
         {
             if (e->fixIn >= 0 && e->fixOut > e->fixIn)
             {
                 g.setColour (juce::Colour (0x22ffa21f));
-                if (e->fixTracks.empty()) g.fillRect (xOf (e->fixIn), kRulerH, xOf (e->fixOut) - xOf (e->fixIn), rowsEnd - kRulerH);
+                if (e->fixTracks.empty()) g.fillRect (xOf (e->fixIn), rulerH, xOf (e->fixOut) - xOf (e->fixIn), rowsEnd - rulerH);
                 else                                                                          // Ctrl + Alt + drag: only the rows of the chosen tracks
                 {
-                    g.fillRect (xOf (e->fixIn), kRulerH, xOf (e->fixOut) - xOf (e->fixIn), kLaneH);
+                    g.fillRect (xOf (e->fixIn), rulerH, xOf (e->fixOut) - xOf (e->fixIn), kLaneH);
                     for (size_t i = 0; i < tracks.size(); ++i)
                         if (e->fixUses (tracks[i].id)) { g.setColour (juce::Colour (0x44ffa21f)); g.fillRect (xOf (e->fixIn), top + (int) i * rowH, xOf (e->fixOut) - xOf (e->fixIn), rowH); }
                 }
@@ -723,7 +1718,13 @@ public:
         }
 
         if (lanesOn (*e))
-            for (size_t i = 0; i < tracks.size(); ++i) paintLane (g, *e, info[i], top + (int) i * rowH);
+            for (size_t i = 0; i < tracks.size(); ++i)
+            {
+                const int laneTop = top + (int) i * rowH;
+                if (laneTop > clip.getBottom() || laneTop + rowH < clip.getY()) continue;              // (off the part being drawn: the lit lane redraws only its own row)
+                const bool lastOfTrack = i + 1 == tracks.size() || info[i + 1].block != info[i].block;
+                paintLane (g, *e, info[i], laneTop, tracks[i].name, lastOfTrack, (int) i == hoverRow);
+            }
         if (lanesOn (*e) && autoDragIndex >= 0)                                    // the value of the point being set or moved, in a little box beside it
             if (auto* L = e->findLane (autoDragLane); L != nullptr && juce::isPositiveAndBelow (autoDragIndex, (int) L->pts.size()))
             {
@@ -733,21 +1734,29 @@ public:
                 const juce::String txt = autoValueText (*L, pt.value) + "   " + juce::String ((double) pt.time / rt, 2) + " s";
                 const int bw = 120, bh = 20;
                 const float cx = (float) xOf ((double) pt.time / rt), cy = yOfValue (*L, pt.value, rowTop);
+                if (autoCaught)                                                     // 3.60.0: caught on another point's value - a line right across the lane at it
+                {
+                    const float yc = std::round (yOfValue (*L, autoCaughtValue, rowTop)) + 0.5f;
+                    const float dash[] = { 6.0f, 3.0f };
+                    g.setColour (juce::Colours::white.withAlpha (0.75f));
+                    g.drawDashedLine (juce::Line<float> ((float) kNameW, yc, (float) getWidth(), yc), dash, 2, 1.0f);
+                }
                 auto box = juce::Rectangle<float> ((float) bw, (float) bh).withCentre ({ cx + 14.0f + (float) bw * 0.5f, cy - 18.0f });
                 if (box.getRight() > (float) getWidth() - 2.0f) box.setX (cx - 14.0f - (float) bw);
                 if (box.getY() < (float) rowTop) box.setY ((float) rowTop + 2.0f);
                 g.setColour (juce::Colour (0xf0101418)); g.fillRoundedRectangle (box, 4.0f);
-                g.setColour (juce::Colour (0xffffc83d)); g.drawRoundedRectangle (box, 4.0f, 1.2f);
+                g.setColour (autoCaught ? juce::Colours::white : juce::Colour (0xffffc83d)); g.drawRoundedRectangle (box, 4.0f, autoCaught ? 1.8f : 1.2f);
                 g.setFont (juce::FontOptions (12.5f, juce::Font::bold)); g.setColour (juce::Colours::white);
                 g.drawText (txt, box.toNearestInt(), juce::Justification::centred, false);
             }
 
         const int sx = viewport.getViewPositionX();
+        const auto headSample = (juce::int64) std::llround (headSeconds (*e) * juce::jmax (1.0, e->sampleRate));      // (3.60.0: each lane's value there)
         for (size_t i = 0; i < tracks.size(); ++i)
         {
             const auto& inf = info[i];
             const int rowTop = top + (int) i * rowH;
-            const bool extra = inf.lane > 0;                                                // one of the lane rows under a track / bus: no audio, no name picking
+            const bool extra = inf.lane > 0;                                             // one of the lane rows under a track / bus: no audio, no name picking
             const bool trackRow = inf.kind == NodeKind::Track && ! extra;
             auto r = juce::Rectangle<int> (sx, rowTop, kNameW, rowH);
             const auto tc = chan::of (app.project, inf.node);
@@ -758,10 +1767,18 @@ public:
             if (trackRow && trackSelected (inf.node))                                       // a selected name (right-click: remove the selected tracks)
             {
                 const auto sel = juce::Rectangle<int> (sx, rowTop, kNameW, rowH);
-                g.setColour (juce::Colour (0xff29b6ff).withAlpha (0.22f)); g.fillRect (sel);
-                g.setColour (juce::Colour (0xff29b6ff)); g.drawRect (sel.reduced (1), 2);
+                g.setColour (juce::Colour (0xff29b6ff).withAlpha (0.22f)); theme::fillBox (g, sel.reduced (1));
+                g.setColour (juce::Colour (0xff29b6ff)); theme::drawBox (g, sel.reduced (1), 2.0f);
             }
-            g.setColour (theme::text); g.setFont (14.0f);
+            if (lanesOn (*e) && (int) i == hoverRow)                                        // 3.32.0: the lane under the mouse - its name is lit too
+            {
+                g.setColour (juce::Colours::white.withAlpha (0.08f)); theme::fillBox (g, juce::Rectangle<int> (sx, rowTop, kNameW, rowH).reduced (1));
+                g.setColour (juce::Colour (0xffffc83d)); theme::drawBox (g, juce::Rectangle<int> (sx, rowTop, kNameW, rowH).reduced (1), 2.0f);
+            }
+            // 3.48.0: the weight is named. g.setFont (14.0f) only changes the height of whatever font was last used, so the first track's name was drawn bold
+            // or not by what had been drawn just before it - which differs from one redraw to the next while the edit plays (the name flickered); the
+            // other rows always followed the bold M / S of the row above. Bold is what every row but the first has always shown.
+            g.setColour (theme::text); g.setFont (juce::FontOptions (14.0f, juce::Font::bold));
             if (lanesOn (*e))
             {
                 const bool boxes = inf.kind != NodeKind::Vca || extra;                      // + and - boxes: not for a VCA (its fader is all it has)
@@ -781,8 +1798,24 @@ public:
                 auto lockR = lockRect (sx, rowTop);
                 auto labelR = paramRect (sx, rowTop);
                 g.setColour (theme::border); g.drawRoundedRectangle (labelR.toFloat(), 3.0f, 1.0f);
+                auto inside = labelR.reduced (4, 0);
+                {   // 3.60.0 (asked for on 23 November 2026): the lane's value where the playhead is, at the right-hand end of its label (it follows
+                    // the playhead while the edit plays - the name column is drawn again on every tick then)
+                    AutoLane probe; probe.trackId = inf.node; probe.param = shown.param; probe.mixerId = shown.mixer;
+                    const AutoLane& L = lane != nullptr ? *lane : probe;
+                    if (float now = 0.0f; laneValueAt (L, headSample, now))
+                    {
+                        const auto vt = shortValueText (L, now, stepsOfLane (L), true);
+                        const juce::Font vf (juce::FontOptions (12.0f, juce::Font::bold));
+                        const int vw = juce::jmin (inside.getWidth() / 2, juce::GlyphArrangement::getStringWidthInt (vf, vt) + 2);
+                        g.setColour (locked ? juce::Colour (0xffb8bec6) : juce::Colour (0xffffc83d)); g.setFont (vf);
+                        g.drawText (vt, inside.removeFromRight (vw), juce::Justification::centredRight, true);
+                        inside.removeFromRight (5);
+                    }
+                }
                 g.setColour (theme::text); g.setFont (juce::FontOptions (12.0f));
-                g.drawText (paramLabel (*e, inf.node, inf.lane) + "  v", labelR.reduced (4, 0), juce::Justification::centredLeft, true);
+                g.drawText (paramLabel (*e, inf.node, inf.lane) + "  v", inside, juce::Justification::centredLeft, true);
+                drawSnapButton (g, snapRect (sx, rowTop), lane == nullptr || lane->snap);
                 drawPadlock (g, lockR.toFloat(), locked, locked ? juce::Colour (0xffe0b800) : theme::dimText);
                 if (boxes)
                 {
@@ -798,12 +1831,15 @@ public:
             }
             if (lanesOn (*e)) paintStripBits (g, tracks[i].id, sx, rowTop, false);
         }
-        if (e->showMarkers) markerui::paintFlags (g, e->markers, [this] (double s) { return xOf (s); }, sx + kNameW, getHeight(), markers.draggedId());
-        if (e->showFeedback && ! e->feedback.empty()) feedbackui::paintFlags (g, e->feedback, [this] (double s) { return xOf (s); }, markerui::kStripH, sx + kNameW, getHeight(), selectedFeedback);
+        if (e->showMarkers && markH > 0) markerui::paintFlags (g, e->markers, [this] (double s) { return xOf (s); }, sx + kNameW, getHeight(), markers.draggedId());
+        else if (e->showMarkers)                                                       // (3.72.0: its strip folded away - the markers' faint lines stay)
+            for (auto& m : e->markers)
+                if (const int x = xOf (m.seconds); x >= sx + kNameW) { g.setColour (markerui::flagColour().withAlpha (0.4f)); g.fillRect (x, bandH(), 1, juce::jmax (0, getHeight() - bandH())); }
+        if (e->showFeedback && fbH > 0 && ! e->feedback.empty()) feedbackui::paintFlags (g, e->feedback, [this] (double s) { return xOf (s); }, markH, sx + kNameW, getHeight(), selectedFeedback);
         g.setColour (juce::Colour (0x55ffffff)); g.fillRect (sx + kNameW - 2, bandH(), 2, juce::jmax (0, getHeight() - bandH()));
         if (! clipMoveRegion.isNull() && clipMoveToRow >= 0)                           // Shift + drag: the row the clip will go to
         {
-            g.setColour (juce::Colour (0xffffc83d)); g.drawRect (juce::Rectangle<int> (sx + kNameW, top + clipMoveToRow * rowH, getWidth() - sx - kNameW, rowH), 3);
+            g.setColour (juce::Colour (0xffffc83d)); theme::drawBox (g, juce::Rectangle<int> (sx + kNameW, top + clipMoveToRow * rowH, getWidth() - sx - kNameW, rowH), 3.0f);
         }
         if (rowDragFrom >= 0 && rowDragTo >= 0)                                        // where the dragged track will land
         {
@@ -813,19 +1849,94 @@ public:
         g.setColour (theme::panel.withAlpha (0.96f)); g.fillRect (sx, rowsEnd, kNameW, juce::jmax (0, getHeight() - rowsEnd));
         g.setColour (theme::panel.withAlpha (0.96f)); g.fillRect (sx, 0, kNameW, top);
         paintGuideName (g, *e, sx);
+        if (tuneH() > 0)                                                                                                // 3.63.0 (a click: its menu)
+        {
+            const juce::Rectangle<int> tb (sx, tuneTop(), kNameW, tuneH());
+            if (isFolded ("tuning")) lanefold::paintFoldedName (g, tb, "TUNING", theme::text);                          // (3.72.0: folded)
+            else { tuning::paintNameBox (g, tb, app.tuningSet, true); lanefold::paintTriangle (g, lanefold::triangleBox (sx, kNameW, tb.getY()), true, theme::text); }
+        }
+        paintVideoName (g, *e, sx);                                                                                     // 3.68.0
         g.setFont (juce::FontOptions (10.5f, juce::Font::bold));                                                       // what each line of the band is
-        g.setColour (e->showMarkers ? markerui::flagColour() : theme::dimText.withAlpha (0.6f));
-        g.drawText (e->showMarkers ? "Markers" : "Markers (hidden)", sx + 6, 0, kNameW - 12, markerui::kStripH, juce::Justification::centredLeft, true);
-        g.setColour (e->showFeedback ? juce::Colour (0xff35b7c9) : theme::dimText.withAlpha (0.6f));
-        g.drawText (e->showFeedback ? "Feedback" : "Feedback (hidden)", sx + 6, markerui::kStripH, kNameW - 12, kFbH, juce::Justification::centredLeft, true);
+        if (markH > 0)                                                                                                 // (3.72.0: each with its triangle - a click folds it away)
+        {
+            const auto c = e->showMarkers ? markerui::flagColour() : theme::dimText.withAlpha (0.6f);
+            g.setColour (c);
+            g.drawText (e->showMarkers ? "Markers" : "Markers (hidden)", sx + 6, 0, kNameW - 30, markH, juce::Justification::centredLeft, true);
+            lanefold::paintTriangle (g, lanefold::triangleBox (sx, kNameW, 0).withHeight (markH), true, c);
+        }
+        if (viewing > 0)                                                                                               // 3.54.0: a frozen version is shown
+        {
+            g.setColour (theme::accent);
+            g.drawText ("Edit " + juce::String (viewing) + " (frozen): look and listen", sx + 6, markH, kNameW - 12, fbH, juce::Justification::centredLeft, true);
+        }
+        else if (fbH > 0)
+        {
+            const auto c = e->showFeedback ? juce::Colour (0xff35b7c9) : theme::dimText.withAlpha (0.6f);
+            g.setColour (c);
+            g.drawText (e->showFeedback ? "Feedback" : "Feedback (hidden)", sx + 6, markH, kNameW - 30, fbH, juce::Justification::centredLeft, true);
+            lanefold::paintTriangle (g, lanefold::triangleBox (sx, kNameW, markH).withHeight (fbH), true, c);
+        }
+        if (folds != nullptr) lanefold::paintKey (g, lanesKeyBox (sx), lanesFolded ? lanesFolded() : 0);          // 3.72.0: the LANES key
+        if (folds != nullptr) paintFxTick (g, fxTickBox (sx), e->showFxJoins);                                    // 3.84.0: the "fx joins" tick box
         if (shownMods != 0 && (headerPass || viewport.getViewPositionY() == 0))         // the keys being held: what they do here (under those two lines)
-            modhint::paint (g, { sx, markerui::kStripH + kFbH, kNameW, kGuideTop - markerui::kStripH - kFbH }, shownMods, modifierHints (shownMods));
+            modhint::paint (g, { sx, markH + fbH, kNameW, guideTop - markH - fbH }, shownMods, modifierHints (shownMods));
     }
 
-    void mouseDown (const juce::MouseEvent& e0) override { hdrShift = stickyShift (e0); mouseDownImpl (shifted (e0, hdrShift)); }
-    void mouseDrag (const juce::MouseEvent& e0) override { mouseDragImpl (shifted (e0, hdrShift)); }
-    void mouseUp (const juce::MouseEvent& e0) override { const int by = hdrShift; hdrShift = 0; mouseUpImpl (shifted (e0, by)); }
-    void mouseMove (const juce::MouseEvent& e0) override { mouseMoveImpl (shifted (e0, stickyShift (e0))); }
+    // (3.54.0: a frozen version is shown - the mouse moves the playhead and does nothing else)
+    void mouseDown (const juce::MouseEvent& e0) override
+    {
+        if (const int sh = stickyShift (e0); foldClick (shifted (e0, sh), sh)) { foldGesture = true; grabKeyboardFocus(); return; }       // 3.72.0 (in a frozen version too)
+        foldGesture = false;
+        if (const auto j = laneJoinAt (shifted (e0, stickyShift (e0))); j.id != nullptr && ! e0.mods.isPopupMenu())      // 3.79.0: the line under a lane - its height
+        {
+            if (e0.getNumberOfClicks() >= 2)                                  // (a double-click: back to its usual height)
+            {
+                laneDragId = nullptr;
+                if (juce::String (j.id) == "guide") guideOwnH = 0;
+                folds->clearHeight (j.id); updateSize(); repaint();
+                return;
+            }
+            laneDragId = j.id; laneDragH0 = j.h; laneDragMin = j.minH; laneDragY0 = e0.getScreenY();
+            return;
+        }
+        laneDragId = nullptr;
+        if (viewing > 0) { viewClick (e0); return; } noteClickedRow (e0); hdrShift = stickyShift (e0); mouseDownImpl (shifted (e0, hdrShift));
+    }
+    void mouseDrag (const juce::MouseEvent& e0) override { if (laneDragId != nullptr) { laneDragTo (e0.getScreenY(), false); return; } if (viewing > 0 || foldGesture) return; mouseDragImpl (shifted (e0, hdrShift)); }
+    void mouseUp (const juce::MouseEvent& e0) override
+    {
+        if (laneDragId != nullptr) { laneDragTo (e0.getScreenY(), true); laneDragId = nullptr; return; }
+        if (foldGesture) { foldGesture = false; return; }
+        if (viewing > 0) return;
+        const int by = hdrShift; hdrShift = 0; mouseUpImpl (shifted (e0, by));
+    }
+    void mouseMove (const juce::MouseEvent& e0) override
+    {
+        const auto e = shifted (e0, stickyShift (e0));
+        if (laneJoinAt (e).id != nullptr) { setMouseCursor (juce::MouseCursor::UpDownResizeCursor); return; }      // 3.79.0
+        if (viewing > 0) { setMouseCursor (juce::MouseCursor::NormalCursor); return; }
+        updateHoverRow (e.y); mouseMoveImpl (e);
+    }
+    void mouseExit (const juce::MouseEvent&) override { setHoverRow (-1); }
+
+    // ---- 3.32.0: the automation lane under the mouse is lit (the row and its name), so on a wide screen it is clear which lane a click will draw in
+    int hoverRow = -1;
+    void updateHoverRow (int y)
+    {
+        auto* ed = edit();
+        int row = -1;
+        if (ed != nullptr && lanesOn (*ed) && y >= bandH())
+            if (const int r = (y - bandH()) / juce::jmax (1, rowH); r < (int) rowInfo.size()) row = r;
+        setHoverRow (row);
+    }
+    void setHoverRow (int row)
+    {
+        if (row == hoverRow) return;
+        auto rowArea = [this] (int r) { const auto v = viewport.getViewArea(); return juce::Rectangle<int> (v.getX(), bandH() + r * rowH, v.getWidth(), rowH); };
+        if (hoverRow >= 0) repaint (rowArea (hoverRow));
+        hoverRow = row;
+        if (hoverRow >= 0) repaint (rowArea (hoverRow));
+    }
 
     void mouseDownImpl (const juce::MouseEvent& e)
     {
@@ -834,7 +1945,7 @@ public:
         auto* ed = this->edit();
         if (ed == nullptr) return;
         markers.setNameWidth (viewport.getViewPositionX() + kNameW);
-        if (e.y >= markerui::kStripH && e.y < markerui::kStripH + kFbH && e.x > viewport.getViewPositionX() + kNameW && ed->showFeedback && ! ed->feedback.empty())          // a comment's flag: click to read the thread
+        if (fbH > 0 && e.y >= markH && e.y < markH + fbH && e.x > viewport.getViewPositionX() + kNameW && ed->showFeedback && ! ed->feedback.empty())          // a comment's flag: click to read the thread
         {
             auto xo = [this] (double s) { return xOf (s); };
             const auto th = feedbackui::threadAt (ed->feedback, e.x, xo);
@@ -842,28 +1953,42 @@ public:
             {
                 selectedFeedback = ed->feedback[(size_t) th.front()].key; repaint();
                 const int fx = xOf (ed->feedback[(size_t) th.front()].seconds);
-                const auto area = localAreaToGlobal (juce::Rectangle<int> (fx, markerui::kStripH + hdrShift, feedbackui::flagWidth (feedbackui::flagText (ed->feedback, th)), kFbH));
+                const auto area = localAreaToGlobal (juce::Rectangle<int> (fx, markH + hdrShift, feedbackui::flagWidth (feedbackui::flagText (ed->feedback, th)), fbH));
                 juce::Component::SafePointer<EditTimeline> safe (this);
                 feedbackui::showThread ([safe] () -> EditDef* { return safe != nullptr ? safe->edit() : nullptr; }, th, area,      // (the box can outlive the window)
-                                        [this, safe] { if (safe == nullptr) return; app.project.markDirty(); repaint(); },
-                                        [this, safe] (double s) { if (safe == nullptr) return; if (auto* w = findParentComponentOfClass<EditWindowComponent>()) w->goToSeconds (s); });
+                                        [this, safe] { if (safe == nullptr) return; if (auto* le = edit()) app.project.refreshCommentsCopy (*le); app.project.markDirty(); repaint(); },
+                                        [this, safe] (double s) { if (safe == nullptr) return; if (auto* w = findParentComponentOfClass<EditWindowComponent>()) w->goToSeconds (s); },
+                                        editorHand (app, getTopLevelComponent(), ed->versionNumber()),
+                                        [safe] (const juce::String& key) { auto* le = safe != nullptr ? safe->edit() : nullptr; return le != nullptr ? commentWriter (*le, key) : juce::String(); });
                 return;
             }
         }
         markers.yOffset = hdrShift;
-        if (ed->showMarkers && markers.mouseDown (e)) return;              // the marker strip along the top: right-click for Add Marker / Clear All; drag a marker
-        if (app.showInsertFlag && ! e.mods.isPopupMenu() && e.x >= kNameW && e.y >= kInsY && e.y < kInsY + kInsH)       // the insert flag: drag it to where the next take should go
+        if (ed->showMarkers && markH > 0 && markers.mouseDown (e)) return;   // (3.72.0: not while its strip is folded away)              // the marker strip along the top: right-click for Add Marker / Clear All; drag a marker
+        if (app.showInsertFlag && ! e.mods.isPopupMenu() && e.x >= kNameW && e.y >= insY && e.y < insY + kInsH)       // the insert flag: drag it to where the next take should go
         {
             insertDrag = true; insertDragMove (e.x);
             return;
         }
         if (inGuideLane (e.y) && std::abs (e.x - (viewport.getViewPositionX() + kNameW)) > 4) { guideMouseDown (e, *ed); return; }     // the visual guide
+        if (tuneH() > 0 && e.y >= tuneTop() && e.y < tuneTop() + tuneH())                  // 3.63.0: the tuning lane - its name box is the menu; the rest is to look at
+        {
+            if (e.x >= viewport.getViewPositionX() && e.x < viewport.getViewPositionX() + kNameW) app.showTuningMenu (nullptr, true);
+            return;
+        }
+        if (videoH() > 0 && e.y >= videoTop() && e.y < videoTop() + videoH()) { videoMouseDown (e, *ed); return; }     // 3.68.0: the video lane
         const double rate = juce::jmax (1.0, ed->sampleRate);
+        if (glueMode && ! e.mods.isPopupMenu() && e.x >= viewport.getViewPositionX() + kNameW && e.y >= rulerH - 16)      // 3.35.0: glue mode - a click on a snip glues it
+        {
+            if (const int k = snipNear (*ed, e.getPosition(), rate); k > 0) { if (onGlue) onGlue (k); }
+            else app.setNotice ("Glue: click on a snip - its \"sn\" flag, or its crossfade - to glue it back together. The glue button (or F3, or Esc) leaves glue mode.");
+            return;
+        }
         if (! e.mods.isCommandDown() && ! e.mods.isCtrlDown() && ! e.mods.isPopupMenu() && ! (e.x > kNameW && e.y >= bandH()))   // a click anywhere but on the audio lets go of the selected pieces
         { selectedRegion = juce::Uuid::null(); selectedRegions.clear(); moveRegion = juce::Uuid::null(); repaint(); }
         {
             const int sxv = viewport.getViewPositionX();
-            if (std::abs (e.x - (sxv + kNameW)) <= 4 && e.y >= kRulerH && ! e.mods.isPopupMenu()) { widthDrag = true; return; }
+            if (std::abs (e.x - (sxv + kNameW)) <= 4 && e.y >= rulerH && ! e.mods.isPopupMenu()) { widthDrag = true; return; }
             if (e.y >= bandH() && ! e.mods.isPopupMenu() && e.x >= sxv && e.x < sxv + kNameW)
             {
                 const int row = (e.y - bandH()) / juce::jmax (1, rowH);
@@ -933,6 +2058,8 @@ public:
             lassoActive = true; lassoMoved = false; lassoFrom = lassoTo = e.getPosition();
             return;
         }
+        if (! e.mods.isPopupMenu() && ! e.mods.isAnyModifierKeyDown())                       // 3.49.0: one click on a volume change's triangle opens it (it took a double-click)
+            if (const auto hit = gainTriangleAt (*ed, e.getPosition(), rate)) { openGainChange (*hit); return; }
         if (! e.mods.isPopupMenu() && ! e.mods.isAnyModifierKeyDown())                       // 3.25.0: the line of mark 1 or 2: drag it (the marked tracks stay as they are)
         {
             EditRegion* fh = nullptr; bool fhIn = true;
@@ -946,8 +2073,8 @@ public:
         }
         const double t = (e.x - kNameW) / pixelsPerSecond;
         cursorSeconds = juce::jmax (0.0, t);
-        if (e.x > kNameW && e.y >= kRulerH && ! e.mods.isPopupMenu()) ed->playheadSeconds = cursorSeconds;     // the edit's own playhead: key 4 in a take window places a piece here
-        if (e.x > kNameW && e.y < kRulerH && ! e.mods.isPopupMenu() && app.isPlaying() && ! app.engine.isRecording()       // clicking the ruler while this edit plays: carry on from there
+        if (e.x > kNameW && e.y >= rulerH && ! e.mods.isPopupMenu()) ed->playheadSeconds = cursorSeconds;     // the edit's own playhead: key 4 in a take window places a piece here
+        if (e.x > kNameW && e.y < rulerH && ! e.mods.isPopupMenu() && app.isPlaying() && ! app.engine.isRecording()       // clicking the ruler while this edit plays: carry on from there
             && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId)
         {
             auto* w = findParentComponentOfClass<EditWindowComponent>();
@@ -974,14 +2101,16 @@ public:
 
         // a click on a join marker selects the join (double-click, or the T key, opens the trim window)
         int bestJoin = -1; double bestDist = 8.0;
-        if (e.y < kRulerH + 14)                                     // the flags are at the top (and their numbers just above)
+        if (e.y < rulerH + 14)                                     // the flags are at the top (and their numbers just above)
             for (int k = 0; k <= (int) ed->regions.size() && ! ed->regions.empty(); ++k)
             {
+                if (ed->isHiddenJoin (k)) continue;                // (3.84.0: a join that is not shown cannot be taken hold of)
                 const double d = std::abs (xOf ((double) editPointSample (*ed, k) / rate) - e.x);
                 if (d < bestDist) { bestDist = d; bestJoin = k; }
             }
-        if (bestJoin >= 0 && e.x > kNameW && e.y >= kRulerH - 16)
+        if (bestJoin >= 0 && e.x > kNameW && e.y >= rulerH - 16)
         {
+            if (e.mods.isPopupMenu() && ed->isSnipJoin (bestJoin)) { selectedJoin = bestJoin; repaint(); showSnipMenu (*ed, bestJoin); return; }     // 3.35.0
             const bool atEnd = bestJoin >= (int) ed->regions.size();
             selectedJoin = bestJoin; selectedRegion = ed->regions[(size_t) (atEnd ? bestJoin - 1 : bestJoin)].id;
             if (e.getNumberOfClicks() > 1 && app.showTrim) app.showTrim (editId, selectedRegion, atEnd);
@@ -990,7 +2119,7 @@ public:
         selectedJoin = -1;
 
         // the ruler sets where the next take goes (the nearest join)
-        if (e.y < kRulerH)
+        if (e.y < rulerH)
         {
             int bestIdx = (int) ed->regions.size(); double bd = std::abs (xOf ((double) ed->lengthSamples() / rate) - e.x);
             for (size_t k = 0; k < ed->regions.size(); ++k)
@@ -1004,7 +2133,7 @@ public:
         }
 
         // the banner at the top of a piece: drag it along to shuffle it past its neighbours, like swapping cards in a deck
-        if (! e.mods.isPopupMenu() && e.getNumberOfClicks() < 2 && e.x > kNameW && e.y >= kRulerH + 14 && e.y < kRulerH + kLaneH - 2 && ed->regions.size() > 1 && overdubAt (*ed, e.getPosition(), rate) == nullptr)
+        if (! e.mods.isPopupMenu() && e.getNumberOfClicks() < 2 && e.x > kNameW && e.y >= rulerH + 14 && e.y < rulerH + kLaneH - 2 && ed->regions.size() > 1 && overdubAt (*ed, e.getPosition(), rate) == nullptr)
         {
             const juce::int64 sm = (juce::int64) (juce::jmax (0.0, t) * rate);
             for (auto& r : ed->regions)
@@ -1097,12 +2226,12 @@ public:
         else if (canMove && idx >= 0 && e.x > kNameW)
         {
             if (app.isPlaying()) app.stopPlayback();
-            dragging = true; dragIndex = idx; baseRegions = ed->regions;
+            dragging = true; dragIndex = idx; baseRegions = ed->regions; dragRiders.emplace (*ed);
             setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         }
         if (e.getNumberOfClicks() > 1 && e.x > kNameW && ! additive && ! selectedRegion.isNull())     // double-click on a piece: trim its fades
         {
-            dragging = false; dragOverdub = false; baseRegions.clear();
+            dragging = false; dragOverdub = false; baseRegions.clear(); dragRiders.reset();
             if (ed->isOverdub (selectedRegion))
                 showError ("Trim", "An overdub lies on top of other audio, so it has no crossfade to trim. Pieces of the edit itself can be trimmed.");
             else
@@ -1143,12 +2272,13 @@ public:
             return;
         }
         if (guideDrag) { guideMouseDrag (e, *ed); return; }
+        if (! videoDragId.isNull()) { videoMouseDrag (e, *ed); return; }       // 3.68.0
         if (markers.mouseDrag (e)) return;
         if (insertDrag) { insertDragMove (e.x); return; }
         if (! shuffleId.isNull())
         {
             if (! shuffleMoved && std::abs (e.x - shuffleStartX) < 5) return;
-            if (! shuffleMoved) { shuffleMoved = true; if (app.isPlaying()) app.stopPlayback(); setMouseCursor (juce::MouseCursor::DraggingHandCursor); }
+            if (! shuffleMoved) { shuffleMoved = true; if (app.isPlaying()) app.stopPlayback(); setMouseCursor (juce::MouseCursor::DraggingHandCursor); dragRiders.emplace (*ed); }
             const double rt = juce::jmax (1.0, ed->sampleRate);
             shuffleSample = (juce::int64) (juce::jmax (0.0, (e.x - kNameW) / pixelsPerSecond) * rt);
             for (int guard = 0; shuffleMode && guard < 64; ++guard)       // (shuffle on) the piece trades places with a neighbour once its middle has passed the neighbour's middle
@@ -1169,6 +2299,7 @@ public:
                 ed->slideRegion (i, want - ed->regions[(size_t) i].startSample, slipLeft, slipRight);
             }
             ed->settleGapFades();
+            if (dragRiders) dragRiders->carry (*ed);          // 3.47.0: the overdubs, markers, comment flags and marks go with their music (from where they were when the drag began)
             app.project.markDirty(); updateSize(); repaint();
             return;
         }
@@ -1231,6 +2362,9 @@ public:
         EditDef tmp; tmp.sampleRate = ed->sampleRate; tmp.regions = baseRegions;
         tmp.slideRegion (dragIndex, (juce::int64) std::llround (e.getDistanceFromDragStartX() / pixelsPerSecond * rate), slipLeft, slipRight);
         for (size_t i = 0; i < ed->regions.size() && i < tmp.regions.size(); ++i) ed->regions[i].startSample = tmp.regions[i].startSample;
+        // 3.47.0 (decided 10 November 2026): what lies over the pieces that move goes with them - the overdubs, markers, comment flags, marks 1 / 2,
+        // the playhead, automation points fixed in time. Always from where they were when the drag began, so nothing is picked up on the way.
+        if (dragRiders) dragRiders->carry (*ed);
         app.project.markDirty();
         updateSize();
         repaint();
@@ -1239,7 +2373,14 @@ public:
     void mouseMoveImpl (const juce::MouseEvent& e)
     {
         auto* ed = edit(); EditRegion* fr = nullptr; bool isIn = true;
-        if (std::abs (e.x - (viewport.getViewPositionX() + kNameW)) <= 4 && e.y >= kRulerH) { setMouseCursor (juce::MouseCursor::LeftRightResizeCursor); return; }
+        if (glueMode)                                                         // 3.35.0: the glue pot, and the snip it would glue lit
+        {
+            setMouseCursor (glueCursor());
+            const int k = ed != nullptr && e.x >= viewport.getViewPositionX() + kNameW && e.y >= rulerH - 16 ? snipNear (*ed, e.getPosition(), juce::jmax (1.0, ed->sampleRate)) : -1;
+            if (k != glueHover) { glueHover = k; repaint(); }
+            return;
+        }
+        if (std::abs (e.x - (viewport.getViewPositionX() + kNameW)) <= 4 && e.y >= rulerH) { setMouseCursor (juce::MouseCursor::LeftRightResizeCursor); return; }
         if (inGuideLane (e.y) && e.x >= viewport.getViewPositionX() + kNameW) { setMouseCursor (juce::MouseCursor::DraggingHandCursor); return; }     // the guide: drag it sideways
         const bool overMark = ed != nullptr && ! e.mods.isAnyModifierKeyDown() && markLineAt (*ed, e.getPosition()) != 0;      // 3.25.0: a mark's line can be dragged
         const bool over = overMark || (ed != nullptr && e.x > kNameW && fadeHandleAt (*ed, e.getPosition(), juce::jmax (1.0, ed->sampleRate), fr, isIn));
@@ -1255,6 +2396,7 @@ public:
             lassoActive = lassoMoved = false;
             repaint(); return;
         }
+        if (! videoDragId.isNull()) { videoMouseUp(); return; }                // 3.68.0
         if (guideDrag)
         {
             guideDrag = false;
@@ -1272,7 +2414,7 @@ public:
         if (! shuffleId.isNull())
         {
             const bool moved = shuffleMoved;
-            shuffleId = juce::Uuid::null(); shuffleMoved = false;
+            shuffleId = juce::Uuid::null(); shuffleMoved = false; dragRiders.reset();
             if (moved) if (auto* ed = edit()) ed->settleGapFades();
             setMouseCursor (juce::MouseCursor::NormalCursor);
             if (moved) app.project.changed();
@@ -1323,10 +2465,10 @@ public:
             }
         if (markActive) { markActive = false; app.project.changed(); }
         markDrag = false;
-        if (autoDragIndex >= 0) { autoDragIndex = -1; autoDragLane = juce::Uuid::null(); app.project.changed(); }
+        if (autoDragIndex >= 0) { autoDragIndex = -1; autoDragLane = juce::Uuid::null(); autoCaught = false; app.project.changed(); }
         if (fadeDrag != 0) { fadeDrag = 0; app.project.changed(); }
         if (dragOverdub) { dragOverdub = false; app.project.changed(); }
-        if (dragging) { dragging = false; baseRegions.clear(); if (auto* ed = edit()) ed->settleGapFades(); app.project.changed(); }
+        if (dragging) { dragging = false; baseRegions.clear(); dragRiders.reset(); if (auto* ed = edit()) ed->settleGapFades(); app.project.changed(); }
         setMouseCursor (juce::MouseCursor::NormalCursor);
     }
 
@@ -1379,6 +2521,7 @@ private:
     // ------------------------------------------------------------------ automation
     // What each row shows (which lane) is kept by the edit (EditDef::laneRows) and saved with the project; the lanes themselves are the edit's (EditDef::lanes) and play whatever the rows show.
     juce::Uuid autoDragLane = juce::Uuid::null(); int autoDragIndex = -1; int autoDragRow = 0; float autoPrevY = 0.0f;
+    bool autoDragHold = false;        // 3.48.0: the point being dragged is its lane's first, just made: its height stays where the control stood for as long as the click is held
     juce::Rectangle<int> plusRect (int sx, int rowTop) const  { return { sx + kNameW - 52, rowTop + 3, 20, 16 }; }
     juce::Rectangle<int> minusRect (int sx, int rowTop) const { return { sx + kNameW - 28, rowTop + 3, 20, 16 }; }
     /** The small box with a + or a - in it (a - that has nothing to take away is dim). */
@@ -1455,7 +2598,101 @@ private:
         return moving;
     }
     juce::Rectangle<int> lockRect (int sx, int rowTop) const { return { sx + kNameW - 24, rowTop + rowH - 22, 18, 18 }; }
-    juce::Rectangle<int> paramRect (int sx, int rowTop) const { return { sx + 12, rowTop + rowH - 22, kNameW - 44, 18 }; }
+    juce::Rectangle<int> snapRect (int sx, int rowTop) const { return { sx + kNameW - 47, rowTop + rowH - 22, 20, 18 }; }     // 3.60.0: the magnet
+    juce::Rectangle<int> paramRect (int sx, int rowTop) const { return { sx + 12, rowTop + rowH - 22, kNameW - 63, 18 }; }
+
+    // ---- 3.60.0 (asked for on 23 November 2026): snap. With a lane's magnet on (it is on unless switched off), a click anywhere in the lane puts
+    // the point ON the line - at the value already there at that moment, however high or low the click was - so a level can be held and then
+    // changed without lining a point up by eye. Held and dragged (or clicked again and dragged) the point moves up or down by as much as the
+    // mouse moves, from where it is - it does not jump to the mouse - and it catches the values of the lane's other points (and the value it
+    // started with) on the way. Alt + drag: ten times finer, nothing caught. Magnet off: as before - a point goes where the click is.
+    bool autoSnapDrag = false;                   // the point being dragged follows the snap rules (its lane's magnet is on)
+    float autoStartValue = 0.0f;                 // its value when the click came (a new point: the line's value where it was clicked)
+    float autoVirtY = 0.0f;                      // the height it has been moved to - it starts at the point, not at the mouse
+    bool autoCaught = false; float autoCaughtValue = 0.0f;   // caught on another point's value (or its own first one): a line across the lane shows it
+    /** The magnet: a horseshoe, open end down - lit while snap is on. */
+    static void drawSnapButton (juce::Graphics& g, juce::Rectangle<int> ri, bool on)
+    {
+        const auto r = ri.toFloat();
+        const auto gold = juce::Colour (0xffffc83d);
+        g.setColour (on ? gold.withAlpha (0.20f) : juce::Colour (0xff2a2f36)); g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (on ? gold.withAlpha (0.85f) : theme::border); g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 1.0f);
+        const float rad = 4.0f, cx = r.getCentreX(), cy = r.getY() + 7.5f, bottom = r.getBottom() - 3.5f;
+        juce::Path p;
+        p.startNewSubPath (cx - rad, bottom);
+        p.lineTo (cx - rad, cy);
+        p.addCentredArc (cx, cy, rad, rad, 0.0f, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, false);
+        p.lineTo (cx + rad, bottom);
+        g.setColour (on ? gold : theme::dimText);
+        g.strokePath (p, juce::PathStrokeType (2.6f, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
+        g.setColour (on ? juce::Colours::white : theme::dimText.darker (0.3f));
+        g.fillRect (cx - rad - 1.3f, bottom - 2.4f, 2.6f, 2.4f);
+        g.fillRect (cx + rad - 1.3f, bottom - 2.4f, 2.6f, 2.4f);
+    }
+    /** Where the playhead is, in seconds: the moving one while this edit plays, otherwise the cursor (where Play starts). */
+    double headSeconds (const EditDef& e) const
+    {
+        if (app.isPlaying() && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId) return app.playheadSecondsSmooth();
+        return cursorSeconds >= 0.0 ? cursorSeconds : e.playheadSeconds;
+    }
+    /** What a lane plays at timeline sample t: its line, or - no points yet - where its control stands in the mixer. False: it drives nothing. */
+    bool laneValueAt (const AutoLane& lane, juce::int64 t, float& v) const
+    {
+        const int steps = stepsOfLane (lane);
+        if (! lane.pts.empty()) { v = lane.valueAt (t, lane.defaultValue(), steps); return true; }
+        if (! controlNow (lane, v)) return false;
+        v = AutoLane::snapToSteps (lane.clampValue (v), steps);
+        return true;
+    }
+    /** A value as the small boxes write it: "-3.0" / "+2.5" / "0.0" / "-inf" for a fader, gain or send (with " dB" when 'withDb'), "L30" / "C" / "R100",
+        a plug-in's control in the plug-in's own words ("350 Hz", "Bypassed") - or 0.000 when it has none. */
+    juce::String shortValueText (const AutoLane& lane, float v, int steps, bool withDb) const
+    {
+        if (lane.isPlugin())
+        {
+            const float q = steps >= 2 ? AutoLane::snapToSteps (v, steps) : v;
+            int idx = 0;
+            if (auto* pr = processorOfLane (lane, idx); pr != nullptr && idx < pr->numParams())
+                if (const auto w = pr->paramText (idx, q).trim(); w.isNotEmpty()) return w;
+            return steps >= 2 ? juce::String ((int) std::lround (q * (float) (steps - 1)) + 1) + " of " + juce::String (steps) : juce::String (q, 3);
+        }
+        if (lane.param == autoparam::pan) return autoValueTextPlain (lane, v);
+        if (v <= AutoLane::kFaderOff + 0.5f) return withDb ? "-inf dB" : "-inf";
+        const float r = std::round (v * 10.0f) / 10.0f;
+        const juce::String n = r == 0.0f ? juce::String ("0.0") : (r > 0.0f ? "+" : "") + juce::String (r, 1);
+        return withDb ? n + " dB" : n;
+    }
+    /** A drag with snap on (see above). */
+    float snapDraggedValue (const AutoLane& lane, const juce::MouseEvent& e, int rowTop)
+    {
+        const float y = (float) e.y, dy = y - autoPrevY;
+        autoPrevY = y;
+        const bool fine = e.mods.isAltDown();
+        const float m = 5.0f;
+        autoVirtY = juce::jlimit ((float) rowTop + m, (float) (rowTop + rowH) - m, autoVirtY + (fine ? dy * 0.1f : dy));
+        autoCaught = false;
+        const int steps = stepsOfLane (lane);
+        float v = valueOfY (lane, autoVirtY, rowTop);
+        if (steps >= 2) return AutoLane::snapToSteps (v, steps);                     // a switch or a selector: its own positions only
+        if (lane.param == autoparam::pan) v = juce::jlimit (-1.0f, 1.0f, std::round (v * 100.0f) / 100.0f);
+        else if (lane.isPlugin()) v = juce::jlimit (0.0f, 1.0f, std::round (v * 1000.0f) / 1000.0f);
+        else if (v > AutoLane::kFaderOff + 0.5f) v = std::round (v * 10.0f) / 10.0f;
+        if (fine) return v;
+        // caught within about a pixel - at most ~1.5 dB, 5 % of a pan, 0.02 of a plug-in's control, so a value just beside another can still be set
+        // (a taller row catches over a few more pixels, never more than 3)
+        const bool pan = lane.param == autoparam::pan, plug = lane.isPlugin();
+        const float pxPerUnit = ((float) rowH - 2.0f * m) / (pan ? 2.0f : plug ? 1.0f : 72.0f);
+        const float zone = juce::jlimit (1.0f, 3.0f, (pan ? 0.05f : plug ? 0.02f : 1.5f) * pxPerUnit);
+        float best = zone + 1.0f;
+        auto consider = [&] (float target)
+        {
+            const float d = std::abs (yOfValue (lane, target, rowTop) - autoVirtY);
+            if (d <= zone && d < best) { best = d; autoCaught = true; autoCaughtValue = target; }
+        };
+        consider (autoStartValue);
+        for (int k = 0; k < (int) lane.pts.size(); ++k) if (k != autoDragIndex) consider (lane.pts[(size_t) k].value);
+        return autoCaught ? autoCaughtValue : v;
+    }
 
     MixerState* mixerFor (const juce::Uuid& id) const
     {
@@ -1471,11 +2708,71 @@ private:
     InsertProcessor* processorOfLane (const AutoLane& lane, int& idx) const
     {
         int slot = 0; idx = 0;
-        if (! autoparam::parsePlugin (lane.param, slot, idx) || slot >= kNumSlots) return nullptr;
+        if (! autoparam::parsePlugin (lane.param, slot, idx) || slot >= kChanSlots) return nullptr;      // (3.40.0: the post-fader slot is kPostSlot)
         auto* m = mixerFor (lane.mixerId); if (m == nullptr) return nullptr;
         auto* sls = slotsOf (m, lane.trackId);
         return sls != nullptr ? sls[slot].getProcessorUnsafe() : nullptr;
     }
+    /** 3.48.0: where the control a lane drives stands now in the mixer - a fader, gain or send in dB, the pan (-1 .. +1), a plug-in's parameter
+        (0 .. 1). The control is found exactly as the player finds it (automationPlanFor, Playback.cpp: the same mixer, and the same rules for a VCA,
+        a bus, an Ext Bus, a send that is not there, an empty slot) - keep the two alike. False when the lane drives nothing. A lane's first point
+        goes there, and the dashed line of a lane with no points lies there. */
+    bool controlNow (const AutoLane& lane, float& value) const
+    {
+        auto* m = mixerFor (lane.mixerId);
+        if (m == nullptr) return false;
+        if (const auto* vd = app.project.findVca (lane.trackId))                    // a VCA: its fader is all it has
+        {
+            if (lane.param != autoparam::fader) return false;
+            value = m->vcas[juce::jlimit (0, kMaxVcas - 1, vd->number - 1)].gainDb.get(); return true;
+        }
+        if (lane.isPlugin())
+        {
+            int idx = 0;
+            auto* pr = processorOfLane (lane, idx);
+            if (pr == nullptr || idx >= pr->numParams() || ! pr->paramAutomatable (idx)) return false;
+            value = pr->getParamNorm (idx); return true;
+        }
+        if (const auto* bd = app.project.findBus (lane.trackId))
+        {
+            auto* bs = m->busFor (lane.trackId);
+            if (bs == nullptr) return false;
+            if (lane.param == autoparam::fader) { value = bs->gainDb.get(); return true; }
+            if (bd->external) return false;                                          // (an Ext Bus: its fader and its plug-ins only)
+            if (lane.param == autoparam::gain) { value = bs->inGainDb.get(); return true; }
+            if (lane.param == autoparam::pan)  { value = bs->pan.get(); return true; }
+            if (autoparam::isSend (lane.param)) if (auto* sd = bs->sends.find (autoparam::sendDest (lane.param))) { value = sd->gainDb.get(); return true; }
+            return false;
+        }
+        const auto* t = app.project.findTrack (lane.trackId);
+        if (t == nullptr) return false;
+        auto* strip = m->stripFor (lane.trackId);
+        if (lane.param == autoparam::fader) { value = strip->gainDb.get(); return true; }
+        if (lane.param == autoparam::gain)  { value = strip->inGainDb.get(); return true; }
+        if (lane.param == autoparam::pan)   { if (t->channelCount() != 1) return false; value = strip->pan.get(); return true; }
+        if (autoparam::isSend (lane.param)) if (auto* sd = strip->sends.find (autoparam::sendDest (lane.param))) { value = sd->gainDb.get(); return true; }
+        return false;
+    }
+    /** 3.48.0: the dashed lines of the lanes with no points follow their controls - a fader moved in the mixer moves its line. Asked a few times a
+        second by the window (its timer); the lanes are drawn again only when one of those controls has moved. */
+    double restLinesSeen = 0.0;
+public:
+    void followRestLines()
+    {
+        auto* e = edit();
+        if (e == nullptr || ! lanesOn (*e)) return;
+        rowTracks();                                                                 // (fills rowInfo)
+        double seen = 0.0;
+        for (size_t i = 0; i < rowInfo.size(); ++i)
+        {
+            const auto s = e->laneShown (rowInfo[i].node, rowInfo[i].lane);
+            if (const auto* l = e->findLane (rowInfo[i].node, s.param, s.mixer); l != nullptr && ! l->pts.empty()) continue;
+            AutoLane probe; probe.trackId = rowInfo[i].node; probe.param = s.param; probe.mixerId = s.mixer;
+            if (float v = 0.0f; controlNow (probe, v)) seen += (double) (i + 1) * (1000.0 + (double) v);
+        }
+        if (seen != restLinesSeen) { restLinesSeen = seen; repaint(); }
+    }
+private:
     /** The insert slots of a track, an Int Bus or an Ext Bus in a mixer (null for anything else: a VCA has none). */
     InsertSlot* slotsOf (MixerState* m, const juce::Uuid& node) const
     {
@@ -1515,11 +2812,11 @@ private:
             if (auto* m = mixerFor (mixerId))
             {
                 InsertSlot* sls = slotsOf (m, trackId);
-                if (sls != nullptr && slot < kNumSlots)
+                if (sls != nullptr && slot < kChanSlots)
                     if (auto* pr = sls[slot].getProcessorUnsafe())
                         return pr->getName() + ": " + pr->paramName (idx);
             }
-            return "Plug-in " + juce::String (slot + 1) + " (empty)";
+            return slot == kPostSlot ? juce::String ("Post-fader plug-in (empty)") : "Plug-in " + juce::String (slot + 1) + " (empty)";
         }
         return "Fader";
     }
@@ -1604,23 +2901,55 @@ private:
         return db <= -59.5f ? AutoLane::kFaderOff : db;                       // the very bottom is 'off'
     }
 
-    void paintLane (juce::Graphics& g, EditDef& ed, const RowInfo& inf, int rowTop)
+    /** One automation row across the timeline. 3.32.0: so each lane can be followed across a wide screen - the lane is washed in its track's colour, a line runs under
+        it (a stronger one under a track's last lane, where the next track starts), the lane under the mouse is lit ('lit'), the lane's name is written again at the
+        right-hand edge of the screen, and the dashed line of a lane with nothing written yet is brighter. */
+    static constexpr int kLaneNameMaxW = 360;      // the widest the lane's name at the right-hand edge gets
+    void paintLane (juce::Graphics& g, EditDef& ed, const RowInfo& inf, int rowTop, const juce::String& name, bool lastOfTrack, bool lit)
     {
         const double rate = juce::jmax (1.0, ed.sampleRate);
         const auto s = ed.laneShown (inf.node, inf.lane);
         const auto* lane = ed.findLane (inf.node, s.param, s.mixer);
         const bool locked = lane != nullptr && lane->locked;
         const float x0 = (float) kNameW, x1 = (float) getWidth();
-        g.setColour (juce::Colours::black.withAlpha (0.18f)); g.fillRect (juce::Rectangle<float> (x0, (float) rowTop, x1 - x0, (float) rowH));
+        const auto rowArea = juce::Rectangle<float> (x0, (float) rowTop, x1 - x0, (float) rowH);
+        const auto tc = chan::of (app.project, inf.node);
+        g.setColour (juce::Colours::black.withAlpha (0.18f)); g.fillRect (rowArea);
+        g.setColour (tc.withAlpha (0.11f)); g.fillRect (rowArea);                                  // the track's colour, right across
+        if (lit) { g.setColour (juce::Colours::white.withAlpha (0.09f)); g.fillRect (rowArea); }   // the lane under the mouse
+        if (lastOfTrack)                                                                             // under the track's last lane: its colour, then a dark edge before the next track
+        {
+            g.setColour (tc.withAlpha (0.80f)); g.fillRect (x0, (float) (rowTop + rowH - 2), x1 - x0, 1.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.55f)); g.fillRect (x0, (float) (rowTop + rowH - 1), x1 - x0, 1.0f);
+        }
+        else { g.setColour (tc.withAlpha (0.40f)); g.fillRect (x0, (float) (rowTop + rowH - 1), x1 - x0, 1.0f); }     // between one track's own lanes
+        if (const auto view = viewport.getViewArea(); rowH >= 22 && g.getClipBounds().getRight() >= view.getRight() - 8 - kLaneNameMaxW)   // the lane's name again, at the right-hand edge
+        {                                                                                            // of what is on the screen (not worked out for a strip drawn further left: the playhead's)
+            const juce::String label = name + "  " + juce::String::charToString (0x00b7) + "  " + paramLabel (ed, inf.node, inf.lane);
+            const juce::Font f (juce::FontOptions (11.5f));
+            const int w = juce::jmin (kLaneNameMaxW, juce::GlyphArrangement::getStringWidthInt (f, label) + 12);     // (a long plug-in name is cut short, with "...")
+            const auto box = juce::Rectangle<int> (view.getRight() - 8 - w, rowTop + rowH - 18, w, 15);
+            if (box.getX() > view.getX() + kNameW + 40)                                                // (not when the window is so narrow it would sit on the names)
+            {
+                g.setColour (juce::Colours::black.withAlpha (0.45f)); g.fillRoundedRectangle (box.toFloat(), 3.0f);
+                g.setColour (lit ? juce::Colours::white : tc.interpolatedWith (juce::Colours::white, 0.5f).withAlpha (0.9f));
+                g.setFont (f); g.drawText (label, box.reduced (6, 0), juce::Justification::centredRight, true);
+            }
+        }
         const AutoLane dummy = [&] { AutoLane d; d.param = s.param; return d; }();
         const AutoLane& L = lane != nullptr ? *lane : dummy;
         const juce::Colour line = locked ? juce::Colour (0xff9aa0a6) : juce::Colour (0xffffc83d);
         auto px = [&] (juce::int64 time) { return (float) xOf ((double) time / rate); };
-        const float zeroY = yOfValue (L, L.defaultValue(), rowTop);
         if (L.pts.empty())
         {
+            // 3.48.0: the dashed line of a lane with no points lies where its control stands in the mixer (it lay at 0 dB / centre whatever the mixer
+            // said): the lane's first point goes there (automationMouseDown), so it is drawn where it will land.
+            AutoLane probe; probe.trackId = inf.node; probe.param = s.param; probe.mixerId = s.mixer;
+            float now = L.defaultValue();
+            if (controlNow (probe, now)) now = AutoLane::snapToSteps (probe.clampValue (now), stepsOfLane (probe));
+            const float restY = yOfValue (L, now, rowTop);
             const float dash[] = { 4.0f, 4.0f };
-            g.setColour (line.withAlpha (0.35f)); g.drawDashedLine (juce::Line<float> (x0, zeroY, x1, zeroY), dash, 2, 1.0f);
+            g.setColour (line.withAlpha (0.62f)); g.drawDashedLine (juce::Line<float> (x0, restY, x1, restY), dash, 2, 1.0f);
             return;
         }
         const int steps = stepsOfLane (L);                                  // a switch or selector: drawn as the steps it really has (the value holds until the next point)
@@ -1648,6 +2977,62 @@ private:
             if (pt.floating) { g.setColour (juce::Colour (0xffff7a2f)); g.drawEllipse (r, 2.0f); }       // its audio went: check it
             else { g.setColour (line); g.fillEllipse (r); g.setColour (juce::Colours::black.withAlpha (0.6f)); g.drawEllipse (r, 1.0f); }
         }
+        paintPointValues (g, L, rowTop, steps, line, locked, rate);
+    }
+    /** 3.60.0 (asked for on 23 November 2026): every point's value, all the time, in a small box beside it - above and to the right (under the line
+        near the top of the lane, on the left at the right-hand end). A box that would lie over another box, or over another point, is left out -
+        only those: the rest stay - so zooming out takes the boxes away where the points crowd together, and zooming in brings them back. The
+        point being dragged has its own bigger box instead. Not on rows too short to hold one. */
+    void paintPointValues (juce::Graphics& g, const AutoLane& L, int rowTop, int steps, juce::Colour line, bool locked, double rate)
+    {
+        if (rowH < 26 || L.pts.empty()) return;
+        const auto clip = g.getClipBounds();
+        const juce::Font lf (juce::FontOptions (10.5f));
+        constexpr float kH = 13.0f, kMaxW = 110.0f, kReach = 2.0f * kMaxW + 30.0f;     // (a box decides with the points this near: the same however the window is drawn)
+        struct Box { juce::Rectangle<float> box, dot; juce::String text; bool has = true, show = true; };
+        std::vector<Box> boxes;
+        const bool dragHere = autoDragIndex >= 0 && L.id == autoDragLane;
+        const float right = (float) getWidth();
+        for (size_t k = 0; k < L.pts.size(); ++k)
+        {
+            const auto& pt = L.pts[k];
+            const float cx = (float) xOf ((double) pt.time / rate);
+            if (cx < (float) clip.getX() - kReach) continue;
+            if (cx > (float) clip.getRight() + kReach) break;
+            const float cy = yOfValue (L, steps >= 2 ? AutoLane::snapToSteps (pt.value, steps) : pt.value, rowTop);
+            Box b;
+            b.dot = juce::Rectangle<float> (10.0f, 10.0f).withCentre ({ cx, cy });
+            b.has = ! (dragHere && (int) k == autoDragIndex);
+            if (b.has)
+            {
+                b.text = shortValueText (L, pt.value, steps, false);
+                const float w = juce::jmin (kMaxW, (float) juce::GlyphArrangement::getStringWidthInt (lf, b.text) + 8.0f);
+                float bx = cx + 6.0f, by = cy - 5.0f - kH;
+                if (by < (float) rowTop + 1.0f) by = cy + 5.0f;
+                by = juce::jmin (by, (float) (rowTop + rowH) - 2.0f - kH);
+                if (bx + w > right - 2.0f) bx = cx - 6.0f - w;
+                b.box = { bx, by, w, kH };
+            }
+            b.show = b.has;
+            boxes.push_back (std::move (b));
+        }
+        for (size_t i = 0; i < boxes.size(); ++i)
+            for (size_t j = i + 1; j < boxes.size() && boxes[j].dot.getX() < boxes[i].dot.getRight() + kReach; ++j)
+            {
+                auto& a = boxes[i]; auto& b = boxes[j];
+                if (a.has && b.has && a.box.intersects (b.box)) a.show = b.show = false;
+                if (a.has && a.box.intersects (b.dot)) a.show = false;
+                if (b.has && b.box.intersects (a.dot)) b.show = false;
+            }
+        g.setFont (lf);
+        for (auto& b : boxes)
+        {
+            if (! b.show || ! b.box.toNearestInt().intersects (clip)) continue;
+            g.setColour (juce::Colour (0xd8101418)); g.fillRoundedRectangle (b.box, 3.0f);
+            g.setColour (line.withAlpha (0.55f)); g.drawRoundedRectangle (b.box, 3.0f, 1.0f);
+            g.setColour (locked ? juce::Colour (0xffc8ccd2) : juce::Colour (0xffffe7a0));
+            g.drawText (b.text, b.box.toNearestInt().reduced (3, 0), juce::Justification::centred, true);
+        }
     }
 
     /** Returns true when the click was for the automation (the lanes, their parameter label and padlock). */
@@ -1668,6 +3053,15 @@ private:
             {
                 auto& l = ed.addLane (inf.node, s.param, s.mixer);
                 l.locked = ! l.locked; app.project.changed(); repaint(); return true;
+            }
+            if (snapRect (sx, rowTop).expanded (1).contains (e.getPosition()))           // 3.60.0: the magnet - snap on / off for this lane
+            {
+                auto& l = ed.addLane (inf.node, s.param, s.mixer);
+                l.snap = ! l.snap; app.project.changed(); repaint();
+                const juce::String what = "\"" + describeParam (s.param, inf.node, s.mixer) + "\" of " + nodeName (inf.node);
+                app.setNotice (l.snap ? "Snap on for " + what + ": a click puts the point on the line, at the level already there; hold and drag (or click it again) to move it up or down - it catches the levels of the lane's other points. Alt + drag: fine, nothing caught."
+                                      : "Snap off for " + what + ": a point goes where you click.");
+                return true;
             }
             if (paramRect (sx, rowTop).contains (e.getPosition())) { showLaneMenu (ed, t, inf); return true; }
             if (inf.kind != NodeKind::Vca || inf.lane > 0)                               // + : one more lane row under this one's rows; - : takes this row away (on the node's own row, the last extra row)
@@ -1710,18 +3104,137 @@ private:
                 {
                     lane->pts.erase (lane->pts.begin() + k); app.project.changed(); repaint(); return true;
                 }
-                autoDragLane = lane->id; autoDragIndex = k; autoDragRow = row; autoPrevY = (float) e.y; repaint(); return true;
+                if (e.getNumberOfClicks() > 1) { askPointValue (ed, *lane, pt.id); return true; }     // 3.48.0: double-click: its value typed, or chosen
+                autoDragLane = lane->id; autoDragIndex = k; autoDragRow = row; autoPrevY = (float) e.y; autoDragHold = false;
+                autoSnapDrag = lane->snap; autoCaught = false;                                           // 3.60.0: with snap, it moves from where it is
+                autoStartValue = AutoLane::snapToSteps (pt.value, stepsOfLane (*lane)); autoVirtY = yOfValue (*lane, autoStartValue, rowTop);
+                repaint(); return true;
             }
             if (lane->locked) return true;
         }
         if (e.mods.isPopupMenu()) return true;
+        if (e.getNumberOfClicks() > 1) return true;                                  // (the second click of a double-click that was not on a point: no second point)
         auto& l = ed.addLane (inf.node, s.param, s.mixer);
         if (s.param == autoparam::pan && t.channelCount() != 1) return true;         // pan is for mono tracks
         const auto time = (juce::int64) std::llround (juce::jmax (0.0, (double) (e.x - kNameW) / pixelsPerSecond) * rate);
         autoPrevY = (float) e.y;
-        autoDragIndex = ed.addPoint (l, time, draggedValue (l, (float) e.y, rowTop, false, 0.0f));
+        float value = draggedValue (l, (float) e.y, rowTop, false, 0.0f);
+        autoDragHold = false;
+        autoSnapDrag = l.snap; autoCaught = false;
+        if (l.snap && ! l.pts.empty())
+        {
+            // 3.60.0: snap on - the point goes on the line, at the value already there at that moment (between two points: on the slope between
+            // them), however high or low the click was. Nothing the lane plays changes until the point is moved.
+            value = l.valueAt (time, l.defaultValue(), stepsOfLane (l));
+            autoStartValue = value; autoVirtY = yOfValue (l, value, rowTop);
+            autoDragIndex = ed.addPoint (l, time, value);
+            autoDragLane = l.id; autoDragRow = row;
+            app.project.markDirty(); repaint();
+            return true;
+        }
+        // 3.48.0 (asked for on 10 November 2026): the FIRST point of a lane goes where its control stands in the mixer - a bus at -6 dB gets its
+        // first point at -6 dB, a pan at L100 at L100 - however high or low the click was: until now it went under the mouse, so the control jumped
+        // to wherever that happened to be, and the level it had had to be looked up in the mixer and typed in. Its height stays put for as long as
+        // this click is held (a hand that moves a little must not nudge it); dragged sideways it still moves in time. Afterwards it is a point like
+        // any other: drag it, or double-click it and type.
+        if (l.pts.empty())
+            if (float now = 0.0f; controlNow (l, now))
+            {
+                value = AutoLane::snapToSteps (l.clampValue (now), stepsOfLane (l));
+                autoDragHold = ! l.snap;                        // (3.60.0: with snap the drag moves it from there, as any snapped point; without, it holds as before)
+                app.setNotice ("First point of this lane: put where the control stands now (" + autoValueText (l, value) + "). Drag it, or double-click it and type, to change it.");
+            }
+        autoStartValue = value; autoVirtY = yOfValue (l, value, rowTop);
+        autoDragIndex = ed.addPoint (l, time, value);
         autoDragLane = l.id; autoDragRow = row;
         app.project.markDirty(); repaint();
+        return true;
+    }
+
+    /** 3.48.0 (asked for on 10 November 2026): a point double-clicked - its value typed, in the lane's own terms: dB for a fader, a gain or a send
+        ("-4.5", "off"), L / C / R for a pan ("L30", "C", "R100"), and a plug-in's control in the plug-in's own words ("-3.0 dB", "350 Hz" - the
+        plug-in reads them). A switch or a selector (a bypass: On / Off) takes no number: its positions are offered in a menu, by the plug-in's
+        names for them. The point is found again by its id when the answer comes (the box and the menu do not block). */
+    void askPointValue (EditDef& ed, const AutoLane& lane, const juce::Uuid& pointId)
+    {
+        const auto* pt = [&] () -> const AutoPoint* { for (auto& q : lane.pts) if (q.id == pointId) return &q; return nullptr; }();
+        if (pt == nullptr) return;
+        const auto laneId = lane.id; const auto eid = editId;
+        juce::Component::SafePointer<EditTimeline> me (this);
+        auto setValue = [me, laneId, pointId, eid] (float v)
+        {
+            if (me == nullptr || me->editId != eid) return;
+            auto* e2 = me->edit(); auto* l2 = e2 != nullptr ? e2->findLane (laneId) : nullptr;
+            if (l2 == nullptr || l2->locked) return;
+            for (auto& q : l2->pts) if (q.id == pointId) { q.value = l2->clampValue (v); me->app.project.changed(); me->repaint(); return; }
+        };
+        const juce::String what = nodeName (lane.trackId) + "  -  " + describeParam (lane.param, lane.trackId, lane.mixerId);
+        if (const int steps = stepsOfLane (lane); steps >= 2)                        // a switch or a selector: its positions, nothing between
+        {
+            int idx = 0; auto* pr = processorOfLane (lane, idx);
+            const int cur = (int) std::lround (AutoLane::snapToSteps (pt->value, steps) * (float) (steps - 1));
+            juce::PopupMenu m;
+            m.addSectionHeader (what);
+            for (int k = 0; k < steps; ++k)
+            {
+                const float v = (float) k / (float) (steps - 1);
+                const juce::String word = pr != nullptr ? pr->paramText (idx, v) : juce::String();
+                m.addItem (1 + k, word.isNotEmpty() ? word : juce::String (k + 1) + " of " + juce::String (steps), true, k == cur);
+            }
+            m.showMenuAsync (juce::PopupMenu::Options(), [setValue, steps] (int r) { if (r >= 1 && r <= steps) setValue ((float) (r - 1) / (float) (steps - 1)); });
+            return;
+        }
+        const bool pan = lane.param == autoparam::pan, plug = lane.isPlugin();
+        int idx = 0; auto* pr = plug ? processorOfLane (lane, idx) : nullptr;
+        const juce::String shown = plug ? (pr != nullptr && pr->paramText (idx, pt->value).isNotEmpty() ? pr->paramText (idx, pt->value) : juce::String (pt->value, 3))
+                                 : pan  ? autoValueTextPlain (lane, pt->value)
+                                        : (pt->value <= AutoLane::kFaderOff + 0.5f ? juce::String ("off") : juce::String (pt->value, 1));
+        const juce::String how = plug ? "As the plug-in shows it (or a number from 0 to 1)"
+                               : pan  ? "Pan: L30, C, R100"
+                                      : "Level in dB. For silence: off";
+        auto* aw = new juce::AlertWindow ("Automation point", what + "\n\n" + how, juce::MessageBoxIconType::NoIcon, place::anchor());
+        aw->addTextEditor ("v", shown, pan ? "Pan" : plug ? "Value" : "dB");
+        aw->addButton ("Set", 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        aw->enterModalState (true, juce::ModalCallbackFunction::create ([me, aw, setValue, laneId, pan, plug, eid] (int res)
+        {
+            if (res != 1 || me == nullptr || me->editId != eid) return;
+            const auto text = aw->getTextEditorContents ("v").trim();
+            float v = 0.0f;
+            if (plug)
+            {
+                auto* e2 = me->edit(); auto* l2 = e2 != nullptr ? e2->findLane (laneId) : nullptr;
+                int i2 = 0; auto* p2 = l2 != nullptr ? me->processorOfLane (*l2, i2) : nullptr;
+                v = p2 != nullptr ? me->app.plugins.valueOfText (p2, i2, text) : -1.0f;
+                if (v < 0.0f || text.isEmpty()) { me->app.setNotice ("That value could not be read: the point is as it was."); return; }
+            }
+            else if (! (pan ? parsePanText (text, v) : parseDbText (text, v))) { me->app.setNotice (pan ? "That is not a pan position. Type it like L30, C or R100." : "That is not a level. Type it like -4.5, or off."); return; }
+            setValue (v);
+        }), true);
+    }
+    /** "-4.5", "+3", "-4,5 dB", "off" / "-inf" (silence): a level for a fader, gain or send lane - what the lane can hold (-60 dB and below is 'off', as it is under the mouse; +12 at most). */
+    static bool parseDbText (juce::String t, float& v)
+    {
+        t = t.trim().toLowerCase().replaceCharacter (',', '.').upToFirstOccurrenceOf ("db", false, false).trim();
+        if (t == "off" || t == "-inf" || t == "inf" || t == "-oo" || t == "mute") { v = AutoLane::kFaderOff; return true; }
+        if (! t.containsAnyOf ("0123456789") || t.containsAnyOf ("abcdefghijklmnopqrstuvwxyz")) return false;
+        const float db = std::round (t.getFloatValue() * 10.0f) / 10.0f;
+        v = db <= -59.5f ? AutoLane::kFaderOff : juce::jmin (AutoLane::kFaderMax, db);
+        return true;
+    }
+    /** "L30", "l 30", "C", "R100", or a plain number from -100 (left) to 100 (right): a pan position, -1 .. +1. */
+    static bool parsePanText (juce::String t, float& v)
+    {
+        t = t.trim().toUpperCase().replaceCharacter (',', '.').removeCharacters (" %");
+        if (t == "C" || t == "CENTRE" || t == "CENTER") { v = 0.0f; return true; }
+        float sign = 0.0f;
+        if (t.startsWithChar ('L')) { sign = -1.0f; t = t.substring (1); }
+        else if (t.startsWithChar ('R')) { sign = 1.0f; t = t.substring (1); }
+        if (t.isEmpty() || ! t.containsOnly ("0123456789.-+")) return false;
+        const float n = t.getFloatValue();
+        if (sign != 0.0f && n < 0.0f) return false;
+        v = juce::jlimit (-1.0f, 1.0f, (sign != 0.0f ? sign * n : n) / 100.0f);
+        v = std::round (v * 100.0f) / 100.0f;
         return true;
     }
 
@@ -1733,7 +3246,10 @@ private:
         const int rowTop = bandH() + autoDragRow * rowH;
         const auto time = (juce::int64) std::llround (juce::jmax (0.0, (double) (e.x - kNameW) / pixelsPerSecond) * rate);
         const float cur = juce::isPositiveAndBelow (autoDragIndex, (int) lane->pts.size()) ? lane->pts[(size_t) autoDragIndex].value : 0.0f;
-        autoDragIndex = ed.movePoint (*lane, autoDragIndex, time, draggedValue (*lane, (float) e.y, rowTop, e.mods.isAltDown(), cur));
+        const float v = autoDragHold ? cur                                                                     // (a lane's first point, snap off: see automationMouseDown)
+                      : autoSnapDrag ? snapDraggedValue (*lane, e, rowTop)                                     // 3.60.0: snap on
+                                     : draggedValue (*lane, (float) e.y, rowTop, e.mods.isAltDown(), cur);
+        autoDragIndex = ed.movePoint (*lane, autoDragIndex, time, v);
         app.project.markDirty(); repaint();
     }
 
@@ -1766,7 +3282,7 @@ private:
                     keys.push_back (autoparam::send (sd->dest));
                     sends.addItem (1000 + (int) keys.size() - 1, marked (nodeName (sd->dest), keys.back()), true, s.param == keys.back());
                 }
-            for (int sl = 0; slotArr != nullptr && sl < kNumSlots; ++sl)
+            for (int sl = 0; slotArr != nullptr && sl < kChanSlots; ++sl)          // (3.40.0: and the post-fader slot)
             {
                 auto* pr = slotArr[sl].getProcessorUnsafe();
                 if (pr == nullptr) continue;
@@ -1786,7 +3302,7 @@ private:
                     if (++inPage == 25) flush();
                 }
                 flush();
-                if (total > 0) plugins.addSubMenu ("Insert " + juce::String (sl + 1) + ": " + pr->getName(), one);
+                if (total > 0) plugins.addSubMenu ((sl == kPostSlot ? juce::String ("Post-fader: ") : "Insert " + juce::String (sl + 1) + ": ") + pr->getName(), one);
             }
         }
         if (! isExt) m.addSubMenu ("Bus sends", sends, sends.getNumItems() > 0);
@@ -1826,7 +3342,9 @@ private:
         });
     }
 
-    int xOf (double seconds) const { return kNameW + (int) (seconds * pixelsPerSecond); }
+public:
+    int xOf (double seconds) const { return kNameW + (int) (seconds * pixelsPerSecond); }       // (3.42.0: public - the versions strip above shares the timeline's scale)
+private:
     markerui::Controller markers { *this, kNameW,
         [this] () -> std::vector<Marker>* { auto* d = edit(); return d != nullptr ? &d->markers : nullptr; },
         [this] (int x) { return juce::jmax (0.0, (double) (x - kNameW) / pixelsPerSecond); },
@@ -1855,7 +3373,7 @@ private:
     /** The fade handle under p: top lane, within 12 px of the outer ends (start of the first piece, end of the last piece, both ends of an overdub). */
     bool fadeHandleAt (EditDef& ed, juce::Point<int> p, double rate, EditRegion*& hit, bool& isIn)
     {
-        if (p.y < kRulerH || p.y >= kRulerH + kLaneH) return false;
+        if (p.y < rulerH || p.y >= rulerH + kLaneH) return false;
         auto test = [&] (EditRegion& r, bool in, bool out) -> bool
         {
             const int x0 = xOf ((double) r.startSample / rate), wpx = juce::jmax (3, (int) ((double) r.length() / rate * pixelsPerSecond));
@@ -1881,7 +3399,7 @@ private:
         for (auto it = ed.overdubs.rbegin(); it != ed.overdubs.rend(); ++it)
         {
             const int x0 = xOf ((double) it->startSample / rate), wpx = juce::jmax (3, (int) ((double) it->length() / rate * pixelsPerSecond));
-            if (p.y >= kRulerH + 14 && p.y < kRulerH + kLaneH - 4) { if (p.x >= x0 && p.x < x0 + wpx) return &*it; continue; }     // its little lane at the top
+            if (p.y >= rulerH + 14 && p.y < rulerH + kLaneH - 4) { if (p.x >= x0 && p.x < x0 + wpx) return &*it; continue; }     // its little lane at the top
             if (! juce::isPositiveAndBelow (row, (int) rowTracks().size())) continue;
             bool has = false; for (auto& f : it->files) if (f.trackId == rowTracks()[(size_t) row].id) has = true;
             if (has && overdubBand (top + row * rowH, x0, wpx).contains (p)) return &*it;
@@ -1889,32 +3407,360 @@ private:
         return nullptr;
     }
 
-    /** 3.18.5: the volume change whose teal line (or shaded glide) is under 'p', if any: the piece it is in, where, and its group. Changes Fermata
-        keeps up to date itself ("normalise volume over next take") and the level a piece starts with (its small mark on the lane) are left out. */
-    struct GainHit { juce::Uuid regionId; juce::int64 at = 0; juce::String group; };
-    std::optional<GainHit> gainMarkAt (EditDef& ed, juce::Point<int> p, double rate)
+    /** 3.45.0: a crossfade's mix (XfadeWaveCache::Mix) drawn in 'area' as the other waveforms are (one band per channel, the window's waveform size and
+        shape, WaveColour from whichever piece is louder at that moment): a min / max bar for every pixel column, or, zoomed in past a pixel per sample,
+        the sample curve itself. */
+    void drawXfadeMix (juce::Graphics& g, juce::Rectangle<int> area, const XfadeWaveCache::Mix& m, double rate, const WaveColorData* wcA, const WaveColorData* wcB,
+                       const XfadeWaveCache::Side& a, const XfadeWaveCache::Side& b)
     {
-        if (p.x <= kNameW || p.y < bandH()) return std::nullopt;
-        std::optional<GainHit> best; int bestDist = 1 << 30;
+        const auto clipR = g.getClipBounds().getIntersection (area);
+        if (clipR.getWidth() < 1 || area.getHeight() < 3) return;
+        const int nCh = juce::jmax (1, m.channels);
+        const int band = juce::jmax (1, area.getHeight() / nCh);
+        const float vz = app.waveZoom, shape = app.waveShape();
+        auto tOf = [&] (int x) { return (double) (x - kNameW) / pixelsPerSecond * rate; };          // timeline samples at pixel x
+        std::vector<juce::Colour> cols;
+        if (wcA != nullptr || wcB != nullptr)
+            for (int x = clipR.getX(); x < clipR.getRight(); ++x)
+            {
+                const double t0 = tOf (x), t1 = tOf (x + 1);
+                const auto tm = (juce::int64) ((t0 + t1) * 0.5);
+                const bool useA = a.fades.gainAt (tm) >= b.fades.gainAt (tm);
+                const auto* wc = useA ? wcA : wcB; const auto off = (double) (useA ? a.offset : b.offset);
+                cols.push_back (wc != nullptr ? wc->colourFor ((t0 + off) / rate, (t1 + off) / rate) : currentWaveColour());
+            }
+        const bool curve = m.spp == 1 && pixelsPerSecond > rate;                        // more than a pixel per sample
+        for (int c = 0; c < nCh; ++c)
+        {
+            const float centre = (float) area.getY() + (float) band * ((float) c + 0.5f), half = (float) band * 0.5f * vz;
+            const float lo = (float) area.getY() + (float) band * (float) c, hi = lo + (float) band;
+            auto yOf = [&] (float v) { return juce::jlimit (lo, hi, centre - waveshape::apply (v, shape) * half); };
+            if (! curve)
+            {
+                std::vector<float> tops, bots;
+                for (int x = clipR.getX(); x < clipR.getRight(); ++x)
+                {
+                    float mn = 0.0f, mx = 0.0f;
+                    if (! m.minMax (c, tOf (x), tOf (x + 1), mn, mx)) mn = mx = 0.0f;
+                    tops.push_back (yOf (mx)); bots.push_back (yOf (mn));
+                }
+                fillEnvelope (g, (float) clipR.getX(), tops, bots, cols.size() == tops.size() ? &cols : nullptr, (float) band);
+            }
+            else
+            {
+                const juce::int64 s0 = juce::jmax (m.z0, (juce::int64) std::floor (tOf (clipR.getX())) - 1), s1 = juce::jmin (m.z1 - 1, (juce::int64) std::ceil (tOf (clipR.getRight())) + 1);
+                juce::Path p; bool started = false;
+                for (juce::int64 sIdx = s0; sIdx <= s1; ++sIdx)
+                {
+                    const float x = (float) kNameW + (float) ((double) sIdx / rate * pixelsPerSecond), y = yOf ((float) m.mn[(size_t) c][(size_t) (sIdx - m.z0)] / 32767.0f);
+                    if (! started) { p.startNewSubPath (x, y); started = true; } else p.lineTo (x, y);
+                }
+                g.strokePath (p, juce::PathStrokeType (1.2f));
+            }
+        }
+    }
+    /** 3.49.0 (asked for on 10 November 2026: "it is unclear what I have done"): the level every track really plays at, as a line through its row,
+        in every piece that has a level of its own - whatever made it: a volume change, the level the Trim window gave the piece, the glide back of
+        "normalise volume over next take", a level carried into a piece when it was split or replaced. The middle of the row is 0 dB; 12 dB reaches
+        the row's edge (more than that stays at the edge: the figure says how much). Where the level settles on a new value the figure is written
+        ("+4.0 dB", "0 dB"): at the start of a piece only when it is not the level the piece before ended at - so a level carried over a join is
+        one unbroken line with no new figure, and one that is not carried says so. A level every track of the piece has alike (the Trim window's)
+        is written once, on the top row, "all tracks". The boxes and triangles of the changes themselves are drawn over this, as before. */
+    void paintLevelLines (juce::Graphics& g, const EditDef& ed, const std::vector<TrackDef>& tracks, double rate, juce::Rectangle<int> clip) const
+    {
+        if (rowH < 18 || tracks.empty()) return;
+        const int top = bandH();
+        const auto bright = juce::Colour (0xff5fe8dc);
+        const juce::Font font (juce::FontOptions (10.5f, juce::Font::bold));
+        auto rowOf = [&] (const juce::Uuid& id) { for (size_t i = 0; i < tracks.size(); ++i) if (tracks[i].id == id) return (int) i; return -1; };
+        const float reach = (float) rowH * 0.5f - 4.0f;
+        auto yOf = [&] (int row, float db) { return (float) (top + row * rowH) + (float) rowH * 0.5f - (db <= -99.0f ? -1.0f : juce::jlimit (-1.0f, 1.0f, db / 12.0f)) * reach; };
+        std::vector<int> labelRight (tracks.size(), std::numeric_limits<int>::min());      // where the last figure of each row ends (no figure is written over another)
+        struct Label { int row = 0, x = 0; float y = 0.0f, db = 0.0f; };
+        // 3.50.0: what plays is the piece's own level times the edit's volume areas over it (segmentsForEdit): that is what is drawn
+        auto played = [&] (const EditRegion& r, size_t f, juce::int64 rel)
+        {
+            const float lin = r.levelAt (f, rel) * (ed.areas.empty() ? 1.0f : ed.areaGainAt (r.files[f].trackId, r.startSample + rel));
+            return juce::jmax (-100.0f, juce::Decibels::gainToDecibels (lin, -100.0f));
+        };
+        auto pieces = [&] (const std::vector<EditRegion>& list, bool inARow)
+        {
+            std::vector<float> endOfLast (tracks.size(), 0.0f);                              // the level each row had at the end of the piece before (pieces in a row only)
+            for (auto& r : list)
+            {
+                const int x0 = xOf ((double) r.startSample / rate), x1 = xOf ((double) r.endSample() / rate);
+                const bool seen = x1 >= clip.getX() - 160 && x0 <= clip.getRight() + 8;
+                const juce::int64 len = r.length();
+                std::vector<juce::int64> at { 0, len };                                      // where the level can turn: each change's start and the end of its glide,
+                for (auto& gc : r.gains)                                                     // and where an area's fades begin and end
+                {
+                    const auto rl = (juce::int64) std::llround (gc.ramp * rate);
+                    if (gc.at > 0 && rl == 0) at.push_back (gc.at - 1);                     // (a change with no glide is a step)
+                    at.push_back (gc.at); at.push_back (gc.at + rl);
+                }
+                bool underArea = false;
+                for (auto& a : ed.areas)
+                    if (a.to > r.startSample && a.from < r.endSample())
+                    {
+                        juce::int64 fin = 0, fout = 0; a.fades (rate, fin, fout);
+                        for (juce::int64 t : { a.from - 1, a.from, a.from + fin, a.to - fout, a.to - 1, a.to }) at.push_back (t - r.startSample);
+                        underArea = true;
+                    }
+                for (auto& a : at) a = juce::jlimit ((juce::int64) 0, len, a);
+                std::sort (at.begin(), at.end()); at.erase (std::unique (at.begin(), at.end()), at.end());
+                std::vector<Label> labels; int rowsHere = 0;
+                for (size_t f = 0; f < r.files.size(); ++f)
+                {
+                    const int row = rowOf (r.files[f].trackId);
+                    if (row < 0) continue;
+                    ++rowsHere;
+                    if (r.gains.empty() && ! underArea)                                      // (nothing of its own and nothing over it: 0 dB all the way)
+                    {
+                        if (seen && inARow && std::abs (endOfLast[(size_t) row]) >= 0.05f) labels.push_back ({ row, x0, yOf (row, 0.0f), 0.0f });
+                        if (inARow) endOfLast[(size_t) row] = 0.0f;
+                        continue;
+                    }
+                    const float startDb = played (r, f, 0), endDb = played (r, f, len);
+                    if (seen)
+                    {
+                        if (std::abs (startDb - (inARow ? endOfLast[(size_t) row] : 0.0f)) >= 0.05f) labels.push_back ({ row, x0, yOf (row, startDb), startDb });
+                        std::vector<float> db (at.size()); bool any = false;
+                        for (size_t i = 0; i < at.size(); ++i) { db[i] = played (r, f, at[i]); any = any || std::abs (db[i]) >= 0.05f; }
+                        if (any)
+                        {
+                            juce::Path line;
+                            for (size_t i = 0; i < at.size(); ++i)
+                            {
+                                const float x = (float) xOf ((double) (r.startSample + at[i]) / rate), y = yOf (row, db[i]);
+                                if (i == 0) line.startNewSubPath (x, y); else line.lineTo (x, y);
+                            }
+                            g.setColour (juce::Colours::black.withAlpha (0.55f)); g.strokePath (line, juce::PathStrokeType (3.4f));
+                            g.setColour (bright); g.strokePath (line, juce::PathStrokeType (1.5f));
+                            for (size_t i = 1; i < at.size(); ++i)                          // where the level settles on a new value: it has just moved, and now holds
+                            {
+                                if (std::abs (db[i] - db[i - 1]) < 0.05f) continue;
+                                size_t j = i + 1;                                           // (the next turn that is not the other half of a step: a pair of points a sample apart)
+                                while (j < at.size() && at[j] - at[i] <= 2) ++j;
+                                if (j == at.size() || std::abs (db[j] - db[i]) < 0.05f)
+                                    labels.push_back ({ row, xOf ((double) (r.startSample + at[i]) / rate), yOf (row, db[i]), db[i] });
+                            }
+                        }
+                    }
+                    if (inARow) endOfLast[(size_t) row] = endDb;
+                }
+                if (! seen || labels.empty() || x1 - x0 < 24) continue;
+                std::stable_sort (labels.begin(), labels.end(), [] (const Label& a, const Label& b) { return a.x != b.x ? a.x < b.x : a.row < b.row; });
+                for (size_t i = 0; i < labels.size();)
+                {
+                    size_t j = i; bool alike = true;                                        // the figures at one place: the same on every row of the piece?
+                    while (j < labels.size() && labels[j].x == labels[i].x) { alike = alike && std::abs (labels[j].db - labels[i].db) < 0.05f; ++j; }
+                    const bool once = alike && rowsHere >= 2 && (int) (j - i) == rowsHere;
+                    for (size_t k = i; k < (once ? i + 1 : j); ++k)
+                    {
+                        const auto& L = labels[k];
+                        const juce::String text = (L.db <= -99.0f ? juce::String ("off") : std::abs (L.db) < 0.05f ? juce::String ("0 dB") : (L.db > 0.0f ? "+" : "") + juce::String (L.db, 1) + " dB")
+                                                  + (once ? ", all tracks" : "");
+                        const int w = juce::GlyphArrangement::getStringWidthInt (font, text) + 8, rowTop = top + L.row * rowH;
+                        auto box = juce::Rectangle<int> (L.x + 4, (int) L.y - 16, w, 13);
+                        if (box.getY() < rowTop + 1) box.setY ((int) L.y + 3);
+                        if (box.getX() < labelRight[(size_t) L.row] + 3) continue;
+                        labelRight[(size_t) L.row] = box.getRight();
+                        g.setColour (juce::Colours::black.withAlpha (0.62f)); g.fillRoundedRectangle (box.toFloat(), 3.0f);
+                        g.setColour (bright); g.setFont (font); g.drawText (text, box, juce::Justification::centred, false);
+                    }
+                    i = j;
+                }
+            }
+        };
+        pieces (ed.regions, true);
+        pieces (ed.overdubs, false);
+    }
+    /** 3.18.5: a volume change, as the double-click and the right-click menu open it: the piece it is in, where, and its group. */
+    struct GainHit { juce::Uuid regionId; juce::int64 at = 0; juce::String group; juce::Uuid areaId = juce::Uuid::null(); };     // (3.50.0: areaId - a volume area of the edit; the rest: a change from before, in a piece)
+    /** 3.45.0: one volume change as it is drawn - a lone change, or every point of a "between the 1/2 marks" change (its group, across pieces): where it
+        starts (x0) and ends (x1: a lone change - the next change in its piece that moves one of the same tracks, or the piece's end; a group - the end of
+        its glide back), the boxes round the rows of the tracks it moves (a run of neighbouring rows is one box: tracks 2, 3 and 7 are two boxes), and
+        its points (a triangle where it starts and where its glide back starts; a piece the area only carries on into has no triangle). Changes Fermata
+        keeps up to date itself ("normalise volume over next take") and the level a piece starts with are left out. */
+    struct GainUnit
+    {
+        struct Point { int x = 0, glide = 0; bool triangle = true; };
+        GainHit hit; int x0 = 0, x1 = 0;
+        std::vector<Point> points; std::vector<juce::Rectangle<int>> boxes;
+    };
+    /** 3.51.0 (asked for on 10 November 2026: "that whole section on the orange track should be encircled"): a volume change made before 3.50.0 was
+        written into the pieces, and was drawn piece by piece - a box to the end of the piece it began in, nothing round the next pieces that
+        carried it on, and another mark where a later change brought the level back. It is now DRAWN as the area it amounts to - the same
+        reading the box makes when the change is opened (volumeareas::takeOutLoneChange, tried on a copy: nothing in the edit changes): one
+        box from where the raise begins, through every piece that carries it, to the end of the glide that takes it back, round the tracks it
+        raises. A later change that only brings it back is that box's fade out, and is not drawn on its own.
+        Worked out again only when the edit has changed. */
+    struct OldChanges
+    {
+        using Key = std::pair<juce::Uuid, juce::int64>;                     // the piece, and where in it
+        std::map<Key, VolumeArea> areas;                                    // an old change -> the area it amounts to
+        std::set<Key> partOfAnother;                                        // a later change that is another one's way back
+    };
+    mutable OldChanges oldChanges; mutable juce::uint64 oldChangesHash = 0; mutable bool oldChangesKnown = false;
+    const OldChanges& oldChangesAsAreas (const EditDef& ed) const
+    {
+        const auto h = Project::undoHash (ed);
+        if (oldChangesKnown && h == oldChangesHash) return oldChanges;
+        oldChangesKnown = true; oldChangesHash = h; oldChanges = {};
+        auto lone = [] (const GainChange& g) { return ! g.autoNorm && g.group.isEmpty() && ! (g.at == 0 && g.ramp == 0.0); };
+        bool any = false; for (auto& r : ed.regions) for (auto& g : r.gains) any = any || lone (g);
+        if (! any) return oldChanges;
+        for (size_t ri = 0; ri < ed.regions.size(); ++ri)
+            for (auto& g : ed.regions[ri].gains)
+            {
+                if (! lone (g)) continue;
+                const OldChanges::Key k { ed.regions[ri].id, g.at };
+                if (oldChanges.partOfAnother.count (k) != 0) continue;
+                EditDef probe = ed; probe.versions.clear();
+                VolumeArea a;
+                if (! volumeareas::takeOutLoneChange (probe, k.first, k.second, a) || a.isEmpty() || probe.regions.size() != ed.regions.size()) continue;
+                oldChanges.areas[k] = a;
+                for (size_t rj = ri; rj < ed.regions.size(); ++rj)                // what it took with it: the later changes that are in the pieces no more
+                    for (auto& g2 : ed.regions[rj].gains)
+                    {
+                        if (! lone (g2) || (rj == ri && g2.at <= g.at)) continue;
+                        bool still = false; for (auto& c : probe.regions[rj].gains) still = still || (c.at == g2.at && ! c.autoNorm && c.group.isEmpty());
+                        if (! still) oldChanges.partOfAnother.insert ({ ed.regions[rj].id, g2.at });
+                    }
+            }
+        return oldChanges;
+    }
+    std::vector<GainUnit> gainUnits (const EditDef& ed, const std::vector<TrackDef>& tracks, double rate) const
+    {
+        std::vector<GainUnit> out;
+        const auto& old = oldChangesAsAreas (ed);
+        const int top = bandH();
+        auto rowOf = [&] (const juce::Uuid& id) { for (size_t i = 0; i < tracks.size(); ++i) if (tracks[i].id == id) return (int) i; return -1; };
+        // the rows whose level the change at index i of piece r really moves (0.05 dB or more), from the level just before it
+        auto movedRows = [&] (const EditRegion& r, size_t i, std::set<int>& rows)
+        {
+            const auto& gc = r.gains[i];
+            for (size_t f = 0; f < r.files.size() && f < gc.db.size(); ++f)
+            {
+                const float before = juce::Decibels::gainToDecibels (r.levelAfter (f, i, gc.at), -100.0f), after = juce::jmax (-100.0f, gc.db[f]);
+                if (std::abs (after - before) >= 0.05f) if (const int row = rowOf (r.files[f].trackId); row >= 0) rows.insert (row);
+            }
+        };
+        auto boxesFor = [&] (const std::set<int>& rows, int x0, int x1)
+        {
+            std::vector<juce::Rectangle<int>> b;
+            for (auto it = rows.begin(); it != rows.end();)
+            {
+                const int r0 = *it; int r1 = r0;
+                for (++it; it != rows.end() && *it == r1 + 1; ++it) r1 = *it;
+                b.push_back ({ x0, top + r0 * rowH + 2, juce::jmax (3, x1 - x0), (r1 - r0 + 1) * rowH - 4 });
+            }
+            return b;
+        };
+        std::map<juce::String, size_t> groups;                                          // group -> its unit in 'out'
+        std::map<juce::String, std::set<int>> groupRows;
+        std::map<juce::String, bool> groupHasEnd; std::map<juce::String, int> groupPieceEnd;
+        auto areaUnit = [&] (const VolumeArea& a, GainHit hit)                          // a box round the tracks an area is on, from its start to its end (its fades
+        {                                                                                 // shaded), a triangle where it starts and where its fade out begins
+            GainUnit u; u.hit = hit;
+            u.x0 = xOf ((double) a.from / rate); u.x1 = juce::jmax (u.x0 + 3, xOf ((double) a.to / rate));
+            juce::int64 fin = 0, fout = 0; a.fades (rate, fin, fout);
+            const int inPx = (int) ((double) fin / rate * pixelsPerSecond), outPx = (int) ((double) fout / rate * pixelsPerSecond);
+            u.points.push_back ({ u.x0, inPx, true });
+            u.points.push_back ({ u.x1 - outPx, outPx, true });
+            std::set<int> rows;
+            for (auto& d : a.db) if (a.touches (d.first)) if (const int row = rowOf (d.first); row >= 0) rows.insert (row);
+            u.boxes = boxesFor (rows, u.x0, u.x1);
+            return u;
+        };
         auto look = [&] (const EditRegion& r)
         {
-            for (auto& gc : r.gains)
+            for (size_t i = 0; i < r.gains.size(); ++i)
             {
-                if (gc.autoNorm || (gc.at == 0 && gc.ramp == 0.0)) continue;
+                const auto& gc = r.gains[i];
+                if (gc.autoNorm || (gc.group.isEmpty() && gc.at == 0 && gc.ramp == 0.0)) continue;
+                if (gc.group.isEmpty())                                                   // 3.51.0: a change from before 3.50.0 is drawn as the area it amounts to
+                {
+                    const OldChanges::Key k { r.id, gc.at };
+                    if (old.partOfAnother.count (k) != 0) continue;                     // (another one's way back: that one's fade out)
+                    if (const auto it = old.areas.find (k); it != old.areas.end()) { out.push_back (areaUnit (it->second, { r.id, gc.at, {} })); continue; }
+                }
                 const int x = xOf ((double) (r.startSample + gc.at) / rate), gw = juce::jmax (0, (int) (gc.ramp * pixelsPerSecond));
-                if (p.x < x - 4 || p.x > x + gw + 4) continue;
-                const int d = p.x < x ? x - p.x : (p.x > x + gw ? p.x - x - gw : 0);
-                if (d < bestDist) { bestDist = d; best = GainHit { r.id, gc.at, gc.group }; }
+                if (gc.group.isNotEmpty())
+                {
+                    auto [it, fresh] = groups.emplace (gc.group, out.size());
+                    if (fresh) { GainUnit u; u.hit = { r.id, gc.at, gc.group }; u.x0 = x; u.x1 = x + gw; out.push_back (u); }
+                    auto& u = out[it->second];
+                    u.points.push_back ({ x, gw, gc.role != 2 });
+                    u.x0 = juce::jmin (u.x0, x); u.x1 = juce::jmax (u.x1, x + juce::jmax (gw, 1));
+                    if (gc.role == 3) groupHasEnd[gc.group] = true;
+                    else movedRows (r, i, groupRows[gc.group]);
+                    groupPieceEnd[gc.group] = juce::jmax (groupPieceEnd[gc.group], xOf ((double) r.endSample() / rate));     // (no glide back: it lasts to the end of the last piece it is in)
+                    continue;
+                }
+                GainUnit u; u.hit = { r.id, gc.at, {} }; u.x0 = x; u.points.push_back ({ x, gw, true });
+                std::set<int> rows; movedRows (r, i, rows);
+                // it lasts until a later change in the piece moves one of the same tracks (or the piece ends)
+                juce::int64 until = r.endSample();
+                for (size_t j = i + 1; j < r.gains.size(); ++j)
+                {
+                    if (r.gains[j].autoNorm) continue;
+                    std::set<int> later; movedRows (r, j, later);
+                    bool shared = false; for (int row : later) shared = shared || rows.count (row) > 0;
+                    if (shared || rows.empty()) { until = r.startSample + r.gains[j].at; break; }
+                }
+                u.x1 = juce::jmax (x + gw, xOf ((double) until / rate));
+                u.boxes = boxesFor (rows, u.x0, u.x1);
+                out.push_back (u);
             }
         };
         for (auto& r : ed.regions) look (r);
         for (auto& r : ed.overdubs) look (r);
+        for (auto& [grp, idx] : groups)
+        {
+            if (! groupHasEnd[grp]) out[idx].x1 = juce::jmax (out[idx].x1, groupPieceEnd[grp]);
+            out[idx].boxes = boxesFor (groupRows[grp], out[idx].x0, out[idx].x1);
+        }
+        for (auto& a : ed.areas) { GainHit hit; hit.areaId = a.id; out.push_back (areaUnit (a, hit)); }      // 3.50.0: the volume areas
+        return out;
+    }
+    /** 3.18.5 (3.45.0: the triangle, or the edge of the box round the tracks it moves): the volume change under 'p', if any. */
+    std::optional<GainHit> gainMarkAt (EditDef& ed, juce::Point<int> p, double rate)
+    {
+        if (p.x <= kNameW || p.y < bandH()) return std::nullopt;
+        const int top = bandH();
+        std::optional<GainHit> best; int bestDist = 1 << 30;
+        for (auto& u : gainUnits (ed, rowTracks(), rate))
+        {
+            for (auto& pt : u.points)                                                   // the triangle at the top of the rows
+                if (pt.triangle && p.y >= top && p.y <= top + 13 && std::abs (p.x - pt.x) <= 8 && std::abs (p.x - pt.x) < bestDist) { bestDist = std::abs (p.x - pt.x); best = u.hit; }
+            for (auto& b : u.boxes)                                                     // the box: its left and right edges, and the glides inside it
+            {
+                if (p.y < b.getY() || p.y > b.getBottom()) continue;
+                auto closeTo = [&] (int a, int w) { const int d = p.x < a ? a - p.x : (p.x > a + w ? p.x - a - w : 0); if (d <= 4 && d < bestDist) { bestDist = d; best = u.hit; } };     // (3.45.1: not "near", a Windows macro)
+                closeTo (b.getX(), 0); closeTo (b.getRight(), 0);
+                for (auto& pt : u.points) closeTo (pt.x, pt.glide);
+            }
+            if (u.boxes.empty() && std::abs (p.x - u.x0) <= 4 && std::abs (p.x - u.x0) < bestDist) { bestDist = std::abs (p.x - u.x0); best = u.hit; }
+        }
+        return best;
+    }
+    /** 3.49.0: the triangle of a volume change under 'p' (not the edges of its box): one click on it opens the change. */
+    std::optional<GainHit> gainTriangleAt (EditDef& ed, juce::Point<int> p, double rate)
+    {
+        const int top = bandH();
+        if (p.x <= kNameW || p.y < top || p.y > top + 13) return std::nullopt;
+        std::optional<GainHit> best; int bestDist = 1 << 30;
+        for (auto& u : gainUnits (ed, rowTracks(), rate))
+            for (auto& pt : u.points)
+                if (pt.triangle && std::abs (p.x - pt.x) <= 8 && std::abs (p.x - pt.x) < bestDist) { bestDist = std::abs (p.x - pt.x); best = u.hit; }
         return best;
     }
     void openGainChange (const GainHit& h)
     {
-        if (h.group.isNotEmpty()) showRangeVolumeChange (app, editId, h.group);      // a "between the 1/2 marks" change: amounts and both fades
-        else showVolumeChange (app, editId, h.regionId, h.at);                         // a change on its own: its faders and fade, as before
+        if (! h.areaId.isNull()) { showVolumeArea (app, editId, h.areaId); return; }  // 3.50.0: a volume area: the one box - amounts, start, end, both fades
+        if (showOldChangeAsArea (app, editId, h.regionId, h.at, h.group)) return;      // a change from before 3.50.0: read as the area it amounts to (kept as one with Done)
+        if (h.group.isEmpty()) showVolumeChange (app, editId, h.regionId, h.at);       // one that cannot be an area (a piece of the overdub layer): the piece's little mixer, as before
     }
 
     /** Right-click on a piece: volume changes (and deleting an overdub), and the other versions of the marked part (3.5.0). */
@@ -1929,8 +3775,11 @@ private:
         const bool isOver = ed.isOverdub (rid), hasGains = ! piece->gains.empty();
         juce::PopupMenu m;
         m.addSectionHeader (piece->takeName + (isOver ? "  (overdub)" : ""));
+        const int snipK = isOver ? -1 : snipNear (ed, e.getPosition(), rate);         // 3.35.0: on a snip's crossfade: glue it back together
+        const juce::Uuid snipB = snipK > 0 ? ed.regions[(size_t) snipK].id : juce::Uuid::null();
+        if (snipK > 0) { m.addItem (50, "Remove snip (glue it back together)"); m.addSeparator(); }
         const auto hit = gainMarkAt (ed, e.getPosition(), rate);                     // 3.18.5: on a volume change's line: change it again
-        if (hit) { m.addItem (10, "Change this volume change..."); m.addSeparator(); }
+        if (hit) { m.addItem (10, "Change this volume adjustment..."); m.addSeparator(); }
         // the area between marks 1 and 2 for all tracks or the ones chosen with Ctrl + Alt + drag
         juce::int64 rangeFrom = 0, rangeTo = 0;
         if (ed.fixIn >= 0 && ed.fixOut > ed.fixIn) { rangeFrom = (juce::int64) std::llround (ed.fixIn * rate); rangeTo = (juce::int64) std::llround (ed.fixOut * rate); }
@@ -1943,6 +3792,24 @@ private:
         m.addSeparator();
         m.addItem (9, "Find other versions of the part between the 1/2 marks...", haveRange && rangeFrom >= piece->startSample && rangeTo <= piece->endSample());
         if (isOver) { m.addSeparator(); m.addItem (4, "Delete this overdub"); }
+        {   // 3.76.0: an fx clip - a piece whose audio an offline change swapped in (ReTouch, Noise mode, a pitch correction, a gain box of the Mastering
+            // window, audio back from RX or another program, a re-linked export): back to the recording itself. Offered when at least one of its tracks
+            // remembers what it played (RegionFile::before), or - a clip from before 3.76.0 - the take still tells (Project::originalFileOf).
+            int can = 0;
+            for (auto& f : piece->files)
+            {
+                RegionFile::Before o;
+                if (! f.before.empty() || (app.project.originalFileOf (ed, *piece, f, o) && (o.file != f.file || o.fileStart != f.fileStart))) ++can;
+            }
+            const bool looksFx = can > 0 || piece->fixIn || piece->fixOut || piece->takeName.contains (" (");
+            if (looksFx && ! piece->waiting.active())
+            {
+                const auto word = piece->takeName.contains (" (") ? piece->takeName.fromLastOccurrenceOf (" (", false, false).upToLastOccurrenceOf (")", false, false) : juce::String();
+                m.addSeparator();
+                m.addItem (13, can > 0 ? "Revert to the original audio" + (word.isNotEmpty() ? "  (takes \"" + word + "\" off this clip)" : juce::String())
+                                       : juce::String ("Revert to the original audio  (not known for this clip: its take has gone)"), can > 0);
+            }
+        }
         std::vector<juce::File> redrawFiles;                                          // the file of the track that was clicked (else every file of the piece)
         {
             const int row = e.y >= bandH() ? (e.y - bandH()) / juce::jmax (1, rowH) : -1;
@@ -1973,8 +3840,15 @@ private:
         auto* appPtr = &app;
         juce::Component::SafePointer<juce::Component> self (this);
         juce::Component::SafePointer<EditTimeline> me (this);
-        m.showMenuAsync (juce::PopupMenu::Options(), [appPtr, eid, rid, rel, self, rangeFrom, rangeTo, redrawFiles, hit, me] (int r)
+        m.showMenuAsync (juce::PopupMenu::Options(), [appPtr, eid, rid, rel, self, rangeFrom, rangeTo, redrawFiles, hit, me, snipB, isOver] (int r)
         {
+            if (r == 50)
+            {
+                if (me == nullptr) return;
+                auto* e2 = me->edit(); const int k2 = e2 != nullptr ? e2->indexOf (snipB) : -1;
+                if (k2 >= 1 && e2->isSnipJoin (k2) && me->onGlue) me->onGlue (k2);
+                return;
+            }
             if (r == 10) { if (hit && me != nullptr) me->openGainChange (*hit); return; }
             if (r == 8) { appPtr->redrawWaveforms (redrawFiles); return; }
             if (r == 9) { if (appPtr->showVersions) appPtr->showVersions (eid, self.getComponent()); return; }
@@ -1983,13 +3857,30 @@ private:
             auto* ed2 = appPtr->project.findEdit (eid);
             auto* p2 = ed2 ? ed2->findAny (rid) : nullptr;
             if (p2 == nullptr) return;
-            if (r == 1) showVolumeChange (*appPtr, eid, rid, rel);
+            if (r == 1)
+            {
+                // 3.50.0: a volume area of the edit, from here to the end of this piece - its end, and both fades, can be changed in the box (it used to be
+                // a level written into the piece, which stopped at the join whatever was wanted). A piece of the overdub layer keeps its own little
+                // mixer: an area is of the timeline, and would change what lies under the overdub too.
+                if (isOver) showVolumeChange (*appPtr, eid, rid, rel);
+                else showNewVolumeArea (*appPtr, eid, p2->startSample + rel, p2->endSample(), false);
+            }
             else if (r == 2) showVolumeChange (*appPtr, eid, rid, 0);
             else if (r == 3) { p2->gains.clear(); p2->normaliseIn = false; appPtr->project.changed(); }
-            else if (r == 7) showRangeVolumeChange (*appPtr, eid, rangeFrom, rangeTo);
+            else if (r == 7) showNewVolumeArea (*appPtr, eid, rangeFrom, rangeTo, true);
             else if (r == 5) fixtools::relinkEdit (*appPtr, eid, rid, self.getComponent());
             else if (r == 6) { p2->waiting = WaitingPiece(); appPtr->project.changed(); }
             else if (r == 4) { if (appPtr->isPlaying()) appPtr->stopPlayback(); ed2->removeOverdub (rid); appPtr->project.changed(); }
+            else if (r == 13)                                                         // 3.76.0: Revert to the original audio
+            {
+                const auto name = p2->takeName; const int tracks = (int) p2->files.size();
+                auto lookup = [appPtr, ed2] (const EditRegion& rg, const RegionFile& f, RegionFile::Before& o) { return appPtr->project.originalFileOf (*ed2, rg, f, o); };
+                const int n = ed2->revertToOriginal (rid, lookup);                    // (p2 may be gone after this: the clip heals into its neighbours)
+                if (n == 0) { appPtr->setNotice ("Revert to the original audio: nothing was changed - the original of \"" + name + "\" is not known."); return; }
+                appPtr->project.changed();
+                appPtr->setNotice ("\"" + name + "\" plays the original recording again" + (n < tracks ? " on " + juce::String (n) + " of its " + juce::String (tracks) + " tracks" : juce::String())
+                                   + ". The fix's own files are still on the disk: Ctrl + Z brings it back.");
+            }
         });
     }
 
@@ -2022,25 +3913,56 @@ private:
     void changeListenerCallback (juce::ChangeBroadcaster* source) override
     {
         if (source != &app.project) { thumbsChanged = true; return; }      // a waveform was read a bit further: shown at the next tick (see timerCallback)
+        tuneTakeOfFileKnown = false;                                       // (3.67.0: the takes' files may have changed - see tuningSegs)
         BusyLabel busyLabel ("updating the edit window after a change");
-        if (hitch.active) ++hitch.fullRedraws;
         saver.saveFinished (thumbs, wavesFolder()); updateSize(); repaint();
     }
     void timerCallback() override
     {
-        if (const int held = modhint::heldFor (*this); held != shownMods)      // the corner box: what the keys being held do here
+        // 3.52.0: held behind a process window that is playing (HeldPicture.h) - nothing here asks for a redraw, turns the page or moves the
+        // meters until the play is over; then the window is drawn once, as it is by then
+        held.notePlaying (app.isPlaying());
+        if (held.frozen (app.isPlaying())) return;
+        if (held.stale) { held.stale = false; repaint(); }
+        else if (held.wanted (viewport.getViewArea(), app.isPlaying())) repaint();      // (the picture to hold, made while nothing plays)
+        if (const int keysHeld = modhint::heldFor (*this); keysHeld != shownMods)      // the corner box: what the keys being held do here
         {
-            shownMods = held;
+            shownMods = keysHeld;
             repaint (viewport.getViewPositionX(), viewport.getViewPositionY(), kNameW, bandH());
         }
+        if (tuneH() != shownTuneH) { shownTuneH = tuneH(); updateSize(); repaint(); }       // 3.63.0: the tuning lane shown or hidden
+        if (videoH() != shownVideoH) { shownVideoH = videoH(); updateSize(); repaint(); }   // 3.68.0: the video lane shown or hidden
+        if (videoH() > 0)
+        {
+            if (const int sg = video::stills (app).generation.load(); sg != shownStillsGen) { shownStillsGen = sg; repaint (viewport.getViewArea().withHeight (bandH())); }
+            if (++missingTicks >= 60)                                         // (about every 2 s: which clips' files are there)
+            {
+                missingTicks = 0;
+                bool changed = false;
+                if (auto* ve = edit())
+                    for (auto& v : ve->videos) { const bool m = ! v.file.existsAsFile(); if (videoMissing[v.id] != m) { videoMissing[v.id] = m; changed = true; } }
+                if (changed) repaint (viewport.getViewArea().withHeight (bandH()));
+            }
+        }
+        if (tuneH() > 0)
+        {
+            const int gs = app.tuningStore.generation.load(), gl = app.liveTuning.generation.load();
+            if (gs != shownTuningGen || gl != shownLiveGen || app.tuningSet.mode != shownTuningMode || app.tuningSet.aHz != shownTuningA)
+            {
+                shownTuningGen = gs; shownLiveGen = gl; shownTuningMode = app.tuningSet.mode; shownTuningA = app.tuningSet.aHz;
+                repaint (viewport.getViewArea().withHeight (bandH()));
+            }
+        }
+        if (viewing > 0 && viewCopy != nullptr) if (auto* lv = liveEdit()) viewCopy->playheadSeconds = lv->playheadSeconds;      // (3.54.0: see 'viewing')
         if (auto* ed = edit())                      // the playhead moved by itself (Stop leaves it where playback got to): the cursor follows
             if (std::abs (ed->playheadSeconds - lastHead) > 1.0e-9) { lastHead = ed->playheadSeconds; cursorSeconds = ed->playheadSeconds; repaint(); }
         // Waveforms being read (after an import, or the first time a project is shown) report every little step. Redrawing the whole window for each
         // one kept the program busy; now it is redrawn at most about 6 times a second while they come in.
-        if (thumbsChanged && juce::Time::getMillisecondCounter() - lastThumbRefresh >= 150)
+        // (3.52.0: once a second while a process window is in use - after a fix its new files' waveforms come in over a few seconds, and each
+        //  whole redraw here is time the process window cannot draw in)
+        if (thumbsChanged && juce::Time::getMillisecondCounter() - lastThumbRefresh >= (ProcessWindows::get().inUse() ? 1000u : 150u))
         {
             thumbsChanged = false; lastThumbRefresh = juce::Time::getMillisecondCounter();
-            if (hitch.active) ++hitch.fullRedraws;
             saver.saveFinished (thumbs, wavesFolder()); repaint();
         }
         const bool meterMoving = updateMeterFall();
@@ -2069,76 +3991,13 @@ private:
     {
         double ph = -1.0;
         if (app.isPlaying() && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId) ph = app.playheadSecondsSmooth();
-        noteHitches (ph);
+        if (held.frozen (app.isPlaying())) { shownPhX = kNoLine; return; }      // (3.52.0: held behind a process window - no line moves here)
         const int x = ph >= 0.0 ? xOf (ph) : kNoLine;
         if (x == shownPhX) return;
-        const int h = juce::jmax (1, getHeight() - kRulerH);
-        if (shownPhX != kNoLine) repaint (theme::playheadStrip (shownPhX, kRulerH, h));      // (the whole reach of the line and its glow, or a trail of glow is left behind it)
-        if (x != kNoLine) repaint (theme::playheadStrip (x, kRulerH, h));
+        const int h = juce::jmax (1, getHeight() - rulerH);
+        if (shownPhX != kNoLine) repaint (theme::playheadStrip (shownPhX, rulerH, h));      // (the whole reach of the line and its glow, or a trail of glow is left behind it)
+        if (x != kNoLine) repaint (theme::playheadStrip (x, rulerH, h));
         shownPhX = x;
-    }
-    /** A very light record of how steadily the playhead moved during a play, written as ONE line to fermata-log.txt when the play ends (only the
-        time of each screen refresh and the position it showed are noted; nothing is drawn or measured on the audio side). It tells apart a late
-        screen (the refreshes themselves came late), a clock that stood still or jumped (the position, not the screen), and slow or whole-window
-        redraws, and says where on the timeline each happened, so a stutter can be matched with the place in the music. */
-    struct HitchLog
-    {
-        static constexpr int kKeep = 8;
-        bool active = false; double t0 = 0.0, lastT = 0.0, firstPh = 0.0, lastPh = 0.0; int baseUnderruns = 0, baseReads = 0;
-        int frames = 0, late = 0, stalls = 0, jumps = 0, stallRun = 0, slowPaints = 0, fullRedraws = 0;
-        double worstGap = 0.0, worstGapAt = 0.0, worstPaint = 0.0, worstPaintAt = 0.0;
-        std::vector<double> lateAt, stallAt, jumpAt, paintAt;
-        static void keep (std::vector<double>& v, double at) { if ((int) v.size() < kKeep) v.push_back (at); }
-        void painted (double ms)
-        {
-            if (ms < 12.0) return;
-            ++slowPaints; keep (paintAt, lastPh);
-            if (ms > worstPaint) { worstPaint = ms; worstPaintAt = lastPh; }
-        }
-        static juce::String list (const std::vector<double>& v)
-        {
-            juce::String t; for (double d : v) t << (t.isEmpty() ? "" : ", ") << juce::String (d, 1);
-            return t.isEmpty() ? juce::String() : " (at " + t + " s)";
-        }
-    } hitch;
-    void noteHitches (double ph)
-    {
-        auto& h = hitch;
-        const double now = juce::Time::getMillisecondCounterHiRes();
-        if (ph < 0.0) { if (h.active) endHitchLog(); return; }
-        if (! h.active)
-        {
-            h = HitchLog(); h.active = true; h.t0 = h.lastT = now; h.firstPh = h.lastPh = ph;
-            h.baseUnderruns = app.engine.playbackUnderruns(); h.baseReads = DirectWaveCache::readCounter().load();
-            return;
-        }
-        const double dt = now - h.lastT, dph = (ph - h.lastPh) * 1000.0;                       // both in milliseconds
-        h.lastT = now; ++h.frames;
-        if (dt > 25.0) { ++h.late; HitchLog::keep (h.lateAt, ph); if (dt > h.worstGap) { h.worstGap = dt; h.worstGapAt = ph; } }
-        if (dph < -50.0 || dph > 2000.0) { h.lastPh = ph; h.stallRun = 0; return; }              // a loop went round, or a new play: not a hitch
-        if (dph < 0.25 * dt) { if (++h.stallRun == 2) { ++h.stalls; HitchLog::keep (h.stallAt, ph); } } else h.stallRun = 0;
-        if (dph > 2.5 * dt + 4.0) { ++h.jumps; HitchLog::keep (h.jumpAt, ph); }
-        h.lastPh = ph;
-    }
-    void endHitchLog()
-    {
-        auto& h = hitch;
-        const bool worth = h.frames >= 120;                                                     // (a play of two seconds or more)
-        if (worth)
-        {
-            juce::String line;
-            line << "Edit window playhead: " << juce::String ((juce::Time::getMillisecondCounterHiRes() - h.t0) / 1000.0, 1) << " s played (timeline "
-                 << juce::String (h.firstPh, 1) << " to " << juce::String (h.lastPh, 1) << " s), " << h.frames << " screen refreshes; "
-                 << "refreshes late (over 25 ms): " << h.late << (h.late > 0 ? ", worst " + juce::String (h.worstGap, 0) + " ms at " + juce::String (h.worstGapAt, 1) + " s" : juce::String()) << HitchLog::list (h.lateAt) << "; "
-                 << "playhead stood still: " << h.stalls << HitchLog::list (h.stallAt) << "; "
-                 << "playhead jumped: " << h.jumps << HitchLog::list (h.jumpAt) << "; "
-                 << "redraws over 12 ms: " << h.slowPaints << (h.slowPaints > 0 ? ", worst " + juce::String (h.worstPaint, 0) + " ms at " + juce::String (h.worstPaintAt, 1) + " s" : juce::String()) << HitchLog::list (h.paintAt) << "; "
-                 << "whole-window redraws: " << h.fullRedraws << "; "
-                 << "waveform file reads: " << juce::jmax (0, DirectWaveCache::readCounter().load() - h.baseReads) << "; "
-                 << "playback underruns: " << juce::jmax (0, app.engine.playbackUnderruns() - h.baseUnderruns);
-            juce::Logger::writeToLog (line);
-        }
-        h = HitchLog();
     }
     int shownPhX = kNoLine;
     double lastHead = 0.0;
@@ -2162,8 +4021,10 @@ private:
     juce::AudioFormatManager formatManager;
     WaveThumb::Pool thumbPool;
     DirectWaveCache directWave { formatManager };
+    XfadeWaveCache xfadeWaves;                                                          // 3.45.0: what each crossfade sounds like, track by track
     std::map<juce::String, std::unique_ptr<WaveThumb>> thumbs;
     bool dragging = false; int dragIndex = -1; std::vector<EditRegion> baseRegions;
+    std::optional<editversions::Riders> dragRiders;        // (3.47.0) what lay over the pieces when a drag of pieces began - a slide or a shuffle (see editversions::Riders)
     bool markDrag = false, markActive = false, markAlt = false; double markAnchor = 0.0; int markStartX = 0, markRow0 = 0;     // dragging over audio that is not selected sets marks 1 and 2
     int markLineDrag = 0;                                       // 3.25.0: 1 / 2 while the line of mark 1 / mark 2 is being dragged
     /** 3.25.0: 1 or 2 when p is within 5 px of the line of mark 1 / mark 2 (the nearer one), under the ruler: on the pieces' banners and on the tracks' own rows.
@@ -2171,12 +4032,12 @@ private:
         is a point), and a numbered edit flag, which keeps its own click (select the join, double-click to trim) even when a mark stands on it. */
     int markLineAt (const EditDef& ed, juce::Point<int> p) const
     {
-        if (p.x <= viewport.getViewPositionX() + kNameW + 4 || p.y < kRulerH || inGuideLane (p.y)) return 0;      // (+ 4: the name column's edge is dragged to widen it)
+        if (p.x <= viewport.getViewPositionX() + kNameW + 4 || p.y < rulerH || inGuideLane (p.y)) return 0;      // (+ 4: the name column's edge is dragged to widen it)
         if (p.y >= bandH() && (lanesOn (ed) || ! isTrackRow ((p.y - bandH()) / juce::jmax (1, rowH)))) return 0;
         const double dIn = ed.fixIn >= 0.0 ? std::abs ((double) (xOf (ed.fixIn) - p.x)) : 1.0e9;
         const double dOut = ed.fixOut >= 0.0 ? std::abs ((double) (xOf (ed.fixOut) - p.x)) : 1.0e9;
         if (juce::jmin (dIn, dOut) > 5.0) return 0;
-        if (p.y < kRulerH + 14 && ! ed.regions.empty())
+        if (p.y < rulerH + 14 && ! ed.regions.empty())
         {
             const double rate = juce::jmax (1.0, ed.sampleRate);
             for (int k = 0; k <= (int) ed.regions.size(); ++k)
@@ -2196,8 +4057,679 @@ struct EditViewport : public juce::Viewport
     void visibleAreaChanged (const juce::Rectangle<int>&) override { if (auto* c = getViewedComponent()) c->repaint(); }
 };
 
-EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) : app (a), editId (id)
+/** 3.52.0: freezes the live version of an edit with its mixer as it is now, and returns the number it was frozen as. One place for the Freeze key and
+    for comments that come in on the live version (EditWindowComponent::importFeedbackFiles). The caller tells the project and the windows. */
+static int freezeLiveVersion (AppContext& app, EditDef& e)
 {
+    juce::var mix;
+    if (auto* m = app.project.mixerOfEdit (e.id)) mix = app.project.mixSnapshot (*m, true);
+    // (3.54.0: while the mixer holds an OLDER version's settings to listen with, the version is frozen with the working mixer - the one it was made with)
+    if (app.shownMixer (e.id) != 0) if (const auto it = app.versionViews.find (e.id); it != app.versionViews.end() && ! it->second.workingMixer.isVoid()) mix = it->second.workingMixer;
+    const int frozen = editversions::freeze (e, mix);
+    app.project.refreshCommentsCopy (e);                  // (its comments went to the frozen version - the copy kept at their import must not bring them back onto this edit)
+    e.compareWith = frozen;
+    return frozen;
+}
+
+/** 3.42.0: the versions strip, between the buttons and the timeline. A row of tabs - "Edit 1", "Edit 2" ... the live one last, with its subheading box and
+    the Freeze button - then one lane for each frozen version's listeners' comments (shown where their music is now; each lane can be closed from its
+    version's tab) and, when a version is being compared with, the changes lane: that version's pieces as a picture on its own timeline, and a flag
+    for every change this version made since it, with Put back and Hear in each flag's menu. The lanes scroll and zoom with the timeline. */
+/** 3.54.0 (asked for on 11 November 2026): a version's key, in two halves. "Edit N" shows and plays that version and leaves the mixer as it
+    is; "+ Mixer" shows it and gives the mixer that version's settings too. Each half is lit for what is in use now: the pieces on show, and
+    whose mixer. A right-click on either half opens the version's menu. */
+struct VersionKey : public juce::Component, public juce::TooltipClient
+{
+    static constexpr int kEditW = 52, kMixW = 58, kW = kEditW + kMixW;
+    int number = 0;
+    bool piecesOn = false, mixerOn = false, mixerThere = true;
+    juce::String tipEdit, tipMixer;
+    std::function<void (bool withMixer)> onChoose;
+    std::function<void()> onMenu;
+    explicit VersionKey (int n) : number (n)
+    {
+        setWantsKeyboardFocus (false); setMouseClickGrabsKeyboardFocus (false);
+        setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        setSize (kW, 22);
+    }
+    juce::String getTooltip() override { return overMixer ? tipMixer : tipEdit; }
+    void paint (juce::Graphics& g) override
+    {
+        const auto all = getLocalBounds().toFloat().reduced (0.5f);
+        auto half = [&] (juce::Rectangle<float> r, bool on, bool live, bool over, const juce::String& text, bool left)
+        {
+            juce::Path p; p.addRoundedRectangle (r.getX(), r.getY(), r.getWidth(), r.getHeight(), 4.0f, 4.0f, left, ! left, left, ! left);
+            g.setColour ((on ? theme::accent : over && live ? theme::button.brighter (0.18f) : theme::button).withAlpha (live ? 1.0f : 0.5f)); g.fillPath (p);
+            g.setColour (theme::border); g.strokePath (p, juce::PathStrokeType (1.0f));
+            g.setColour ((on ? juce::Colours::white : theme::inkOn (theme::button)).withAlpha (live ? 1.0f : 0.45f));
+            g.setFont (juce::FontOptions (12.0f, on ? juce::Font::bold : juce::Font::plain));
+            g.drawText (text, r.toNearestInt(), juce::Justification::centred, false);
+        };
+        half (all.withWidth ((float) kEditW), piecesOn, true, hover == 1, "Edit " + juce::String (number), true);
+        half (all.withTrimmedLeft ((float) kEditW - 1.0f), mixerOn, mixerThere, hover == 2, "+ Mixer", false);
+    }
+    void mouseMove (const juce::MouseEvent& e) override { setHover (e.x >= kEditW ? 2 : 1); }
+    void mouseExit (const juce::MouseEvent&) override   { setHover (0); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; }
+        const bool mixer = e.x >= kEditW;
+        if (mixer && ! mixerThere) return;
+        if (onChoose) onChoose (mixer);
+    }
+private:
+    int hover = 0; bool overMixer = false;
+    void setHover (int h) { overMixer = h == 2; if (h != hover) { hover = h; repaint(); } }
+};
+
+class VersionStrip : public juce::Component, public juce::TooltipClient, private juce::Timer
+{
+public:
+    static constexpr int kTabsH = 26, kLaneH = 18, kGhostH = 20;
+    /** 3.72.0: its lanes fold away (LaneFold.h) - each one's triangle, at the right of its name; the LANES key's menu brings them back. Their ids:
+        "comments:N" (Edit N's comments), "pieces" and "changes" (the compared version's pieces and the changes since it). */
+    lanefold::Folds* folds = nullptr;                        // (the window's)
+    bool isFolded (const juce::String& id) const { return folds != nullptr && folds->isFolded (id); }
+    bool comparing() const { auto* e = edit(); return e != nullptr && timeline.viewing == 0 && e->compareWith > 0 && e->version (e->compareWith) != nullptr; }
+    /** Its lanes there are just now, folded or not (for the LANES key's menu). */
+    std::vector<lanefold::Lane> foldLanes() const
+    {
+        std::vector<lanefold::Lane> out;
+        auto* e = edit(); if (e == nullptr) return out;
+        for (auto& ln : lanes (*e)) out.push_back ({ "comments:" + juce::String (ln.number), "Edit " + juce::String (ln.number) + " comments" });
+        if (comparing())
+        {
+            out.push_back ({ "pieces", "Edit " + juce::String (e->compareWith) + " pieces" });
+            out.push_back ({ "changes", "Changes since Edit " + juce::String (e->compareWith) });
+        }
+        return out;
+    }
+    juce::String getTooltip() override
+    {
+        const auto p = getMouseXYRelative();
+        for (auto& t : triRects) if (t.rect.expanded (3, 0).contains (p)) return "Fold this lane away, to give the tracks more room (the LANES key, beside the timeline's ruler, brings it back).";
+        return {};
+    }
+    std::function<void (double)> goTo;                       // the window's goTo (seconds on the live timeline)
+    std::function<void()> layoutChanged;                     // the strip's height or its keys changed: the window lays out again
+    std::function<void()> viewChanged;                       // 3.54.0: another version is on show (or the working edit again): the window locks / unlocks its keys
+    /** 3.48.0: the keys share their line with the window's line of text and its lead-in box (see EditWindowComponent::resized). The window says how
+        much of the line's right end to keep clear of keys, and asks where the keys end and how little room they can do with. */
+    int rightReserve = 0;
+    int keysRight() const { return timeline.viewing > 0 ? bannerRight : changesButton.getRight(); }
+    int keysNeed() const  { return 4 + (VersionKey::kW + 4) * tabs.size() + 6 + 80 + 8 + 134 + 90 + 4; }
+    VersionStrip (AppContext& a, const juce::Uuid& eid, EditTimeline& t, juce::Viewport& vp) : app (a), editId (eid), timeline (t), viewport (vp)
+    {
+        addAndMakeVisible (subheading);
+        // 3.51.0 (asked for on 10 November 2026): a click on the empty part of this line put the keyboard into the subheading box. JUCE does that: a
+        // click on something that does not take the keyboard itself hands it to the first thing inside it that does - here, the box. This strip
+        // no longer takes part in that; a click on its empty part gives the keyboard to the timeline instead (and so takes it OUT of the box).
+        setMouseClickGrabsKeyboardFocus (false);
+        subheading.setTextToShowWhenEmpty ("subheading (optional)", theme::dimText.withAlpha (0.7f));
+        subheading.setTooltip ("A few words about this version, after its number: 'The Lion - Edit 2 - More reverb'. They go with it when it is frozen, and onto its listening copy.");
+        subheading.onFocusLost = [this] { commitSubheading(); };
+        subheading.onReturnKey = [this] { commitSubheading(); timeline.grabKeyboardFocus(); };
+        subheading.onEscapeKey = [this] { if (auto* e = edit()) subheading.setText (e->subheading, false); timeline.grabKeyboardFocus(); };
+        addAndMakeVisible (freezeButton);
+        freezeButton.setTooltip ("Freeze this version: it is kept as it is now (pieces, fades, levels, automation, markers, comments and its mixer) and you carry on in the next number. "
+                                 "Its comments stay with it, in a lane above the timeline; comments that come back from its listening copy go to that lane too. Exports asks this when it makes a listening copy.");
+        freezeButton.onClick = [this] { askFreeze(); };
+        addAndMakeVisible (changesButton);
+        changesButton.setTooltip ("The changes lane: every change this version made since a frozen one, as flags along the timeline (that version's pieces are drawn above them). "
+                                  "Click a flag to put the change back as it was, or to hear that version there. Click here to choose the version to compare with, or to close the lane.");
+        changesButton.onClick = [this] { changesMenu(); };
+        setWantsKeyboardFocus (false);
+        startTimerHz (10);
+        rebuildTabs();
+    }
+    int idealHeight() const
+    {
+        auto* e = edit(); if (e == nullptr) return 0;
+        int h = kTabsH;
+        for (auto& ln : lanes (*e)) if (! isFolded ("comments:" + juce::String (ln.number))) h += kLaneH;
+        if (comparing()) h += (isFolded ("pieces") ? 0 : kGhostH) + (isFolded ("changes") ? 0 : kLaneH);
+        return h + 2;
+    }
+    void rebuildTabs()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        tabs.clear();
+        const int top = e->versionNumber(), shown = app.shownVersion (editId), mixerOf = app.shownMixer (editId);
+        const bool ownMixer = app.project.mixerOfEdit (editId) != nullptr;
+        for (int n = 1; n <= top; ++n)
+        {
+            auto* b = tabs.add (new VersionKey (n));
+            const bool live = n == top;
+            auto* v = live ? nullptr : e->version (n);
+            b->piecesOn = live ? shown == 0 : shown == n;
+            b->mixerOn  = live ? mixerOf == 0 : mixerOf == n;
+            b->mixerThere = ownMixer && (live || (v != nullptr && ! v->mixer.isVoid()));
+            if (live)
+            {
+                b->tipEdit = "Edit " + juce::String (n) + ", the one you are working on" + (shown > 0 ? ": click to come back to it (the mixer stays as it is)." : ".") + " Right-click for more.  " + e->versionTitle (n);
+                b->tipMixer = mixerOf > 0 ? "Back to the edit you are working on AND your own mixer (it has been kept as you left it)."
+                                          : juce::String ("The edit you are working on, with your own mixer.");
+            }
+            else
+            {
+                b->tipEdit = "Show and play " + e->versionTitle (n) + " as it was frozen (" + (v != nullptr ? v->frozenAt.toString (true, true, false) : juce::String()) + "), through the mixer as it is now. "
+                             "Look and listen: nothing in it can be changed, and your working edit is untouched - click Edit " + juce::String (top) + " to come back. Right-click for more.";
+                b->tipMixer = ! ownMixer ? juce::String ("This edit has no mixer of its own.")
+                            : ! b->mixerThere ? "Edit " + juce::String (n) + " was frozen without its mixer."
+                            : "Show and play Edit " + juce::String (n) + " through ITS mixer, as that was when it was frozen. Your own mixer is kept, and comes back with + Mixer on Edit " + juce::String (top) + ".";
+            }
+            b->onChoose = [this, n] (bool withMixer) { choose (n, withMixer); };
+            b->onMenu = [this, n] { tabMenu (n); };
+            addAndMakeVisible (b);
+        }
+        const bool look = timeline.viewing > 0;                    // (a frozen version on show: the working edit's own keys make way for a line that says so)
+        subheading.setVisible (! look); freezeButton.setVisible (! look); changesButton.setVisible (! look);
+        subheading.setText (e->subheading, false);
+        freezeButton.setButtonText ("Freeze as Edit " + juce::String (e->versionNumber()));
+        freezeButton.setEnabled (! e->isEmpty() && mixerOf == 0);      // (not while an older version's mixer is in use)
+        changesButton.setButtonText (e->compareWith > 0 ? "Changes since Edit " + juce::String (e->compareWith) : juce::String ("Changes..."));
+        changesButton.setEnabled (! e->versions.empty());
+        changesButton.setToggleState (e->compareWith > 0, juce::dontSendNotification);
+        changesButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffc28a00));
+        lastVersionCount = (int) e->versions.size(); lastCompare = e->compareWith; lastLanes = (int) lanes (*e).size();
+        resized(); repaint();
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().removeFromTop (kTabsH).reduced (0, 2);
+        int x = 4;
+        for (auto* b : tabs) { b->setBounds (x, r.getY(), VersionKey::kW, r.getHeight()); x += VersionKey::kW + 4; }
+        x += 6;
+        const int w = getWidth() - rightReserve;                  // (the keys' part of the line)
+        bannerLeft = x; bannerRight = juce::jmax (x, juce::jmin (w, x + 470));
+        subheading.setBounds (x, r.getY(), juce::jmin (260, juce::jmax (80, w - x - 330)), r.getHeight()); x = subheading.getRight() + 8;
+        freezeButton.setBounds (x, r.getY(), 128, r.getHeight()); x += 134;
+        changesButton.setBounds (x, r.getY(), juce::jmin (170, juce::jmax (90, w - x - 4)), r.getHeight());
+    }
+    void paint (juce::Graphics& g) override
+    {
+        g.fillAll (theme::panel.darker (0.15f));
+        auto* e = edit(); if (e == nullptr) return;
+        const double rate = e->sampleRate > 0.0 ? e->sampleRate : 48000.0;
+        const int vx = viewport.getViewPositionX();
+        auto xOf = [&] (double sec) { return timeline.xOf (sec) - vx; };
+        int y = kTabsH;
+        g.setColour (theme::grid.withAlpha (0.6f)); g.fillRect (0, y - 1, getWidth(), 1);
+        laneRects.clear(); triRects.clear();
+        auto* shown = timeline.edit();                              // (what the timeline shows: the working edit, or the frozen version being looked at)
+        if (shown == nullptr) return;
+        if (timeline.viewing > 0)                                   // 3.54.0: the line beside the keys says what is on show
+        {
+            g.setColour (theme::accent); g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+            g.drawText ("Edit " + juce::String (timeline.viewing) + " is frozen: look and listen only. Click Edit " + juce::String (e->versionNumber()) + " to carry on working.",
+                        bannerLeft, 0, juce::jmax (0, bannerRight - bannerLeft), kTabsH, juce::Justification::centredLeft, true);
+        }
+        auto triangle = [&] (const juce::String& id, int top, int h, juce::Colour c)          // 3.72.0: each lane's fold
+        {
+            const auto b = lanefold::triangleBox (0, kNameW, top).withHeight (juce::jmin (h - 2, 14));
+            lanefold::paintTriangle (g, b, true, c);
+            triRects.push_back ({ id, b });
+        };
+        for (auto& ln : lanes (*e))
+        {
+            if (isFolded ("comments:" + juce::String (ln.number))) continue;
+            const auto lane = juce::Rectangle<int> (0, y, getWidth(), kLaneH);
+            laneRects.push_back ({ ln.number, lane, false });
+            g.setColour (theme::ruler.withAlpha (0.55f)); g.fillRect (lane);
+            g.setColour (theme::grid.withAlpha (0.6f)); g.fillRect (0, y + kLaneH - 1, getWidth(), 1);
+            const auto& notes = ln.from->feedback;
+            int open = 0, said = 0; for (auto& n : notes) if (! n.editor) { ++said; if (! n.done) ++open; }      // (the editor's own answers are not comments to deal with)
+            g.setColour (juce::Colour (0xff35b7c9));
+            g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            g.drawText ("Edit " + juce::String (ln.number) + " comments  (" + juce::String (open) + " open of " + juce::String (said) + ")", 6, y, kNameW - 30, kLaneH, juce::Justification::centredLeft, true);
+            triangle ("comments:" + juce::String (ln.number), y, kLaneH, juce::Colour (0xff35b7c9));
+            g.setFont (feedbackui::flagFont());
+            for (auto& th : feedback::threads (notes))
+            {
+                const auto& first = notes[(size_t) th.front()];
+                bool floating = false;
+                const double sec = editversions::mapSeconds (*ln.from, *shown, first.seconds, &floating);
+                const int x = xOf (sec);
+                if (x < kNameW) continue;
+                const bool done = feedbackui::allDone (notes, th);
+                const auto body = done ? juce::Colour (0xff6d7078) : feedbackui::personColour (first);
+                const auto text = feedbackui::flagText (notes, th);
+                auto f = juce::Rectangle<int> (x, y + 2, feedbackui::flagWidth (text), kLaneH - 4);
+                g.setColour (body.withAlpha (floating ? 0.55f : 1.0f)); g.fillRoundedRectangle (f.toFloat(), 3.0f);
+                if (feedbackui::hasEditorNote (notes, th)) feedbackui::paintEditorRing (g, f.toFloat());        // 3.51.0: the editor has answered here
+                if (floating) { g.setColour (juce::Colours::white.withAlpha (0.7f)); g.drawRoundedRectangle (f.toFloat().reduced (0.5f), 3.0f, 1.0f); }
+                g.setColour (done ? juce::Colour (0xffd0d2d8) : juce::Colour (0xff0b1b1e));
+                g.drawText (text, f.reduced (6, 0), juce::Justification::centredLeft, true);
+                if (done) g.fillRect (f.getX() + 3, f.getCentreY(), f.getWidth() - 6, 1);
+            }
+            y += kLaneH;
+        }
+        if (e->compareWith > 0 && timeline.viewing == 0)            // (the changes are changes of the working edit: not drawn over a frozen version)
+            if (auto* v = e->version (e->compareWith); v != nullptr && v->edit != nullptr)
+            {
+                const auto& ve = *v->edit;
+                // the version's pieces, on its own timeline
+                if (! isFolded ("pieces"))
+                {
+                    const auto ghost = juce::Rectangle<int> (0, y, getWidth(), kGhostH);
+                    g.setColour (theme::ruler.withAlpha (0.35f)); g.fillRect (ghost);
+                    g.setColour (juce::Colour (0xffc28a00)); g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+                    g.drawText ("Edit " + juce::String (v->number) + " pieces", 6, y, kNameW - 30, kGhostH, juce::Justification::centredLeft, true);
+                    triangle ("pieces", y, kGhostH, juce::Colour (0xffc28a00));
+                    g.setFont (juce::FontOptions (10.5f));
+                    int k = 0;
+                    for (auto& r : ve.regions)
+                    {
+                        const int x0 = juce::jmax (kNameW, xOf ((double) r.startSample / rate)), x1 = xOf ((double) r.endSample() / rate);
+                        if (x1 <= kNameW) { ++k; continue; }
+                        auto block = juce::Rectangle<int> (x0, y + 2, juce::jmax (2, x1 - x0), kGhostH - 4);
+                        g.setColour ((k++ % 2 == 0 ? juce::Colour (0xff6a8db0) : juce::Colour (0xff8aa0b8)).withAlpha (0.8f)); theme::fillBox (g, block, 3.0f);
+                        g.setColour (juce::Colour (0xff0b1b1e)); if (block.getWidth() > 24) g.drawText (r.takeName, block.reduced (3, 0), juce::Justification::centredLeft, true);
+                    }
+                    for (auto& o : ve.overdubs)
+                    {
+                        const int x0 = juce::jmax (kNameW, xOf ((double) o.startSample / rate)), x1 = xOf ((double) o.endSample() / rate);
+                        if (x1 <= kNameW) continue;
+                        g.setColour (juce::Colour (0xff9a6ae0).withAlpha (0.9f)); g.fillRect (x0, y + kGhostH - 5, juce::jmax (2, x1 - x0), 3);
+                    }
+                    y += kGhostH;
+                }
+                // the changes
+                refreshChanges (*e, ve);
+                changeRects.clear();
+                if (isFolded ("changes")) { g.setColour (theme::grid); g.fillRect (kNameW - 1, kTabsH, 1, getHeight() - kTabsH); return; }
+                const auto lane = juce::Rectangle<int> (0, y, getWidth(), kLaneH);
+                laneRects.push_back ({ v->number, lane, true });
+                g.setColour (theme::ruler.withAlpha (0.55f)); g.fillRect (lane);
+                g.setColour (theme::grid.withAlpha (0.6f)); g.fillRect (0, y + kLaneH - 1, getWidth(), 1);
+                g.setColour (juce::Colour (0xffc28a00)); g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
+                g.drawText ("Changes since Edit " + juce::String (v->number) + "  (" + juce::String ((int) changes.size()) + ")", 6, y, kNameW - 30, kLaneH, juce::Justification::centredLeft, true);
+                triangle ("changes", y, kLaneH, juce::Colour (0xffc28a00));
+                g.setFont (feedbackui::flagFont());
+                for (size_t i = 0; i < changes.size(); ++i)
+                {
+                    const auto& c = changes[i];
+                    const int x0 = xOf ((double) c.bFrom / rate), x1 = xOf ((double) c.bTo / rate);
+                    if (x1 < kNameW) continue;
+                    const auto colour = c.kind == editversions::Change::Kind::Lane ? juce::Colour (0xff4a8fe8) : c.onMainTrack() ? juce::Colour (0xffee9a2e) : juce::Colour (0xff9a6ae0);
+                    if (x1 > x0) { g.setColour (colour.withAlpha (0.35f)); g.fillRect (juce::jmax (kNameW, x0), y + kLaneH - 4, x1 - juce::jmax (kNameW, x0), 3); }
+                    if (x0 < kNameW) continue;
+                    auto f = juce::Rectangle<int> (x0, y + 1, feedbackui::flagWidth (c.label), kLaneH - 5);
+                    g.setColour (colour); g.fillRoundedRectangle (f.toFloat(), 3.0f);
+                    g.setColour (juce::Colour (0xff0b1b1e)); g.drawText (c.label, f.reduced (5, 0), juce::Justification::centredLeft, true);
+                    changeRects.push_back ({ (int) i, f });
+                }
+                y += kLaneH;
+            }
+        g.setColour (theme::grid); g.fillRect (kNameW - 1, kTabsH, 1, getHeight() - kTabsH);
+    }
+    void mouseDown (const juce::MouseEvent& ev) override
+    {
+        timeline.grabKeyboardFocus();                          // (3.51.0: never the subheading box - see the constructor)
+        auto* e = edit(); if (e == nullptr) return;
+        if (! ev.mods.isPopupMenu() && folds != nullptr)           // 3.72.0: a lane's triangle folds it away
+            for (auto& t : triRects) if (t.rect.expanded (3, 0).contains (ev.getPosition())) { folds->set (t.id, true); return; }
+        for (auto& lr : laneRects)
+        {
+            if (! lr.rect.contains (ev.getPosition())) continue;
+            if (lr.changes)
+            {
+                if (ev.x < kNameW || ev.mods.isPopupMenu()) { changesMenu(); return; }
+                for (auto& cr : changeRects) if (cr.rect.contains (ev.getPosition())) { changeMenu (cr.index); return; }
+                return;
+            }
+            // the lane of a frozen version's comments - or, while a frozen version is on show, of the working edit's own
+            const int number = lr.number;
+            const bool ofLive = number == e->versionNumber();
+            auto* v = ofLive ? nullptr : e->version (number);
+            EditDef* src = ofLive ? e : (v != nullptr ? v->edit.get() : nullptr);
+            auto* shown = timeline.edit();
+            if (src == nullptr || shown == nullptr) return;
+            if (ev.x < kNameW || ev.mods.isPopupMenu()) { tabMenu (number); return; }
+            const int vx = viewport.getViewPositionX();
+            auto xOfNote = [&, src, shown] (double sec) { return timeline.xOf (editversions::mapSeconds (*src, *shown, sec)) - vx; };
+            const auto thread = feedbackui::threadAt (src->feedback, ev.x, xOfNote);
+            if (thread.empty()) return;
+            const double shownSec = editversions::mapSeconds (*src, *shown, src->feedback[(size_t) thread.front()].seconds);
+            juce::Component::SafePointer<VersionStrip> safe (this);
+            feedbackui::showThread ([safe, number] () -> EditDef*
+                                    {
+                                        if (safe == nullptr) return nullptr;
+                                        auto* ed = safe->edit(); if (ed == nullptr) return nullptr;
+                                        if (number == ed->versionNumber()) return ed;
+                                        auto* vv = ed->version (number); return vv ? vv->edit.get() : nullptr;
+                                    },
+                                    thread, localAreaToGlobal (juce::Rectangle<int> (ev.x, lr.rect.getY(), 1, lr.rect.getHeight())),
+                                    [safe] { if (safe != nullptr) { safe->app.project.markDirty(); safe->repaint(); } },
+                                    [safe, shownSec] (double) { if (safe != nullptr && safe->goTo) safe->goTo (shownSec); },
+                                    editorHand (app, getTopLevelComponent(), e->versionNumber()),
+                                    [safe] (const juce::String& key) { auto* le = safe != nullptr ? safe->edit() : nullptr; return le != nullptr ? commentWriter (*le, key) : juce::String(); });
+            return;
+        }
+    }
+    void refreshFromEdit()                                    // (the window: after an import, a freeze from Mastering, an undo)
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        if ((int) e->versions.size() != lastVersionCount || e->compareWith != lastCompare || tabs.size() != e->versionNumber() || (int) lanes (*e).size() != lastLanes) { rebuildTabs(); if (layoutChanged) layoutChanged(); }
+        if (! subheading.hasKeyboardFocus (true) && subheading.getText() != e->subheading) subheading.setText (e->subheading, false);
+        repaint();
+    }
+
+private:
+    struct LaneRect { int number; juce::Rectangle<int> rect; bool changes; };
+    struct ChangeRect { int index; juce::Rectangle<int> rect; };
+    struct TriRect { juce::String id; juce::Rectangle<int> rect; };
+    std::vector<TriRect> triRects;                            // (3.72.0: where the lanes' triangles were drawn)
+    EditDef* edit() const { return app.project.findEdit (editId); }
+    void timerCallback() override { syncView(); refreshFromEdit(); }
+    // ---- 3.54.0: the comments' lanes. Every version that has comments has its lane, whichever version is on show, for as long as the Feedback
+    //      key at the top of the window is on (EditDef::showFeedback - the per-version "show its comments lane" of 3.42.0 is gone). While a
+    //      frozen version is on show, the working edit's own comments have a lane here too (the timeline's own Feedback line belongs to the
+    //      working edit). Each flag stands where its music is in what the timeline shows.
+    struct Lane { int number; EditDef* from; };
+    std::vector<Lane> lanes (EditDef& e) const
+    {
+        std::vector<Lane> out;
+        if (! e.showFeedback) return out;
+        for (auto& v : e.versions) if (v.edit != nullptr && ! v.edit->feedback.empty()) out.push_back ({ v.number, v.edit.get() });
+        if (timeline.viewing > 0 && ! e.feedback.empty()) out.push_back ({ e.versionNumber(), &e });
+        return out;
+    }
+    /** A key was clicked: that version on show (with its mixer too, or not). */
+    void choose (int n, bool withMixer)
+    {
+        commitSubheading();
+        const auto err = app.showVersion (editId, n, withMixer);
+        if (err.isNotEmpty()) showError ("Edit " + juce::String (n), err);
+        syncView();
+    }
+    /** What the application says is on show, brought to the timeline and the keys. Ten times a second too: the view can end from elsewhere (the
+        version is removed, the working edit is changed from a take window, another project is opened). */
+    void syncView()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        int want = app.shownVersion (editId);
+        if (want > 0)
+        {
+            const auto hash = piecesSignature (*e);
+            if (e->versionEdit (want) == nullptr) { app.showVersion (editId, 0, false); want = 0; }
+            else if (timeline.viewing == want && hash != liveHashAtView)       // the working edit was changed meanwhile (a take put into it from a take window, an undo): it is what must be seen
+            {
+                app.showVersion (editId, 0, false); want = 0;
+                app.setNotice ("The edit you are working on was changed: showing it again.");
+            }
+            else if (timeline.viewing != want) liveHashAtView = hash;
+        }
+        const int mixer = app.shownMixer (editId);
+        if (timeline.viewing != want) timeline.setViewing (want);
+        if (want != lastShown || mixer != lastMixer)
+        {
+            lastShown = want; lastMixer = mixer;
+            rebuildTabs();
+            if (layoutChanged) layoutChanged();
+            if (viewChanged) viewChanged();
+        }
+    }
+    int lastShown = 0, lastMixer = 0, lastLanes = 0, bannerLeft = 0, bannerRight = 0;
+    juce::uint64 liveHashAtView = 0;
+    /** The working edit's pieces, as a number: changes when a piece is added, removed, moved or trimmed (not for comments, markers or the playhead). */
+    static juce::uint64 piecesSignature (const EditDef& e)
+    {
+        juce::uint64 h = 1469598103934665603ull;
+        auto add = [&h] (juce::uint64 v) { h = (h ^ v) * 1099511628211ull; };
+        add ((juce::uint64) e.regions.size()); add ((juce::uint64) e.overdubs.size()); add ((juce::uint64) e.lanes.size());
+        for (auto& r : e.regions)
+        {
+            add ((juce::uint64) r.id.hash()); add ((juce::uint64) r.srcIn); add ((juce::uint64) r.srcOut); add ((juce::uint64) r.startSample);
+            add ((juce::uint64) r.files.size()); add ((juce::uint64) r.gains.size());
+        }
+        return h;
+    }
+    void commitSubheading()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        const auto t = subheading.getText().trim();
+        if (t == e->subheading) return;
+        e->subheading = t; app.project.markDirty();
+        if (app.refreshTitles) app.refreshTitles();
+        rebuildTabs();
+    }
+    void refreshChanges (const EditDef& live, const EditDef& ve)
+    {
+        // 3.47.0: what the comparison reads - the pieces, overdubs and automation of the two - and nothing else (undoHash). It was saveHash, which also
+        // writes out every frozen version's mixer settings, plug-ins' settings and all, as text: megabytes, at every repaint of this strip (10 times a
+        // second while the changes lane is open).
+        const auto h = Project::undoHash (live) ^ (Project::undoHash (ve) * 31u);
+        if (h == changesHash) return;
+        changesHash = h;
+        changes = editversions::compare (ve, live);
+        for (auto& c : changes)                                                        // the lanes' names (the core only knows the ids)
+            if (c.kind == editversions::Change::Kind::Lane)
+            {
+                juce::String who = "a track";
+                for (auto& t : app.project.tracks) if (t.id == c.laneTrack) who = t.name;
+                for (auto& b : app.project.buses) if (b.id == c.laneTrack) who = b.name;
+                juce::String what = c.laneParam;
+                if (autoparam::isSend (c.laneParam)) { what = "send"; for (auto& b : app.project.buses) if (b.id == autoparam::sendDest (c.laneParam)) what = "send to " + b.name; }
+                else if (autoparam::isPlugin (c.laneParam)) what = "plug-in";
+                c.text = c.text.replace ("Automation (" + c.laneParam + ")", "Automation of " + who + " (" + what + ")");
+            }
+    }
+    void askFreeze()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        if (e->isEmpty()) { showError ("Freeze", "The edit is empty: there is nothing to freeze yet."); return; }
+        commitSubheading();
+        const int n = e->versionNumber();
+        juce::Component::SafePointer<VersionStrip> safe (this);
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle ("Freeze this version")
+            .withMessage ("Keep this as \"" + e->versionTitle (n) + "\" and carry on in Edit " + juce::String (n + 1) + "?\n\n"
+                          "Edit " + juce::String (n) + " stays as it is now - its pieces, fades, levels, automation, markers, its comments and its mixer. "
+                          "Its comments move to a lane of their own above the timeline, where comments that come back from its listening copy go too. "
+                          "Everything you change from now on is listed in the changes lane, and any change can be put back.")
+            .withButton ("Freeze").withButton ("Cancel").withAssociatedComponent (place::anchor (this)),
+            [safe] (int r)
+            {
+                if (safe == nullptr || r != 1) return;
+                safe->freezeNow();
+            });
+    }
+    void freezeNow()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        const int frozen = freezeLiveVersion (app, *e);
+        app.project.markDirty(); app.project.changed();
+        if (app.refreshTitles) app.refreshTitles();
+        rebuildTabs(); if (layoutChanged) layoutChanged();
+        app.setNotice ("Frozen as \"" + e->versionTitle (frozen) + "\". You are now in Edit " + juce::String (e->versionNumber()) + ".");
+    }
+    void tabMenu (int n)
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        juce::PopupMenu m;
+        if (n == e->versionNumber())
+        {
+            m.addSectionHeader (e->versionTitle (n) + "  (this version)");
+            m.addItem (1, "Freeze as Edit " + juce::String (n) + " and carry on in Edit " + juce::String (n + 1) + "...", ! e->isEmpty() && timeline.viewing == 0 && app.shownMixer (editId) == 0);
+            m.addItem (2, "Subheading...", timeline.viewing == 0);
+        }
+        else
+        {
+            auto* v = e->version (n); if (v == nullptr || v->edit == nullptr) return;
+            m.addSectionHeader (e->versionTitle (n) + "  (frozen " + v->frozenAt.toString (true, true, false) + ")");
+            // (3.54.0: showing and hearing the version are the key's two halves now; its comments lane follows the Feedback key at the top of the window)
+            m.addItem (11, e->compareWith == n ? "Close the changes lane" : "Changes since Edit " + juce::String (n) + "  (the changes lane)", timeline.viewing == 0);
+            m.addSeparator();
+            m.addItem (13, "Make the working edit as Edit " + juce::String (n) + " was...  (its pieces, fades, levels and automation: Ctrl+Z undoes it)", timeline.viewing == 0);
+            m.addItem (14, "Make the working mixer as Edit " + juce::String (n) + "'s was...", timeline.viewing == 0 && app.shownMixer (editId) == 0 && ! v->mixer.isVoid() && app.project.mixerOfEdit (editId) != nullptr);
+            m.addSeparator();
+            m.addItem (15, n == (int) e->versions.size() ? "Remove this frozen version...  (the freeze undone: its comments come back onto this edit)"
+                                                         : "Remove this frozen version...  (the later ones move down a number)",      // 3.52.0: any of them, not only the newest
+                       timeline.viewing == 0 && app.shownMixer (editId) == 0);
+        }
+        juce::Component::SafePointer<VersionStrip> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (n - 1 < tabs.size() ? tabs[n - 1] : nullptr), [safe, n] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto& self = *safe; auto* ed = self.edit(); if (ed == nullptr) return;
+            auto& app = self.app;
+            if (r == 1) { self.askFreeze(); return; }
+            if (r == 2) { self.subheading.grabKeyboardFocus(); return; }
+            auto* v = ed->version (n); if (v == nullptr || v->edit == nullptr) return;
+            if (r == 11) { ed->compareWith = ed->compareWith == n ? 0 : n; app.project.markDirty(); self.rebuildTabs(); if (self.layoutChanged) self.layoutChanged(); }
+            else if (r == 13)
+            {
+                juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+                    .withTitle ("Put back Edit " + juce::String (n))
+                    .withMessage ("Make this edit as \"" + ed->versionTitle (n) + "\" was - its pieces, fades, levels, overdubs and automation? Your markers, comments and the frozen versions stay. Ctrl+Z undoes it.")
+                    .withButton ("Put back").withButton ("Cancel").withAssociatedComponent (place::anchor (&self)),
+                    [safe, n] (int res)
+                    {
+                        if (safe == nullptr || res != 1) return;
+                        auto* ed2 = safe->edit(); if (ed2 == nullptr) return;
+                        auto* v2 = ed2->version (n); if (v2 == nullptr || v2->edit == nullptr) return;
+                        const auto& src = *v2->edit;
+                        ed2->regions = src.regions; ed2->overdubs = src.overdubs; ed2->lanes = src.lanes; ed2->guide = src.guide; ed2->sampleRate = src.sampleRate > 0.0 ? src.sampleRate : ed2->sampleRate;
+                        ed2->leadIn = src.leadIn; ed2->leadInSeconds = src.leadInSeconds; ed2->insertIndex = -1;
+                        ed2->resolveAutomation();
+                        safe->app.project.changed();
+                        safe->app.setNotice ("This edit is now as Edit " + juce::String (n) + " was. Ctrl+Z undoes it.");
+                    });
+            }
+            else if (r == 14) self.putBackMixer (n);
+            else if (r == 15)
+            {
+                const bool newest = n == (int) ed->versions.size();
+                const int liveNo = ed->versionNumber();
+                juce::String msg = "Take the frozen version \"" + ed->versionTitle (n) + "\" away?\n\n";
+                if (newest) msg << "This edit becomes Edit " << n << " again, with that version's subheading, and its comments come back onto this edit's own feedback line.";
+                else msg << "The versions after it move down a number: Edit " << (n + 1) << " becomes Edit " << n << (liveNo > n + 1 ? ", and so on" : "") << " - this edit, Edit " << liveNo << " now, becomes Edit " << (liveNo - 1)
+                         << ". Its comments are kept: they go to " << (n > 1 ? "Edit " + juce::String (n - 1) + "'s lane" : juce::String ("the version that becomes Edit 1")) << ", where their music is there.\n\n"
+                         << "A listening copy already sent of a version whose number changes still says the old number: comments that come back from it go to the version that has that number then.";
+                msg << "\n\nThe frozen pieces are lost (not the audio). This cannot be undone.";
+                juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+                    .withTitle ("Remove Edit " + juce::String (n)).withMessage (msg)
+                    .withButton ("Remove").withButton ("Cancel").withAssociatedComponent (place::anchor (&self)),
+                    [safe, n] (int res)
+                    {
+                        if (safe == nullptr || res != 1) return;
+                        auto* ed2 = safe->edit(); if (ed2 == nullptr) return;
+                        if (! editversions::removeVersion (*ed2, n)) return;
+                        if (ed2->compareWith > (int) ed2->versions.size()) ed2->compareWith = 0;
+                        ed2->showFeedback = true;
+                        auto& app2 = safe->app;
+                        app2.project.refreshCommentsCopy (*ed2);
+                        for (auto& it : app2.project.mastering.items)                 // (a listening copy chosen for a version that has gone, or moved: the newest again)
+                            if (it.editId == ed2->id && it.formVersion >= n) it.formVersion = 0;
+                        app2.project.markDirty(); app2.project.changed();
+                        if (app2.refreshTitles) app2.refreshTitles();
+                        safe->rebuildTabs(); if (safe->layoutChanged) safe->layoutChanged();
+                    });
+            }
+        });
+    }
+    void putBackMixer (int n)
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        auto* v = e->version (n); if (v == nullptr || v->mixer.isVoid()) return;
+        auto* m = app.project.mixerOfEdit (editId); if (m == nullptr) return;
+        juce::Component::SafePointer<VersionStrip> safe (this);
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+            .withTitle ("Put back the mixer of Edit " + juce::String (n))
+            .withMessage ("Set this edit's mixer as it was when Edit " + juce::String (n) + " was frozen - every fader, pan, send, low cut and plug-in? (The mixer's Changes list, beside the phase scope, puts them back one at a time instead.)")
+            .withButton ("Put back").withButton ("Cancel").withAssociatedComponent (place::anchor (this)),
+            [safe, n] (int res)
+            {
+                if (safe == nullptr || res != 1) return;
+                auto* ed = safe->edit(); if (ed == nullptr) return;
+                auto* v2 = ed->version (n); if (v2 == nullptr || v2->mixer.isVoid()) return;
+                auto* mx = safe->app.project.mixerOfEdit (safe->editId); if (mx == nullptr) return;
+                auto& app = safe->app;
+                const double sr = app.engine.getSampleRate() > 0.0 ? app.engine.getSampleRate() : 48000.0;
+                MixParts all; all.clearEmptySlots = true;
+                app.project.applyMix (*mx, v2->mixer, sr, app.engine.getMaxBlock(), all);
+                app.engine.rebuildPlan(); app.project.structure.sendChangeMessage();
+                app.setNotice ("The mixer is as it was at Edit " + juce::String (n) + ".");
+            });
+    }
+    void changesMenu()
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        juce::PopupMenu m;
+        m.addSectionHeader ("The changes lane compares this version with:");
+        for (auto& v : e->versions) m.addItem (100 + v.number, e->versionTitle (v.number), true, e->compareWith == v.number);
+        m.addSeparator();
+        m.addItem (1, "Close the changes lane", e->compareWith > 0);
+        juce::Component::SafePointer<VersionStrip> safe (this);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&changesButton), [safe] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto* ed = safe->edit(); if (ed == nullptr) return;
+            if (r == 1) ed->compareWith = 0; else if (r > 100) ed->compareWith = r - 100;
+            safe->app.project.markDirty(); safe->rebuildTabs(); if (safe->layoutChanged) safe->layoutChanged();
+        });
+    }
+    void changeMenu (int index)
+    {
+        auto* e = edit(); if (e == nullptr || index < 0 || index >= (int) changes.size()) return;
+        auto* v = e->version (e->compareWith); if (v == nullptr || v->edit == nullptr) return;
+        const auto c = changes[(size_t) index];
+        const double rate = e->sampleRate > 0.0 ? e->sampleRate : 48000.0;
+        juce::PopupMenu m;
+        for (auto& line : juce::StringArray::fromLines (c.text)) if (line.isNotEmpty()) m.addSectionHeader (line);
+        m.addItem (1, "Put back from Edit " + juce::String (v->number) + "  (Ctrl+Z undoes it)");
+        m.addItem (2, "Hear Edit " + juce::String (v->number) + " here  (how it went before)");
+        m.addItem (3, "Hear this version here");
+        m.addItem (4, "Go here");
+        juce::Component::SafePointer<VersionStrip> safe (this);
+        const int compare = e->compareWith;
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (changeRects.empty() ? juce::Rectangle<int> (0, 0, 1, 1) : [&] { for (auto& cr : changeRects) if (cr.index == index) return cr.rect; return changeRects.front().rect; }())),
+                         [safe, c, compare, rate] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto& self = *safe; auto* ed = self.edit(); if (ed == nullptr) return;
+            auto* v2 = ed->version (compare); if (v2 == nullptr || v2->edit == nullptr) return;
+            const double bSec = (double) c.bFrom / rate, aSec = (double) c.aFrom / rate;
+            if (r == 1)
+            {
+                const auto err = editversions::putBack (*ed, *v2->edit, c);
+                if (err.isNotEmpty()) { showError ("Put back", err); return; }
+                self.app.project.changed();
+                self.app.setNotice ("Put back as it was in Edit " + juce::String (compare) + ". Ctrl+Z undoes it.");
+            }
+            else if (r == 2) { const auto err = self.app.playEditVersion (self.editId, compare, juce::jmax (0.0, aSec - 2.0)); if (err.isNotEmpty()) showError ("Hear Edit " + juce::String (compare), err); }
+            else if (r == 3) { const auto err = self.app.playEdit (self.editId, juce::jmax (0.0, bSec - 2.0)); if (err.isNotEmpty()) showError ("Play", err); }
+            else if (r == 4 && self.goTo) self.goTo (bSec);
+        });
+    }
+
+    AppContext& app; juce::Uuid editId; EditTimeline& timeline; juce::Viewport& viewport;
+    juce::OwnedArray<VersionKey> tabs;
+    juce::TextEditor subheading;
+    juce::TextButton freezeButton, changesButton;
+    std::vector<LaneRect> laneRects; std::vector<ChangeRect> changeRects;
+    std::vector<editversions::Change> changes; juce::uint64 changesHash = 0;
+    int lastVersionCount = -1, lastCompare = -1;
+};
+
+/** 3.72.0: the lanes above the tracks just now, from the top down (the LANES key's menu): the version strip's, then the timeline's band. */
+std::vector<lanefold::Lane> EditWindowComponent::foldableLanes() const
+{
+    std::vector<lanefold::Lane> out;
+    if (versionStrip != nullptr) out = versionStrip->foldLanes();
+    if (timeline == nullptr) return out;
+    out.push_back ({ "markers", "Markers" });
+    if (timeline->viewing <= 0) out.push_back ({ "feedback", "Feedback (the listeners' comments)" });
+    if (timeline->guideH() > 0) out.push_back ({ "guide", "Guide" });
+    if (timeline->tuneH() > 0) out.push_back ({ "tuning", "Tuning" });
+    if (timeline->videoH() > 0) out.push_back ({ "video", "Video" });
+    return out;
+}
+
+EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) : app (a), editId (id), laneFolds (a, id)
+{
+    keymap::KeyMap::setSection (*this, "Edit window");      // 3.69.0: its keys are the "Edit window" list's (HotKeysLines.h, KeyMap.h)
     getProperties().set (ownsRKeyProperty(), true);         // R here butts the selected pieces together: it does not start a recording
     auto* vp = new EditViewport();
     timeline.reset (new EditTimeline (app, editId, *vp));
@@ -2207,6 +4739,22 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     viewportOwner.reset (vp);
     setWantsKeyboardFocus (true);
     keysKeeper = std::make_unique<KeepKeysOnTimeline> (*vp, *timeline);
+    versionStrip = std::make_unique<VersionStrip> (app, editId, *timeline, *vp);          // 3.42.0: the versions
+    versionStrip->goTo = [this] (double s) { goTo (s); };
+    versionStrip->layoutChanged = [this] { resized(); };
+    versionStrip->viewChanged = [this] { applyViewLock(); };                // 3.54.0: a frozen version on show - or the working edit again
+    addAndMakeVisible (*versionStrip);
+    // 3.72.0: the lanes above the tracks fold away (LaneFold.h): the timeline's and the strip's, one set of folds for the window
+    timeline->folds = &laneFolds; versionStrip->folds = &laneFolds;
+    timeline->refreshBand();
+    timeline->lanesFolded = [this] { return laneFolds.countFolded (foldableLanes()); };
+    timeline->onLanesKey = [this] (juce::Rectangle<int> at) { lanefold::showMenu (*this, laneFolds, foldableLanes(), at); };
+    laneFolds.onHeightsCleared = [this] { timeline->guideOwnH = 0; };          // (3.79.0: "Lanes back to their usual heights" - the guide's too)
+    laneFolds.onChange = [this]
+    {
+        timeline->refreshBand(); timeline->updateSize();
+        resized(); versionStrip->repaint(); timeline->repaint();
+    };
 
     nameCaption.setText ("Piece / Edit Window Name:", juce::dontSendNotification);
     addAndMakeVisible (nameBlock); addAndMakeVisible (infoLabel);
@@ -2229,6 +4777,7 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     nameEditor.onFocusLost = commitEditName;
     nameEditor.onReturnKey = [this, commitEditName] { commitEditName(); timeline->grabKeyboardFocus(); };     // Enter: the keyboard goes back to the timeline (its keys work at once)
     infoLabel.setColour (juce::Label::textColourId, theme::text);
+    infoLabel.setMinimumHorizontalScale (1.0f);              // (3.48.0: on its shared line it is cut short with dots when room is short, not squeezed narrow)
     // 3.16.0: the edit always begins at 0:00 (the opening fade's first sample) - or, ticked, this many seconds later
     leadInBox.setTooltip ("The edit always begins at 0:00: move the opening fade or the first piece and everything moves with it. Tick this to leave this many seconds of silence before it instead.");
     leadInSecs.setTooltip ("Seconds of silence before the first edit (to a hundredth of a second)");
@@ -2253,14 +4802,38 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
                              "You can also drag the files onto this window. Each track goes on its own row.");
     importButton.onClick = [this] { fixtools::showImportMenu (app, juce::Uuid::null(), &importButton, editId); };
     addAndMakeVisible (importButton);
-    feedbackButton.setTooltip ("Comments from listeners: import the file they sent back (or a marker list exported from a review website) and see their comments as flags along the top of this timeline. The file they send back ends in .fmnotes; a file with all the pieces puts each piece's comments on its own edit. Make the listening copy in Mastering, on the Listening copy tab.");
+    feedbackButton.setTooltip ("Comments from listeners: import the file they sent back (or a marker list exported from a review website) and see their comments as flags along the top of this timeline (click a flag to read it, tick it off, or write a reply: your replies go out in the next listening copy, where the listeners see the conversation). The file they send back ends in .fmnotes; a file with all the pieces puts each piece's comments on its own edit. Make the listening copy in Exports, on the Listening copy tab.");
     feedbackButton.onClick = [this] { showFeedbackMenu(); };
     addAndMakeVisible (feedbackButton); feedbackButton.setWantsKeyboardFocus (false);
+    scoreButton.setTooltip ("The score of this edit (a PDF), in a window of its own that you can pin. Click: open / close it. The first time it asks for the PDF and keeps a copy of it in the project's PDFs folder. "
+                            "Right-click: choose another PDF, or take the score off this edit.");
+    scoreButton.onClick = [this] { scoreKey(); };
+    // 3.68.0: the edit's video (Video.h)
+    pictureButton.setTooltip ("The edit's video. Click: open / close the picture (the first time, it asks for the video file and lines it up with the music: "
+                              "by its timecode, else by the camera's sound). Right-click: add more, the camera's sound, show / hide the video lane.");
+    pictureButton.setClickingTogglesState (false);
+    pictureButton.onClick = [this]
+    {
+        auto* e = edit(); if (e == nullptr) return;
+        if (e->videos.empty()) video::addVideos (app, editId, getTopLevelComponent());
+        else video::togglePicture (app, editId);
+    };
+    pictureButton.onMenu = [this] { timeline->showVideoLaneMenu (&pictureButton); };
+    pictureButton.setWantsKeyboardFocus (false);
+    addAndMakeVisible (pictureButton);
+    scoreButton.onMenu = [this] { scoreMenu(); };
+    scoreButton.setWantsKeyboardFocus (false);
+    addAndMakeVisible (scoreButton);
     markersToggle.setTooltip ("Show or hide your own markers (the amber flags on the top line). Right-click that line to add one.");
-    feedbackToggle.setTooltip ("Show or hide the listeners' comment flags (the teal flags on the line under the markers).");
+    feedbackToggle.setTooltip ("Show or hide the comments: this edit's flags on the line under the markers, and the lane of every frozen version's comments above the timeline "
+                               "(one colour for each person, a gold ring where you have written).");
     if (auto* e0 = edit()) { markersToggle.setToggleState (e0->showMarkers, juce::dontSendNotification); feedbackToggle.setToggleState (e0->showFeedback, juce::dontSendNotification); }
     markersToggle.onClick = [this] { if (auto* e1 = edit()) { e1->showMarkers = markersToggle.getToggleState(); app.project.markDirty(); timeline->repaint(); } };
-    feedbackToggle.onClick = [this] { if (auto* e1 = edit()) { e1->showFeedback = feedbackToggle.getToggleState(); app.project.markDirty(); timeline->repaint(); } };
+    feedbackToggle.onClick = [this]
+    {
+        if (auto* e1 = edit()) { e1->showFeedback = feedbackToggle.getToggleState(); app.project.markDirty(); timeline->repaint(); }
+        if (versionStrip != nullptr) { versionStrip->refreshFromEdit(); resized(); }      // (3.54.0: every version's comments lane goes with it)
+    };
     for (auto* b : { &markersToggle, &feedbackToggle }) { addAndMakeVisible (b); b->setWantsKeyboardFocus (false); }
     addAndMakeVisible (tracksButton);
     juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<EditWindowComponent> (this)] { if (safe != nullptr) safe->checkMixerStrips(); });
@@ -2275,6 +4848,8 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     endTransportButton.onClick = [this] { goToEnd(); };
     for (auto* b : { &startButton, &backButton, &fwdButton, &endTransportButton }) { addAndMakeVisible (b); b->setWantsKeyboardFocus (false); }
     trimButton.onClick = [this] { trimSelected(); };
+    snipButton.onClick = [this] { snipAtPlayhead(); };                                      // 3.35.0: Snip (F1) and Glue (F3) beside the Trim window
+    glueButton.onClick = [this] { setGlueMode (! timeline->glueMode); };
     deleteButton.onClick = [this] { deleteSelected(); };
     leftButton.onClick = [this] { moveSelected (-1); };
     rightButton.onClick = [this] { moveSelected (1); };
@@ -2361,6 +4936,7 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
         }
     };
     timeline->onGuideChanged = [this] { refreshGuideButton(); };
+    timeline->onGlue = [this] (int k) { glueSnip (k); };
     refreshGuideButton();
     mixerButton.onClick = [this] { if (auto* m = app.project.mixerOfEdit (editId)) { if (app.showMixer) app.showMixer (m->id); } };
     zoomInButton.onClick = [this] { timeline->zoom (1.5); };
@@ -2377,7 +4953,7 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     timeline->slipLeft = app.trimSlipLeft; timeline->slipRight = app.trimSlipRight;
     slipLeftToggle.onClick  = [this] { timeline->slipLeft = slipLeftToggle.getToggleState(); app.setTrimSlip (slipLeftToggle.getToggleState(), app.trimSlipRight); };     // (the other one as it is now)
     slipRightToggle.onClick = [this] { timeline->slipRight = slipRightToggle.getToggleState(); app.setTrimSlip (app.trimSlipLeft, slipRightToggle.getToggleState()); };
-    for (auto* b : std::initializer_list<juce::Button*> { &playButton, &trimButton, &deleteButton, &leftButton, &rightButton, &endButton, &zoomInButton, &zoomOutButton, &bounceButton, &videoButton, &aafButton, &mixerButton, &ltcButton, &guideToggle, &automationButton, &pitchButton, &repairButton, &roomToneButton, &noiseModeButton, &reharmoniserButton, &retimerButton, &exportProcButton, &undoFixButton, &alignButton,
+    for (auto* b : std::initializer_list<juce::Button*> { &playButton, &trimButton, &snipButton, &glueButton, &deleteButton, &leftButton, &rightButton, &endButton, &zoomInButton, &zoomOutButton, &bounceButton, &videoButton, &aafButton, &mixerButton, &ltcButton, &guideToggle, &automationButton, &pitchButton, &repairButton, &roomToneButton, &noiseModeButton, &reharmoniserButton, &retimerButton, &exportProcButton, &undoFixButton, &alignButton,
                                                           &slipLeftToggle, &slipRightToggle, &shuffleToggle, &insertFlagToggle })
     {
         addAndMakeVisible (b);
@@ -2386,7 +4962,9 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     trimButton.setColour (juce::TextButton::buttonOnColourId, theme::accent);          // lit (gold) only while this edit's Trim window is open (see timerCallback)
     playButton.setIcon (Icon::Play, "Play / Stop [Space]"); startButton.setIcon (Icon::Start, "Return to start [Home]"); backButton.setIcon (Icon::Rewind, "Rewind 5 seconds");
     fwdButton.setIcon (Icon::Forward, "Forward 5 seconds"); endTransportButton.setIcon (Icon::End, "Go to the end [End]");
-    trimButton.setIcon (Icon::Trim, "Trim Window [T]"); deleteButton.setIcon (Icon::Delete, "Delete piece"); leftButton.setIcon (Icon::Earlier, "Move earlier"); rightButton.setIcon (Icon::Later, "Move later");
+    trimButton.setIcon (Icon::Trim, "Trim Window [T]"); snipButton.setIcon (Icon::Snip, "Snip at the playhead [F1]"); glueButton.setIcon (Icon::Glue, "Glue mode [F3]: click a snip to glue it back together");
+    glueButton.setColour (juce::TextButton::buttonOnColourId, theme::accent);          // lit while glue mode is on
+    deleteButton.setIcon (Icon::Delete, "Delete piece"); leftButton.setIcon (Icon::Earlier, "Move earlier"); rightButton.setIcon (Icon::Later, "Move later");
     bounceButton.setIcon (Icon::Bounce, "Bounce Out"); videoButton.setIcon (Icon::VideoExport, "Export for video edit"); aafButton.setIcon (Icon::AafExport, "Export AAF"); mixerButton.setIcon (Icon::Mixer, "Edit Mixer"); automationButton.setIcon (Icon::Automation, "Automation");
     guideToggle.setIcon (Icon::Guide, "Visual guide (show / hide)");
     pitchButton.setIcon (Icon::Pitch, "Pitch & Pitch curve"); repairButton.setIcon (Icon::Repair, "ReTouch, DeClick & Denoise [Enter]"); reharmoniserButton.setIcon (Icon::Reharm, "ReHarmoniSer [H]"); alignButton.setIcon (Icon::Align, "Align spot mics");
@@ -2403,8 +4981,9 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     playheadMode.setToggleState (app.playheadFollows, juce::dontSendNotification);
     playheadMode.setWantsKeyboardFocus (false);
     addAndMakeVisible (playheadMode);
-    waveColourBtn.setTooltip ("WaveColour. Lit: the waveforms are coloured by their sound. The hue is the pitch (red low, green middle, blue high); vivid colour is a clear note, pale colour is noise; BLACK is a thump below 100 Hz, such as a kicked mic stand. Off: ordinary waveforms. (The same in every window.)");
+    waveColourBtn.setTooltip ("WaveColour. Lit: the waveforms are coloured by their sound. The hue is the pitch (red low, green middle, blue high); vivid colour is a clear note, pale colour is noise; BLACK is a thump below 100 Hz, such as a kicked mic stand (right-click: how readily a quieter knock is drawn black - Normal, Light, Medium, Strong). Off: ordinary waveforms. (The same in every window.)");
     waveColourBtn.onClick = [this] { app.setWaveColour (! app.waveColour); };
+    waveColourBtn.onMenu = [this] { app.showWaveColourMenu (&waveColourBtn); };      // 3.61.0: how readily a knock is drawn black
     waveColourBtn.setToggleState (app.waveColour, juce::dontSendNotification);
     waveColourBtn.setWantsKeyboardFocus (false);
     addAndMakeVisible (waveColourBtn);
@@ -2415,6 +4994,13 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     waveCompressBtn.setToggleState (app.waveCompress > 0, juce::dontSendNotification);
     waveCompressBtn.setWantsKeyboardFocus (false);
     addAndMakeVisible (waveCompressBtn);
+    tuningBtn.setTooltip ("Tuning line. Lit: a lane under the take banners shows the ensemble's tuning across each take - green on pitch, red going sharp, blue going flat (+-25 c across the lane), measured while a take records and kept with it. "
+                            "Right-click: Relative (from where each take starts) or Absolute (from A = 440 Hz, or the A you set), the tracks it is measured from, show / hide. Hover over the line for the value. (The same in every window.)");                // 3.63.0
+    tuningBtn.onClick = [this] { app.setTuningShow (! app.tuningShow); };
+    tuningBtn.onMenu = [this] { app.showTuningMenu (&tuningBtn, true); };
+    tuningBtn.setToggleState (app.tuningShow, juce::dontSendNotification);
+    tuningBtn.setWantsKeyboardFocus (false);
+    addAndMakeVisible (tuningBtn);
     loopToggle.setTooltip ("Loop: when lit, Play repeats the area between marks 1 and 2 (the same marks the pitch and repair tools use) over and over until you press Stop. Key L.");
     loopToggle.onClick = [this] { loopChanged(); };
     loopToggle.setWantsKeyboardFocus (false);
@@ -2426,7 +5012,25 @@ EditWindowComponent::EditWindowComponent (AppContext& a, const juce::Uuid& id) :
     setSize (juce::jlimit (900, 1700, juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea.getWidth() - 60), 420);
 }
 
-EditWindowComponent::~EditWindowComponent() { app.clearTransportHandler (this); app.project.removeChangeListener (this); }
+EditWindowComponent::~EditWindowComponent()
+{
+    app.endVersionView (editId);                           // 3.54.0: a frozen version on show, or its mixer in use, ends with the window
+    versionStrip.reset(); app.clearTransportHandler (this); app.project.removeChangeListener (this);
+}
+
+/** 3.54.0: while a frozen version is on show (look and listen) every key of this window that changes the edit is dim; they come back with the
+    working edit. Left alone: the transport, the zoom and view keys, the score, the mixer, the markers' and the comments' keys. */
+void EditWindowComponent::applyViewLock()
+{
+    const bool work = timeline == nullptr || timeline->viewing == 0;
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &trimButton, &snipButton, &glueButton, &deleteButton, &leftButton, &rightButton, &bounceButton, &videoButton, &aafButton,
+                                 &automationButton, &pitchButton, &repairButton, &reharmoniserButton, &retimerButton, &undoFixButton, &tracksButton, &endButton, &exportProcButton,
+                                 &importButton, &alignButton, &roomToneButton, &noiseModeButton, &slipLeftToggle, &slipRightToggle, &shuffleToggle, &insertFlagToggle, &guideToggle,
+                                 &loopToggle, &ltcButton, &leadInBox, &leadInSecs, &nameEditor })
+        c->setEnabled (work);
+    if (work) { if (auto* e = edit()) leadInSecs.setEnabled (e->leadIn); refreshGuideButton(); }
+    resized(); repaint();
+}
 
 void EditWindowComponent::resized()
 {
@@ -2437,37 +5041,73 @@ void EditWindowComponent::resized()
     // the picture buttons: to the right of the time readout, on as many lines as they need (two fit in the readout's height)
     const std::vector<FlowItem> items
     {
-        { &startButton, IW, IH, 2 }, { &backButton, IW, IH, 2 }, { &playButton, IW, IH, 2 }, { &fwdButton, IW, IH, 2 }, { &endTransportButton, IW, IH, 6 }, { &playheadMode, 34, grid::btnH, 2 }, { &waveColourBtn, 34, grid::btnH, 2 }, { &waveCompressBtn, 34, grid::btnH, 2 }, { &loopToggle, 34, grid::btnH, 14 },
-        { &trimButton, IW, IH, 2 }, { &deleteButton, IW, IH, 14 },
+        { &startButton, IW, IH, 2 }, { &backButton, IW, IH, 2 }, { &playButton, IW, IH, 2 }, { &fwdButton, IW, IH, 2 }, { &endTransportButton, IW, IH, 6 }, { &playheadMode, 34, grid::btnH, 2 }, { &waveColourBtn, 34, grid::btnH, 2 }, { &waveCompressBtn, 34, grid::btnH, 2 }, { &tuningBtn, 34, grid::btnH, 2 }, { &loopToggle, 34, grid::btnH, 14 },
+        { &trimButton, IW, IH, 2 }, { &snipButton, IW, IH, 2 }, { &glueButton, IW, IH, 8 }, { &deleteButton, IW, IH, 14 },
         { &leftButton, IW, IH, 2 }, { &rightButton, IW, IH, 6 }, { &endButton, IW, IH, 14 },
         { &bounceButton, IW, IH, 2 }, { &videoButton, IW, IH, 2 }, { &aafButton, IW, IH, 2 }, { &mixerButton, IW, IH, 6 }, { &ltcButton, 74, grid::btnH, 6 }, { &guideToggle, IW, IH, 14 },
         { &automationButton, IW, IH, 14 },
         { &pitchButton, IW, IH, 2 }, { &repairButton, IW, IH, 2 }, { &roomToneButton, IW, IH, 2 }, { &noiseModeButton, IW, IH, 2 }, { &reharmoniserButton, IW, IH, 2 }, { &retimerButton, IW, IH, 10 }, { &exportProcButton, IW + 8, IH, 2 }, { &undoFixButton, IW, IH, 14 }, { &alignButton, IW, IH, 14 },
-        { &tracksButton, IW, IH, 2 }, { &importButton, IW + 8, IH, 14 }, { &feedbackButton, IW, IH, 8 }, { &markersToggle, IW, IH, 2 }, { &feedbackToggle, IW + 8, IH, 14 },
-        { &slipLeftToggle, IW + 8, IH, 2 }, { &slipRightToggle, IW + 8, IH, 6 }, { &shuffleToggle, IW, IH, 2 }, { &insertFlagToggle, IW, IH, 14 },
-        { &zoomOutButton, 34 }, { &zoomInButton, 34 }
+        { &tracksButton, IW, IH, 2 }, { &importButton, IW + 8, IH, 14 }, { &feedbackButton, IW, IH, 8 }, { &markersToggle, IW, IH, 2 }, { &feedbackToggle, IW + 8, IH, 8 }, { &scoreButton, 44, grid::btnH, 2 }, { &pictureButton, 52, grid::btnH, 14 },
+        { &slipLeftToggle, IW + 8, IH, 2 }, { &slipRightToggle, IW + 8, IH, 6 }, { &shuffleToggle, IW, IH, 2 }, { &insertFlagToggle, IW, IH, 14 }
     };
+    const std::vector<FlowItem> zoomItems { { &zoomOutButton, 34 }, { &zoomInButton, 34 } };
     // the head: the edit's name (its caption above it), then the time readout; the buttons to the right of the readout, a group never split between two lines
     const int y0 = r.getY() + 4;
+    const int btnRight = r.getRight() - grid::cornerReserve;      // (clear of the pin and sun / moon buttons in the corner)
+    // 3.73.0: the buttons on two lines whenever squeezing can do it (HeadButtons.h) - narrower buttons and gaps, and the name box 170 wide (240),
+    // then 150 when the groups may split too
+    auto nameWAt = [] (int level) { return level == 0 ? 240 : level == 1 ? 170 : 150; };
+    const auto way = headbuttons::choose (items, [&] (int level) { return btnRight - (r.getX() + nameWAt (level) + 10 + clockW + 14); });
+    const int nameW = nameWAt (way.level);
     int x = r.getX();
-    nameBlock.setBounds (x, y0, 240, nameBlock.idealHeight()); x += 240 + 10;
+    nameBlock.setBounds (x, y0, nameW, nameBlock.idealHeight()); x += nameW + 10;
     clock.setBounds (x, y0, clockW, kClockH);                  x += clockW + 14;
     int headH = juce::jmax (nameBlock.getBottom(), y0 + kClockH + 4) - r.getY();
-    const int btnRight = r.getRight() - grid::cornerReserve;      // (clear of the pin and sun / moon buttons in the corner)
     if (btnRight - x >= 300)
-        headH = juce::jmax (headH, grid::flow (juce::Rectangle<int> (x, r.getY(), btnRight - x, headH), items, true, nullptr, true));
-    else                                                       // a narrow window: the buttons go under the head, across the whole width
-        headH += grid::flow (juce::Rectangle<int> (r.getX(), r.getY() + headH, r.getWidth(), 0), items, true, nullptr, true);
-    r.removeFromTop (headH + 2);
     {
-        auto row = r.removeFromTop (22);
+        headH = juce::jmax (headH, grid::flow (juce::Rectangle<int> (x, r.getY(), btnRight - x, headH), way.items, true, nullptr, way.keepGroups));
+        lanefold::placeZoomKeys (r, zoomOutButton, zoomInButton, IH);         // 3.72.0: - and + on the second line, under the corner's buttons
+    }
+    else                                                       // a narrow window: the buttons go under the head, across the whole width
+    {
+        auto all = items; all.insert (all.end(), zoomItems.begin(), zoomItems.end());
+        headH += grid::flow (juce::Rectangle<int> (r.getX(), r.getY() + headH, r.getWidth(), 0), all, true, nullptr, true);
+    }
+    r.removeFromTop (headH + 2);
+    // 3.48.0 (asked for on 10 November 2026): one line where there were two. The versions' keys (the Edit tabs, the subheading, Freeze, Changes) come
+    // first - they stay where they are whatever the text says - then the line of text (how many takes, how long, the hint), then the lead-in box at
+    // the right. The text gives way first (it is cut short with dots); only when not even "9 Takes, 04:53" would fit - a narrow window, or many
+    // frozen versions - does the text keep a line of its own above the keys, as it had from 3.42.0.
+    constexpr int leadInW = 16 + 58 + 4 + 232, textLeast = 150;
+    auto textAndLeadIn = [this] (juce::Rectangle<int> row)
+    {
         leadInUnit.setBounds (row.removeFromRight (16));
         leadInSecs.setBounds (row.removeFromRight (58).reduced (0, 1));
         row.removeFromRight (4);
         leadInBox.setBounds (row.removeFromRight (232));
         infoLabel.setBounds (row.reduced (4, 0));
+    };
+    if (versionStrip != nullptr && r.getWidth() - leadInW - textLeast >= versionStrip->keysNeed())
+    {
+        const auto strip = r.removeFromTop (versionStrip->idealHeight());
+        versionStrip->rightReserve = leadInW + textLeast;
+        versionStrip->setBounds (strip); versionStrip->resized();           // (resized by hand: the keys' room may have changed though the strip's own size has not)
+        auto row = strip.withHeight (VersionStrip::kTabsH).reduced (0, 2);
+        row.setLeft (strip.getX() + versionStrip->keysRight() + 6);
+        textAndLeadIn (row);
+        r.removeFromTop (2);
     }
-    r.removeFromTop (4);
+    else
+    {
+        textAndLeadIn (r.removeFromTop (22));
+        r.removeFromTop (4);
+        if (versionStrip != nullptr)
+        {
+            versionStrip->rightReserve = 0;
+            versionStrip->setBounds (r.removeFromTop (versionStrip->idealHeight())); versionStrip->resized();
+            r.removeFromTop (2);
+        }
+    }
     if (viewportOwner != nullptr) { viewportOwner->setBounds (r); if (timeline != nullptr) timeline->updateSize(); }
 }
 
@@ -2479,6 +5119,7 @@ bool EditWindowComponent::isInterestedInFileDrag (const juce::StringArray& files
 
 void EditWindowComponent::filesDropped (const juce::StringArray& files, int, int)
 {
+    if (timeline->viewing > 0) { app.setNotice ("A frozen version is on show: look and listen only. Click the newest Edit key to carry on working."); return; }
     juce::Array<juce::File> list; for (auto& f : files) list.add (juce::File (f));
     fixtools::importTakes (app, juce::Uuid::null(), list, this, editId);
 }
@@ -2525,6 +5166,21 @@ juce::String EditWindowComponent::play (double from, double to, bool loop, bool 
     return app.playEdit (editId, from, to, loop, goOn);
 }
 
+juce::String EditWindowComponent::playAtmosPass()
+{
+    auto* e = edit();
+    if (e == nullptr) return "That edit no longer exists";
+    if (e->isEmpty()) return "The edit is empty: there is nothing to play through the Dolby Atmos Composer";
+    const double rate = e->sampleRate > 0.0 ? e->sampleRate : 48000.0;
+    const double from = juce::jmax (0.0, (double) e->audibleStart() / rate - kAtmosLeadSeconds);
+    const double to = (double) e->audibleEnd() / rate + kAtmosTailSeconds;
+    const auto err = app.playEdit (editId, from, to);
+    if (err.isEmpty())
+        app.setNotice ("Atmos pass: playing from " + juce::String (from, 1) + " s to " + juce::String (to, 1) + " s. The Dolby Atmos Composer writes its file while this plays; its in and out points should be "
+                       + juce::String ((double) e->audibleStart() / rate, 2) + " s and " + juce::String ((double) e->audibleEnd() / rate, 2) + " s.");
+    return err;
+}
+
 void EditWindowComponent::replayFromPlayhead()
 {
     if (! (app.isPlaying() && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId)) return;
@@ -2541,15 +5197,33 @@ void EditWindowComponent::refreshGuideButton()
     guideToggle.setToggleState (has && e->showGuide, juce::dontSendNotification);
 }
 
-void EditWindowComponent::goToEnd() { if (auto* e = edit()) goTo (e->lengthSeconds()); }
+void EditWindowComponent::goToEnd() { if (auto* e = timeline->edit()) goTo (e->lengthSeconds()); }      // (what is on show: the working edit, or a frozen version)
+
+void EditWindowComponent::transportKey (AppContext::TransportKey k)
+{
+    using K = AppContext::TransportKey;
+    switch (k)
+    {
+        case K::Start:    goTo (0.0); break;
+        case K::Back:     jumpBy (-5.0); break;
+        case K::PlayStop: togglePlay(); break;
+        case K::Forward:  jumpBy (5.0); break;
+        case K::End:      goToEnd(); break;
+    }
+}
+
+// ----------------------------------------------------------------------------- the score (3.51.0: ScoreWindow.h)
+void EditWindowComponent::scoreKey() { score::toggle (app, editId, getTopLevelComponent()); }        // (3.72.0: in ScoreWindow.h, shared with the take window's PDF key)
+void EditWindowComponent::scoreMenu() { score::showMenu (app, editId, &scoreButton); }
 
 // ----------------------------------------------------------------------------- listeners' comments
 void EditWindowComponent::showFeedbackMenu()
 {
     auto* e = edit(); if (e == nullptr) return;
-    int open = 0, done = 0; for (auto& n : e->feedback) (n.done ? done : open)++;
+    int open = 0, done = 0; for (auto& n : e->feedback) if (! n.editor) (n.done ? done : open)++;       // (the editor's own notes are not there to be ticked off)
     juce::PopupMenu m;
     m.addItem (1, "Import comments from a file...");
+    m.addItem (2, "Write a note of your own at the playhead...");          // 3.51.0: it goes out in the next listening copy, with a gold ring
     m.addSeparator();
     m.addItem (3, "Mark every comment as done", open > 0);
     m.addItem (4, "Take away the comments marked done (" + juce::String (done) + ")", done > 0);
@@ -2561,21 +5235,33 @@ void EditWindowComponent::showFeedbackMenu()
         auto* ed = safe->edit(); if (ed == nullptr) return;
         auto& app = safe->app;
         if (r == 1) safe->importFeedback();
-        else if (r == 3) { for (auto& n : ed->feedback) n.done = true; app.project.markDirty(); safe->timeline->repaint(); }
+        else if (r == 2)
+        {
+            const double at = ed->playheadSeconds;
+            feedbackui::askEditorNote ("A note of your own", "At " + timefmt::minSecText (at) + ", where the playhead is. It is kept with this version's comments, with a gold ring, and goes out in the next listening copy.",
+                                       {}, editorHand (app, safe->getTopLevelComponent(), ed->versionNumber()), false,
+                                       [safe, at] (const juce::String& who, const juce::String& text)
+                                       {
+                                           if (safe == nullptr) return;
+                                           if (auto* ed2 = safe->edit()) { feedbackui::addEditorNote (*ed2, at, who, text, {}, ed2->versionNumber()); ed2->showFeedback = true; safe->feedbackToggle.setToggleState (true, juce::dontSendNotification); safe->app.project.markDirty(); safe->timeline->repaint(); }
+                                       });
+        }
+        else if (r == 3) { for (auto& n : ed->feedback) if (! n.editor) n.done = true; app.project.refreshCommentsCopy (*ed); app.project.markDirty(); safe->timeline->repaint(); }
         else if (r == 4)
         {
-            ed->feedback.erase (std::remove_if (ed->feedback.begin(), ed->feedback.end(), [] (const FeedbackNote& n) { return n.done; }), ed->feedback.end());
+            ed->feedback.erase (std::remove_if (ed->feedback.begin(), ed->feedback.end(), [] (const FeedbackNote& n) { return n.done && ! n.editor; }), ed->feedback.end());
+            app.project.refreshCommentsCopy (*ed);             // (3.52.0: what is taken away stays away - the copy kept at the import used to bring it back at the next opening, once none were left)
             app.project.markDirty(); safe->timeline->repaint();
         }
         else if (r == 5)
         {
             juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
-                .withTitle ("Take away all comments").withMessage ("Take every listener comment off this edit? (The files they came from are not touched; you can import them again.)")
-                .withButton ("Take away").withButton ("Cancel").withAssociatedComponent (safe.getComponent()),
+                .withTitle ("Take away all comments").withMessage ("Take every listener comment off this edit, and your own notes on it? (The files the listeners' comments came from are not touched; you can import them again. Your own notes are gone for good.)")
+                .withButton ("Take away").withButton ("Cancel").withAssociatedComponent (place::anchor (safe.getComponent())),
                 [safe] (int result)
                 {
                     if (safe == nullptr || result != 1) return;
-                    if (auto* ed2 = safe->edit()) { ed2->feedback.clear(); safe->app.project.markDirty(); safe->timeline->repaint(); }
+                    if (auto* ed2 = safe->edit()) { ed2->feedback.clear(); safe->app.project.refreshCommentsCopy (*ed2); safe->app.project.markDirty(); safe->timeline->repaint(); }
                 });
         }
     });
@@ -2605,7 +5291,7 @@ void EditWindowComponent::importFeedback()
         if (auto* st2 = safe->app.props.getUserSettings()) fps = st2->getDoubleValue ("feedbackFps", 25.0);
         if (! needFps) { safe->importFeedbackFiles (files, fps); return; }
         auto* w = new juce::AlertWindow ("Timecode in this file", "The times in this file are timecode: hours:minutes:seconds:FRAMES. "
-                                         "How many frames a second does the website use? (It only moves a comment by less than a second, so a good guess is fine. 25 is usual in the UK and Europe.)", juce::MessageBoxIconType::QuestionIcon);
+                                         "How many frames a second does the website use? (It only moves a comment by less than a second, so a good guess is fine. 25 is usual in the UK and Europe.)", juce::MessageBoxIconType::QuestionIcon, place::anchor());
         const char* names[] = { "24", "25", "29.97", "30", "50", "60" }; const double vals[] = { 24, 25, 29.97, 30, 50, 60 };
         juce::StringArray items; int sel = 2; for (int i = 0; i < 6; ++i) { items.add (names[i]); if (std::abs (vals[i] - fps) < 0.01) sel = i + 1; }
         w->addComboBox ("fps", items, "Frames per second");
@@ -2622,11 +5308,30 @@ void EditWindowComponent::importFeedback()
     });
 }
 
+namespace
+{
+/** One file's comments (or one piece's, from a listening copy that held several pieces), read and matched to its edit, waiting to be put in. */
+struct IncomingComments
+{
+    juce::File file;
+    juce::String label, where;
+    feedback::Parsed p;
+    juce::Uuid editId;
+    bool several = false;
+};
+}
+
+/** 3.52.0, the user's workflow (10 November 2026): the comments say which version they are on, and the import does what follows from that.
+    - On a frozen version: into that version's lane, added to what is there. No question.
+    - On the version being worked on: one question - start the next edit and show them above it (the version is frozen as it is now, the next
+      starts out the same, the comments go to the frozen version's lane, where each can be answered), or keep them on this version.
+    So the first file of Edit 1's comments starts Edit 2, and a second listener's file of Edit 1 comments just joins the first in the lane.
+    Comments are only ever ADDED (a comment already there, by its key, is updated): until 3.51.0 the first file of an import replaced the
+    listeners' comments the version had, which threw away one listener's when the next one's file came in. */
 void EditWindowComponent::importFeedbackFiles (juce::Array<juce::File> files, double frameRate)
 {
-    juce::String report; int total = 0; bool toOthers = false;
-    std::vector<juce::Uuid> replaced;                         // edits whose old comments have been superseded by this import (the first file of a batch replaces, the rest add)
-    std::map<juce::String, std::vector<juce::File>> kept;     // the files read for each edit, saved in the project's comments folder
+    auto items = std::make_shared<std::vector<IncomingComments>>();
+    juce::String report;
     for (auto& f : files)
     {
         juce::MemoryBlock data;
@@ -2652,33 +5357,121 @@ void EditWindowComponent::importFeedbackFiles (juce::Array<juce::File> files, do
                 if (several) report += label + ": " + juce::String ((int) p.notes.size()) + " comment" + (p.notes.size() == 1 ? "" : "s") + " not imported: the edit they were made on is no longer in this project.\n";
                 continue;
             }
-            const double offset = p.hasOffset ? p.offset : (target->sampleRate > 0.0 ? (double) target->firstSample() / target->sampleRate : 0.0);
-            const double len = target->lengthSeconds();
+            IncomingComments in;
+            in.file = f; in.label = label; in.where = where; in.p = p; in.editId = target->id; in.several = several;
+            items->push_back (std::move (in));
+        }
+    }
+
+    // the edits whose comments are on the version being worked on (a file that does not say which version - an old copy, a review website's list - is taken as on it)
+    std::vector<juce::Uuid> liveOnes;
+    juce::StringArray liveNames;
+    for (auto& in : *items)
+    {
+        auto* te = app.project.findEdit (in.editId);
+        if (te == nullptr || te->isEmpty() || in.p.notes.empty()) continue;
+        if (in.p.version != 0 && in.p.version != te->versionNumber()) continue;
+        if (std::find (liveOnes.begin(), liveOnes.end(), te->id) != liveOnes.end()) continue;
+        liveOnes.push_back (te->id);
+        liveNames.add ("\"" + te->name + "\" (Edit " + juce::String (te->versionNumber()) + ")");
+    }
+
+    juce::Component::SafePointer<EditWindowComponent> safe (this);
+    auto putIn = [safe, items, report, frameRate] (std::vector<juce::Uuid> startNext) mutable
+    {
+        if (safe == nullptr) return;
+        auto& self = *safe;
+        auto& app = self.app;
+        std::map<juce::String, int> frozenAs;                    // edit id -> the number its live version was frozen as, just now
+        juce::StringArray started;
+        for (auto& id : startNext)
+            if (auto* te = app.project.findEdit (id))
+                if (! te->isEmpty())
+                {
+                    const int n = freezeLiveVersion (app, *te);
+                    frozenAs[id.toString()] = n;
+                    started.add ("\"" + te->name + "\": Edit " + juce::String (n) + " is kept as it was, and you are now in Edit " + juce::String (te->versionNumber()));
+                }
+        int total = 0; bool toOthers = false, toLanes = false;
+        std::map<juce::String, std::vector<juce::File>> kept;     // the files read for each edit's live version, saved in the project's comments folder
+        for (auto& in : *items)
+        {
+            auto& p = in.p;
+            auto* target = app.project.findEdit (in.editId);
+            if (target == nullptr) continue;
+            int version = p.version;
+            const auto fz = frozenAs.find (target->id.toString());
+            const bool justFrozen = fz != frozenAs.end() && (version == 0 || version == fz->second);
+            if (justFrozen) version = fz->second;
+            // the comments were made on a version of the edit (the listening copy says which): they go to that version - the live one, or a frozen one's lane
+            EditDef* versionEdit = target;
+            juce::String versionNote;
+            if (version > 0 && version != target->versionNumber())
+            {
+                if (auto* ve = target->versionEdit (version)) { versionEdit = ve; versionNote = " (on Edit " + juce::String (version) + ": its lane above the timeline)"; }
+                else versionNote = " (made on Edit " + juce::String (version) + ", which this project does not have: put on this version)";
+            }
+            else if (version == 0 && ! target->versions.empty()) versionNote = " (the file does not say which version: put on this one)";
+            const double offset = p.hasOffset ? p.offset : (versionEdit->sampleRate > 0.0 ? (double) versionEdit->firstSample() / versionEdit->sampleRate : 0.0);
+            const double len = versionEdit->lengthSeconds();
             int late = 0;
             for (auto& n : p.notes) { n.seconds += offset; if (len > 0.0 && n.seconds > len + 2.0) ++late; }
             int updated = 0;
-            if (std::find (replaced.begin(), replaced.end(), target->id) == replaced.end())
-            {   // a new set of comments supersedes the old one; a tick ("done") on a comment that is still in the new set is kept
-                replaced.push_back (target->id);
-                auto oldNotes = target->feedback; target->feedback.clear();
-                for (auto& n : p.notes) for (auto& o : oldNotes) if (o.key == n.key && o.done) n.done = true;
-            }
-            kept[target->id.toString()].push_back (f);
-            const int added = feedback::merge (target->feedback, p.notes, &updated);
-            target->showFeedback = true;
+            const int added = feedback::merge (versionEdit->feedback, p.notes, &updated);     // added to what is there: another listener's comments are never replaced
+            if (versionEdit == target) { kept[target->id.toString()].push_back (in.file); target->showFeedback = true; }
+            else { toLanes = true; target->showFeedback = true; if (auto* v = target->version (version)) v->laneShown = true; }
             total += added;
-            if (target != edit()) toOthers = true;
-            report += label + ": " + juce::String (added) + " new comment" + (added == 1 ? "" : "s") + " from " + juce::String ((int) p.notes.size()) + " in the file" + where + (several ? " (on the edit '" + target->name + "')" : juce::String())
+            if (target != self.edit()) toOthers = true;
+            report += in.label + ": " + juce::String (added) + " new comment" + (added == 1 ? "" : "s") + " from " + juce::String ((int) p.notes.size()) + " in the file" + in.where + versionNote + (in.several ? " (on the edit '" + target->name + "')" : juce::String())
                     + (updated > 0 ? ", " + juce::String (updated) + " already there and updated" : juce::String())
                     + (p.format == "marker list" ? ". Timecode read at " + juce::String (frameRate) + " frames a second" : juce::String())
                     + (late > 0 ? ". " + juce::String (late) + " fall after the end of the edit" : juce::String()) + ".\n";
         }
-    }
-    for (auto& id : replaced) if (auto* te = app.project.findEdit (id)) app.project.saveCommentsCopy (*te, kept[id.toString()]);
-    app.project.markDirty();
-    if (timeline != nullptr) timeline->repaint();
-    juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (total > 0 ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon)
-        .withTitle ("Comments").withMessage (report.trim() + (total > 0 ? "\n\nThe flags are along the top of the timeline. Click one to read it." + juce::String (toOthers ? " Comments on other pieces are on their own edits: open those edits to see them." : "") : juce::String())).withButton ("OK").withAssociatedComponent (this), nullptr);
+        for (auto& kv : kept) if (auto* te = app.project.findEdit (juce::Uuid (kv.first))) app.project.saveCommentsCopy (*te, kv.second);
+        app.project.markDirty();
+        if (! started.isEmpty()) { app.project.changed(); if (app.refreshTitles) app.refreshTitles(); }
+        if (safe == nullptr) return;                              // (changed() can rebuild windows)
+        if (self.timeline != nullptr) self.timeline->repaint();
+        if (self.versionStrip != nullptr) { self.versionStrip->refreshFromEdit(); self.resized(); }
+        juce::String tail;
+        if (! started.isEmpty()) tail << "\n\n" << started.joinIntoString ("\n") << ".";
+        if (total > 0)
+            tail << "\n\n" << (toLanes ? "The comments are in the version's lane above the timeline. Click one to read it and to write your reply."
+                                       : "The flags are along the top of the timeline. Click one to read it.")
+                 << (toOthers ? " Comments on other pieces are on their own edits: open those edits to see them." : "");
+        juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (total > 0 ? juce::MessageBoxIconType::InfoIcon : juce::MessageBoxIconType::WarningIcon)
+            .withTitle ("Comments").withMessage ((report.trim() + tail).trim()).withButton ("OK").withAssociatedComponent (place::anchor (safe.getComponent())),
+            nullptr);
+    };
+
+    if (liveOnes.empty()) { putIn ({}); return; }
+    const bool one = liveOnes.size() == 1;
+    auto* first = app.project.findEdit (liveOnes[0]);
+    const int n = first != nullptr ? first->versionNumber() : 1;
+    juce::String msg;
+    if (one)
+        msg << "These comments are on Edit " << n << " of \"" << (first != nullptr ? first->name : juce::String()) << "\" - the version you are working on.\n\n"
+            << "Start Edit " << (n + 1) << " and show them above it?\n\n"
+            << "Edit " << n << " is then kept exactly as it is now, Edit " << (n + 1) << " starts out the same, and the comments sit in the Edit " << n
+            << " lane above the timeline. Click one to read it and write your reply as you make the changes.\n\n"
+            << "Or keep them on Edit " << n << " and carry on working in it.";
+    else
+        msg << "These comments are on the version you are working on of:\n   " << liveNames.joinIntoString ("\n   ") << "\n\n"
+            << "Start the next edit of each and show the comments above it?\n\n"
+            << "Each version is then kept exactly as it is now, the next starts out the same, and the comments sit in the kept version's lane above the timeline. "
+            << "Click one to read it and write your reply as you make the changes.\n\n"
+            << "Or keep them on these versions and carry on working in them.";
+    juce::AlertWindow::showAsync (juce::MessageBoxOptions().withIconType (juce::MessageBoxIconType::QuestionIcon)
+        .withTitle (one ? "Comments on Edit " + juce::String (n) : juce::String ("Comments on the versions you are working on"))
+        .withMessage (msg)
+        .withButton (one ? "Start Edit " + juce::String (n + 1) : juce::String ("Start the next edits"))
+        .withButton (one ? "Keep on Edit " + juce::String (n) : juce::String ("Keep on these versions"))
+        .withButton ("Cancel").withAssociatedComponent (place::anchor (this)),
+        [putIn, liveOnes] (int r) mutable
+        {
+            if (r == 1) putIn (liveOnes);
+            else if (r == 2) putIn ({});
+        });
 }
 
 void EditWindowComponent::showTracksMenu()
@@ -2784,7 +5577,7 @@ void EditWindowComponent::checkMixerStrips()
                       "Yes: the tracks come back (without a microphone input), with a strip in every mixer, and play.\n"
                       "No: the audio of those tracks stays silent.")
         .withButton ("Yes, add the strips").withButton ("No, leave them silent")
-        .withAssociatedComponent (this),
+        .withAssociatedComponent (place::anchor (this)),
         [safe = juce::Component::SafePointer<EditWindowComponent> (this), this, id, missing] (int result)
         {
             if (safe == nullptr) return;
@@ -2817,6 +5610,7 @@ void EditWindowComponent::togglePlay()
 bool EditWindowComponent::loopRange (double& from, double& to) const
 {
     auto* e = app.project.findEdit (editId);
+    if (timeline != nullptr && timeline->viewing > 0) return false;       // (3.54.0: marks 1 and 2 are the working edit's)
     if (e == nullptr || e->fixIn < 0.0 || e->fixOut <= e->fixIn) return false;
     from = e->fixIn; to = e->fixOut;
     return true;
@@ -2839,6 +5633,7 @@ int EditWindowComponent::deskActState (const juce::String& what) const
 
 void EditWindowComponent::deskAct (const juce::String& what)
 {
+    if (timeline->viewing > 0 && what != "markers" && what != "feedback") { app.setNotice ("A frozen version is on show: look and listen only. Click the newest Edit key to carry on working."); return; }
     if (what == "mark1") setFixMark (true);
     else if (what == "mark2") setFixMark (false);
     else if (what == "align") { if (app.showAlign) app.showAlign (true, editId); }
@@ -2890,6 +5685,7 @@ void EditWindowComponent::trimSelected()
     Shift + 4 (insert): cut what is there in two and push everything after it later. */
 void EditWindowComponent::placeFromTakeWindow (bool insert)
 {
+    if (timeline->viewing > 0) { app.setNotice ("A frozen version is on show: look and listen only. Click the newest Edit key to carry on working."); return; }
     TakeWindowDef* best = nullptr;
     for (auto& w : app.project.takeWindows)
         if (w->targetEdit == editId && w->findGroup (w->editTake) != nullptr && w->editIn >= 0.0 && w->editOut > w->editIn)
@@ -2931,7 +5727,9 @@ void EditWindowComponent::moveSelected (int delta)
     const int i = e->indexOf (timeline->selectedRegion);
     if (i < 0) return;
     if (app.isPlaying()) app.stopPlayback();
+    const editversions::Riders riders (*e);
     e->moveRegion (i, i + delta);
+    riders.carry (*e);                                     // (3.47.0: what lay over the pieces goes where they go)
     app.project.changed();
 }
 
@@ -2979,6 +5777,43 @@ void EditWindowComponent::snipAtPlayhead()
     timeline->repaint();
 }
 
+/** 3.35.0, glue mode (the glue button, F3; Esc or F3 again leaves it): the snips are lit and the cursor is the glue pot; a click on one glues it. */
+void EditWindowComponent::setGlueMode (bool on)
+{
+    timeline->setGlueMode (on);
+    glueButton.setToggleState (on, juce::dontSendNotification);
+    if (on)
+    {
+        int n = 0; if (auto* e = edit()) for (int k = 1; k < (int) e->regions.size(); ++k) if (e->isSnipJoin (k)) ++n;
+        app.setNotice (n == 0 ? juce::String ("Glue mode: there are no snips in this edit (F1 makes one). The glue button, F3 or Esc leaves glue mode.")
+                              : "Glue mode: click a snip (its \"sn\" flag or its crossfade, lit in yellow) to glue it back together, as though it had never been made. The glue button, F3 or Esc leaves glue mode.");
+    }
+    else app.setNotice ("Glue mode off.");
+}
+
+/** 3.35.0: the snip at join k glued back together (EditDef::glueSnip): one piece again, the take playing straight on. Undo brings the snip back. */
+void EditWindowComponent::glueSnip (int k)
+{
+    auto* e = edit();
+    if (e == nullptr || ! e->isSnipJoin (k)) return;
+    const double rate = e->sampleRate > 0 ? e->sampleRate : 48000.0;
+    const double t = (double) e->editPointSample (k) / rate;
+    const auto& a = e->regions[(size_t) k - 1]; const auto& b = e->regions[(size_t) k];
+    const juce::int64 rolled = (a.startSample - a.srcIn) - (b.startSample - b.srcIn);    // > 0: a moment had been rolled out at the snip (it comes back, and what follows moves later)
+    if (rolled != 0 && app.isPlaying() && app.playInfo.kind == AppContext::PlayInfo::Kind::Edit && app.playInfo.id == editId) app.stopPlayback();   // (the timing changes)
+    juce::String why;
+    const int i = e->glueSnip (k, why);
+    if (i < 0) { app.setNotice ("Glue: " + why); return; }
+    timeline->selectedJoin = -1; timeline->selectedRegion = e->regions[(size_t) i].id; timeline->selectedRegions = { timeline->selectedRegion };
+    app.project.changed();
+    const auto ms = juce::String (std::abs ((double) rolled) / rate * 1000.0, 0);
+    app.setNotice ("Snip at " + formatTimeShort (t, 3) + " glued: the take plays straight on there again"
+                   + (rolled > 0 ? " (the " + ms + " ms rolled out of it is back; what follows moved " + ms + " ms later)"
+                                 : rolled < 0 ? " (the " + ms + " ms it played twice has gone; what follows moved " + ms + " ms earlier)" : juce::String())
+                   + ". Undo brings the snip back.");
+    timeline->repaint();
+}
+
 /** P: with pieces selected, marks 1 and 2 go to the very start of the first and the very end of the last of them (sample-exact). */
 void EditWindowComponent::markWholeSelected()
 {
@@ -3016,13 +5851,41 @@ bool EditWindowComponent::keyPressed (const juce::KeyPress& k)
     const auto c = juce::CharacterFunctions::toLowerCase (k.getTextCharacter());
     if (k == juce::KeyPress::homeKey) { goTo (0.0); return true; }
     if (k == juce::KeyPress::endKey)  { goToEnd();  return true; }
+    if (timeline->viewing > 0)                                           // 3.54.0: a frozen version is on show - only the keys that look and listen
+    {
+        if (k == juce::KeyPress::escapeKey)                              // Esc: back to the working edit (the mixer stays as it is)
+        {
+            const auto err = app.showVersion (editId, 0, false);
+            if (err.isNotEmpty()) showError ("Edit", err);
+            return true;
+        }
+        if (c == '.' || c == '>') { app.changeWaveZoom (1.4f);        return true; }
+        if (c == ',' || c == '<') { app.changeWaveZoom (1.0f / 1.4f); return true; }
+        if (k == juce::KeyPress::spaceKey) { if (! spaceIsForRecording()) togglePlay(); return true; }
+        if (k == juce::KeyPress::leftKey)  { timeline->zoom (1.0 / 1.4);          return true; }
+        if (k == juce::KeyPress::rightKey) { timeline->zoom (1.4);                return true; }
+        if (k == juce::KeyPress::upKey)    { timeline->zoomVertical (1.0 / 1.25); return true; }
+        if (k == juce::KeyPress::downKey)  { timeline->zoomVertical (1.25);       return true; }
+        if (c == 'c' && ! k.getModifiers().isAnyModifierKeyDown()) { timeline->centreOnPlayhead(); return true; }
+        app.setNotice ("Edit " + juce::String (timeline->viewing) + " is frozen: look and listen only. Click the newest Edit key (or press Esc) to carry on working.");
+        return true;
+    }
     if (c == 'p') { markWholeSelected(); return true; }
     if ((c == '1' || c == '2') && ! k.getModifiers().isAnyModifierKeyDown()) { setFixMark (c == '1'); return true; }
     if (k == juce::KeyPress::F1Key && ! k.getModifiers().isAnyModifierKeyDown()) { snipAtPlayhead(); return true; }
+    if (k == juce::KeyPress::F3Key && ! k.getModifiers().isAnyModifierKeyDown()) { setGlueMode (! timeline->glueMode); return true; }      // 3.35.0
+    if (k == juce::KeyPress::escapeKey && timeline->glueMode) { setGlueMode (false); return true; }
     if (c == '5' && ! k.getModifiers().isAnyModifierKeyDown())            // 5: take the 1 / 2 flags away; a piece selected whole is then what the process windows load
     {
         if (auto* e = edit()) { e->fixIn = -1.0; e->fixOut = -1.0; e->fixTracks.clear(); app.project.changed(); }
         return true;
+    }
+    if (timeline->guideIsSelected())                                     // 3.43.0: the guide's name box is selected - these size the guide alone
+    {
+        if (c == '.' || c == '>') { timeline->guideWaveBy (1.4f);        return true; }
+        if (c == ',' || c == '<') { timeline->guideWaveBy (1.0f / 1.4f); return true; }
+        if (k == juce::KeyPress::upKey)   { timeline->guideHeightBy (1.0 / 1.25); return true; }
+        if (k == juce::KeyPress::downKey) { timeline->guideHeightBy (1.25);       return true; }
     }
     if (c == '.' || c == '>') { app.changeWaveZoom (1.4f);        return true; }          // . bigger waveforms
     if (c == ',' || c == '<') { app.changeWaveZoom (1.0f / 1.4f); return true; }          // , smaller
@@ -3059,7 +5922,11 @@ void EditWindowComponent::timerCallback()
     playButton.setButtonText (app.isPlaying() ? "Stop [Space]" : "Play [Space]");
     if (playheadMode.getToggleState() != app.playheadFollows) playheadMode.setToggleState (app.playheadFollows, juce::dontSendNotification);
     if (waveColourBtn.getToggleState() != app.waveColour) { waveColourBtn.setToggleState (app.waveColour, juce::dontSendNotification); repaint(); }
+    if (tuningBtn.getToggleState() != app.tuningShow) tuningBtn.setToggleState (app.tuningShow, juce::dontSendNotification);      // (3.63.0)
+    if (shownKnock != knockweight::level().load()) { shownKnock = knockweight::level().load(); waveColourBtn.repaint(); }     // (3.61.0: its dots)
     if (waveCompressBtn.getToggleState() != (app.waveCompress > 0)) { waveCompressBtn.setToggleState (app.waveCompress > 0, juce::dontSendNotification); repaint(); }
+    if (app.windowIsOpen) { const bool on = app.windowIsOpen (score::windowKey (editId)); if (scoreButton.getToggleState() != on) scoreButton.setToggleState (on, juce::dontSendNotification); }
+    if (const bool on = video::pictureOpen (app, editId); pictureButton.getToggleState() != on) { pictureButton.setToggleState (on, juce::dontSendNotification); timeline->repaint(); }     // (3.68.0: lit while the picture is open)     // (lit while the score is open)
     if (app.windowIsOpen)         // Trim and Bounce Out are lit only while their window is open (closing the Bounce Out window also ends a bounce that is running)
     {
         const bool trimOpen = app.windowIsOpen ("trim:" + editId.toString()), bounceOpen = app.windowIsOpen ("bounce:" + editId.toString());
@@ -3067,8 +5934,10 @@ void EditWindowComponent::timerCallback()
         if (bounceButton.getToggleState() != bounceOpen) bounceButton.setToggleState (bounceOpen, juce::dontSendNotification);
     }
     clock.setSampleRate (app.engine.getSampleRate());
+    if (timeline != nullptr) timeline->followRestLines();                  // 3.48.0: the dashed line of a lane with no points lies where its control stands
     if (auto* e = edit())                                                  // (an undo, or another window, may have changed the lead-in)
     {
+        if (feedbackToggle.getToggleState() != e->showFeedback) feedbackToggle.setToggleState (e->showFeedback, juce::dontSendNotification);      // (3.54.0: an import switches the comments on)
         if (leadInBox.getToggleState() != e->leadIn) { leadInBox.setToggleState (e->leadIn, juce::dontSendNotification); leadInSecs.setEnabled (e->leadIn); }
         if (! leadInSecs.hasKeyboardFocus (true) && std::abs (leadInSecs.getText().getDoubleValue() - e->leadInSeconds) > 0.004) leadInSecs.setText (juce::String (e->leadInSeconds, 2), false);
     }

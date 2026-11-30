@@ -36,6 +36,12 @@ struct TrackDef
     /** Spot-mic time alignment (see timealign::analyse): the track's role - 0 not used, 1 main, 2 spot, 3 distance. The role belongs to the track
         (where the mic is in the set-up); the delays and measurements belong to each piece (Project::alignSets). */
     int          alignRole = 0;
+    /** 3.57.0: the microphones whose audio goes on this track, as the import reads them from the file names (compared without capitals, the words
+        joined by single spaces: see tracklayout::canon) - remembered when an import is laid out like another take window, so a track renamed, or
+        a mic whose name the matching could not see, is found again for the next piece. 'mics': files that go on the track whole (a mono file on a
+        mono track, a stereo file on a stereo track); 'micsLeft' / 'micsRight': the mono files that go on the left / right side of a stereo track.
+        Most of what the layout knows does not need these: it is read from the take files' own original names (TakeFile::sourceName). */
+    juce::StringArray mics, micsLeft, micsRight;
 
     TrackDef() { inputs.fill (-1); }
 
@@ -118,7 +124,9 @@ struct ClickDef
 
 /** An Int Bus (fed by audio tracks / other Int Buses, goes to tracks and buses) or an Ext Bus
     (fed by tracks / Int Buses, MUST go to driver outputs or nowhere). */
-struct BusDef { juce::Uuid id; juce::String name; bool external = false; juce::uint32 colour = 0; };
+/** An Int Bus or an Ext Bus. 3.39.0: its channel format (Surround.h); stereo unless it is made or changed to a surround format (saved as "format",
+    only when not stereo, so an older project and an older fermata both read stereo). */
+struct BusDef { juce::Uuid id; juce::String name; bool external = false; juce::uint32 colour = 0; BusFormat format = BusFormat::Stereo; };
 
 /** A VCA fader: one of up to 16, numbered 1 .. 16 (the number is kept when others are removed). It carries no audio: in each mixer it controls the level of the audio tracks and
     Int Buses chosen for it there (see VcaState). Written "4 - Strings" when it has a name. */
@@ -164,6 +172,11 @@ public:
     int    ltcOutFormat = 1;                  // see LtcGenerator::formatInfo (1 = 25 fps)
     int    ltcOutStartMode = 0;               // 0 = starts at the time of day on this computer's clock, 1 = starts at ltcOutStartSeconds
     double ltcOutStartSeconds = 0.0;
+    // 3.56.0: timecode as MIDI (MTC) - the MIDI port it comes in on (then ltcInput is kMaxInputs - 1: the LTC the engine makes from it) and the
+    // MIDI port Fermata's own is sent on as well as, or instead of, ltcOutput. By the port's name (as rtpMIDI names its session). Empty: none.
+    juce::String ltcInPort, ltcOutPort;
+    /** 3.57.0: the take window takes were last imported into (an import laid out "like another take window" offers it first). Null = none yet. */
+    juce::Uuid lastImportWindow;
     // ---- spot-mic alignment (the Align window): every piece keeps its own set (a take window's id -> its set; an edit measured in post: the edit's id)
     std::map<juce::String, AlignSet> alignSets;
     juce::String alignActive;                 // whose set the mixers use now: the piece being recorded, played or worked on (set by the program)
@@ -246,6 +259,12 @@ public:
         engine is at another rate. 0 = not chosen: a project from before 3.9.0, whose rate audioRate() then takes from its takes (and saves); one with no
         takes is asked for it. Changed only while the project has no takes. Saved in the project file; not an undo step. */
     double sampleRate = 0.0;
+    /** 3.40.0: the post-fader insert slot (Project menu > Post-fader slots): every audio track and bus gets one more insert slot, AFTER its fader
+        (StripState / BusState slots[kPostSlot]), shown under the fader. While this is off the slots are hidden and the engine leaves them out of the
+        sound (a plug-in kept in one stays there, settings and all, for when it is switched on again). Saved as "postFaderSlots" (only when on). */
+    bool postFaderSlots = false;
+    /** The plug-ins sitting in post-fader slots, "name on channel" (for the question before the slots are switched off). Message thread. */
+    juce::StringArray postSlotPlugins() const;
     /** Missing audio files the user chose to ignore for good (3.15.0: "Ignore missing files permanently" when the project opens), by full path: the
         missing-file checks (at the open, Find missing audio files) leave them out. A file that is there again is used as before. Saved with the
         project as "ignoredMissingAudio"; Project menu > "Look for the ignored missing files again" empties it. Not an undo step. */
@@ -286,7 +305,26 @@ public:
     /** Gives the track its inputs: channel 0 gets 'first', channel 1 gets first+1, ... (clipped to the inputs that exist). */
     void assignInputsFrom (TrackDef&, int first) const;
     void removeTrack (int index);
-    BusDef& addBus (const juce::String& busName, bool external = false);
+    /** 3.58.0: strips about to leave the project (tracks, a bus, a VCA): in every mixer, a bus or VCA moved right after one of them takes the strip
+        before it instead (MixerState::stripPlaces, StripOrder.h), so it stays where it is in the window. Called by the removals here. */
+    void forgetStrips (const std::vector<juce::Uuid>& going);
+    BusDef& addBus (const juce::String& busName, bool external = false, BusFormat format = BusFormat::Stereo);
+    /** 3.39.0: the channel format of a bus (stereo for anything else: an audio track, an unknown id). */
+    BusFormat busFormat (const juce::Uuid&) const;
+    /** 3.39.0: changes a bus's format. A surround Ext Bus is never a main output (the mixers' 'Main' and talkback stay stereo), so its Main tick goes;
+        the monitor formats (+ headphones) only suit an Ext Bus. Every plug-in on the bus, and in the sends going into it, is prepared again for the
+        new layout (applySlotLayouts). False if the format does not suit that bus (or there is no such bus). */
+    bool setBusFormat (const juce::Uuid& bus, BusFormat);
+    /** 3.39.0: the layout a plug-in in each insert slot is prepared with (see InsertSlot::setLayout): a bus's own slots get its format; a send's (and an
+        output's) slots get the format of where it goes, as that is what they process; a strip's own slots stay stereo. Cheap when nothing changed
+        (called by syncMixers, so on every plan the engine builds). Message thread. */
+    void applySlotLayouts();
+    /** 3.39.0: a plug-in that joins the live Dolby Atmos mix by itself (the Dolby Atmos Composer, its Beams, Spacelab and its Beams): a render copy
+        must not start one (cloneForRender), since only one Composer can run on a computer and a copy of a Beam would join the live mix. */
+    enum class AtmosLink { None, Composer, Beam, Spacelab };
+    static AtmosLink atmosLinkOf (const juce::String& pluginDescription);
+    /** Whether any mixer of the project has the Dolby Atmos Composer in an insert. */
+    bool hasAtmosComposer() const;
     void removeBus (int index);
     /** Moves a bus up (-1) or down (+1) among the buses of its own kind (Int or Ext). */
     void moveBus (int index, int delta);
@@ -341,6 +379,10 @@ public:
     EditDef* findEdit (const juce::Uuid&);
     EditDef* editForWindow (const juce::Uuid& windowId);   // the first edit made from this take window
     TakeGroup* findTake (const juce::Uuid& windowId, const juce::Uuid& takeId);
+    /** 3.76.0: the original recording behind one track of a piece that does not remember it itself (RegionFile::before is empty: an fx clip made
+        before 3.76.0) - the take's own file for that track, or, when the take is no longer in its take window, the file another piece of the
+        same take in this edit still plays whole. False: not known. For EditDef::revertToOriginal / takeOffFiles. */
+    bool originalFileOf (const EditDef&, const EditRegion&, const RegionFile&, RegionFile::Before& out);
     TrackDef* findTrack (const juce::Uuid&);
     /** The tracks an edit shows, in its own order (all project tracks when the edit has no list of its own). Ids that no longer exist are skipped. */
     std::vector<const TrackDef*> editTracks (const EditDef&) const;
@@ -359,7 +401,6 @@ public:
     /** Gives the edit its own track list (the current project order) if it has none yet. */
     void materialiseEditTracks (EditDef&) const;
     TakeWindowDef* findTakeWindow (const juce::Uuid&);
-    juce::Array<int> inputsOfTrack (const TrackDef&) const;
 
     /** Moves clips of a take window from one track to another, the takes staying where they are in time (an import that put them on new tracks of
         their own): the clip each of 'takes' has on 'fromTrack' goes onto 'toTrack' (a take with none there is passed over). The pieces of edits made
@@ -392,6 +433,10 @@ public:
     juce::var mixSnapshot (const MixerState&, bool withInserts) const;
     /** Puts such a balance onto a mixer (its master level and output pair are left alone). */
     void applyMix (MixerState& to, const juce::var& snapshot, double sampleRate, int maxBlock, const MixParts& parts = {});
+    /** 3.52.0: the plug-ins a snapshot (mixSnapshot with inserts) names, not bypassed, that 'm' - a mixer the snapshot was applied to - does not
+        have running: the ones that would not start. For a render of a frozen version, which goes through the mixer as it was frozen. The
+        channels' and buses' own slots are looked at (the post-fader slot too), not the slots of their sends. */
+    juce::StringArray pluginsMissingFromSnapshot (const MixerState& m, const juce::var& snapshot) const;
 
     /** Makes sure every mixer has a strip per track and a return per effects channel. */
     void syncMixers();
@@ -402,9 +447,23 @@ private:
 public:
     /** The program sets this: strips created from now on have their output button on (so a new track is heard). Saved projects keep what they saved. */
     bool newStripsToMain = false;
+    /** The program sets this when it only ever reads the project, which another program writes (fermata:Live's Fixer): load() then mends nothing on
+        disk - a file it cannot read is read from its .bak, but neither is moved or copied (see filesync::readJsonWithBackup). */
+    bool readOnlyLoads = false;
 
     // --- preamps ---
+    /** Sets an input's preamp (and sends it to the hardware). 3.60.0: on an input of a stereo-linked pair, the other input is set the same. */
     void setPreamp (int inputIndex, const PreampSettings&);
+    /** 3.60.0 (asked for on 23 November 2026): stereo-linked preamps - pairs of driver inputs (left, right) whose preamp controls move together:
+        whatever the program sets on one (setPreamp: the main window's strips, the Stream Deck, the control surface) is set on the other too.
+        Only the preamp controls: tracks, monitoring and everything else treat the two inputs as before. What the hardware reports by itself
+        (adoptPreamp) is not copied. Saved with the project ("preampLinks"); a pair with an input the driver no longer has does nothing. */
+    std::vector<std::pair<int, int>> preampLinks;
+    int  preampPartner (int input) const noexcept;        // the other input of its pair, or -1
+    bool isPreampLeft (int input) const noexcept;         // the left input of a pair
+    /** Makes a pair (any pair either input was in goes); the right input takes the left one's settings at once. False if they cannot be paired. */
+    bool linkPreamps (int left, int right);
+    void unlinkPreamps (int input);
     /** Records what the hardware reports, without sending anything back to it. */
     void adoptPreamp (int inputIndex, const PreampSettings&);
     std::vector<PreampDeviceCfg> preampDevices;       // the Merging devices whose preamps Fermata controls (see Ravenna.h)
@@ -430,9 +489,35 @@ public:
         A new import REPLACES the copy. Folders of edits that are gone are left alone. */
     juce::File commentsFolderFor (const EditDef& e) const;
     void saveCommentsCopy (const EditDef& e, const std::vector<juce::File>& importedFiles) const;
-    void restoreSavedComments();                    // after a project is opened: an edit with no comments of its own gets its saved copy back
+    void restoreSavedComments();                    // after a project is opened: an edit with no comments of its own gets its saved copy back (3.52.0: never one that has frozen versions)
+    /** 3.52.0: the copy made to match the edit's comments as they are now - after they were taken away, or went to a frozen version: gone when
+        the edit has none (so they are not "given back" at the next opening), rewritten otherwise. Nothing is done when no copy was ever kept. */
+    void refreshCommentsCopy (const EditDef& e) const;
+    /** 3.53.0: what is written ABOUT a take while it records - the markers made on it, its bars, its name, its note, Dud - kept safe during the
+        take. The project is not saved while a take records (the disk is the recording's), so until now these were lost with the program if it
+        stopped before Stop, though the sound was kept. saveTakeNotes writes them to <project folder>/Recovery/take-<id>.json (a small file, and
+        only when something changed since it was last written; false when a write failed). When a project is opened, recoverTakeNotes gives
+        them back to a take that was still recording when the program stopped (saved with length 0) - markers by their id, the other things
+        where the take has none - and removes the files of takes that ended as they should. Returns how many takes got something back. */
+    juce::File takeNotesFile (const juce::Uuid& takeId) const;
+    bool saveTakeNotes (const TakeWindowDef&, const TakeGroup&);
+    int recoverTakeNotes();
+    /** Removes the files of every take but this one (a take that has just started: the ones before it are whole in the project). */
+    void forgetTakeNotes (const juce::Uuid& keep);
+    /** 3.54.0: an edit's mixer as the person has it, kept in a file for as long as the mixer is showing an older version's settings instead
+        ("+ Mixer" on a frozen version's key in the Edit window: look and listen). If the program stops meanwhile - or the project is saved
+        with the older settings in the mixer - the file is what the working mixer is put back from when the project is next opened
+        (AppContext::restoreStashedMixers). <project folder>/Recovery/mixer-<mixer id>.json; false when it could not be written. */
+    juce::File mixerStashFile (const juce::Uuid& mixerId) const;
+    bool stashMixer (const MixerState&, const juce::var& workingState);
+    void dropMixerStash (const juce::Uuid& mixerId);
     juce::File processingFolder() const;            // Processing Media: audio sent out with "Export for Processing"
     juce::File bouncedFolder() const;                // Bounced Media
+    /** 3.51.0: the scores. Each edit can have one PDF (EditDef::score); the file is COPIED into the project's "PDFs" folder when it is chosen, so
+        that it is copied, moved and archived with the project. addScore returns an error text, or "" when the edit now has that score. */
+    juce::File pdfsFolder() const;                   // PDFs
+    juce::File scoreFileFor (const EditDef&) const;  // the edit's score in that folder (a file that may not exist), or no file when it has none
+    juce::String addScore (EditDef&, const juce::File& pdf);
     juce::File masteredFolder() const;               // Bounced Media/Mastered Audio
     void createFolders() const;
     /** After a crash or power cut: recordings that were still being made have a header that says 'empty'. Puts the headers right and the takes' lengths,
@@ -478,9 +563,16 @@ public:
     struct WindowFile { juce::String rel; juce::String hash; };
     std::map<juce::String, WindowFile> windowFiles;     // window id -> its file (path from the project folder)
     std::vector<juce::var> missingWindowRefs;            // listed by the project file but not readable when it was opened: kept in the list so nothing is forgotten
+    /** 3.46.1: the Mastering window's entries (the Virtual Master's items, the CD's clips) of edits whose file could not be read when the project was
+        opened (missingWindowRefs), as the project file had them, each with its place in its list. They are not in 'mastering' - the windows only show
+        edits that are there - but every save writes them back where they were, so an edit whose file is put back has its file name, tags, ISRC, pause
+        and place on the CD again. (They used to be dropped at the open, and the next save wrote the project without them.) */
+    struct ParkedMastering { int index = 0; juce::var entry; };
+    std::vector<ParkedMastering> parkedMasterItems, parkedDdpClips;
     std::function<void()> onNewWindow;                   // the program sets this: called when an edit, take window or mixer is made, so its file is written at once
     std::function<void (MixerState&)> beforeInsertsReplaced;   // 3.27.1: the program sets this: called before applyMix replaces a mixer's plug-ins (their windows must close first)
     juce::StringArray loadNotes;                         // things to tell the person after the project was opened
+    juce::String lastTakeNotes;                          // message thread: what saveTakeNotes last wrote (take id, then the text)
     /** The program sets this while a project opens: called now and then with what is being read and how far it has got (0..1, < 0 = not known),
         so a "please wait" window can show it. Nothing else depends on it. */
     std::function<void (const juce::String& what, double progress)> loadProgress;
@@ -490,6 +582,10 @@ public:
     /** Reads a .fmedit / .fmtake file (from another project, or a copy) and adds it. Same-named windows get a number, ids that clash are renewed, tracks are matched by name.
         'missingFiles' (optional) is told how many of the audio files the imported window uses cannot be found. */
     bool importWindowFile (const juce::File&, juce::String& message, juce::Uuid* newId = nullptr, int* missingFiles = nullptr);
+    /** 3.82.0: a mixer written out in words, a line for each strip and bus that carries anything: its levels, MUTE and SOLO, its plug-ins
+        (and which are bypassed), where its output goes and every send with its level. For the log (a render writes the sheet of the mixer it
+        renders) - what the mixer IS, read from the mixer itself and not from what a window shows. Message thread. */
+    juce::StringArray mixerSheet (const MixerState&) const;
     /** Reads a .fmmix mixer file and adds it as a new mixer (the strips are matched with this project's tracks and buses by name). */
     bool importMixerFile (const juce::File&, juce::String& message);
     /** How many audio files used by the edits and take windows cannot be found (each file counted once, however many places use it). With 'quick',
@@ -534,7 +630,15 @@ private:
     static void tidyWindowFiles (std::vector<OldWindowFile>&, const juce::File& folder);     // deletes renamed windows' old files, keeps gone windows' in _removed
     std::vector<OldWindowFile> oldWindowFiles;             // waiting to be tidied away by the next save that gets as far as writing the project file
     juce::String takeFileHash (const TakeWindowDef&, const juce::String& tracksHash) const;              // what WindowFile::hash holds
-    juce::String editFileHash (const EditDef&, const juce::String& tracksHash, const juce::var& rootMixers, juce::var* mixerOut) const;  // (the edit's mixer var, from root, comes back too)
+    juce::String editFileHash (const EditDef&, const juce::String& tracksHash, const juce::var& rootMixers, juce::var* mixerOut, juce::String* mixerHashOut = nullptr) const;  // (the edit's mixer var, from root, comes back too)
+    /** 3.82.0: the mixer of every Edit also has a file of its own in Mixer Windows (the Edit's file still holds it, and that is the one read).
+        What the project file listed for them when it was read (mixer id -> the file, and the mixer's fingerprint when it was written): filled by
+        mergeWindowFiles, used and emptied by refreshWindowFileHashes. */
+    struct EditMixerFileRead { juce::String rel, print; };
+    std::map<juce::String, EditMixerFileRead> editMixerFilesRead;
+    /** After a project is read: writes the Edits' mixer files that are missing or not in step with their Edit's file (a project saved before
+        3.82.0, or by an older program since). Only those files; the project file is not touched. Never when readOnlyLoads. */
+    void writeEditMixerFiles (juce::var& root);
     void refreshWindowFileHashes();                        // after load: the hashes of what was read, so the first save writes only what changes
     void mergeWindowFiles (juce::var& root);
     void forgetWindowFile (const juce::String& id);
@@ -544,8 +648,11 @@ public:
         ticked as the processing mixer's main output and sent to the driver's outputs 1-2. Returns it. */
     BusDef& addDefaultMainBus();
 
-    /** A private, independent copy of the whole project (plug-ins re-created from their state) for offline rendering. */
-    std::unique_ptr<Project> cloneForRender (double sampleRate, int maxBlock) const;
+    /** A private, independent copy of the whole project (plug-ins re-created from their state) for offline rendering. With 'onlyMixers' (3.45.1), only
+        the plug-ins of those mixers are started in the copy - the others keep theirs as saved, not running: a render runs only the mixers it renders
+        through, and starting a plug-in can take many seconds on the main thread (a big reverb on every Edit's mixer made each preview render wait for
+        all of them). */
+    std::unique_ptr<Project> cloneForRender (double sampleRate, int maxBlock, const std::vector<juce::Uuid>& onlyMixers = {}) const;
     /** The plug-ins that are running (not bypassed) in this project's mixer 'mixerId' but could not be started in 'copy' (a render copy made by
         cloneForRender): "<plug-in> on <strip>", one per slot. Empty: the copy has every one of them, and a render through it sounds like the mix. */
     juce::StringArray pluginsMissingFrom (const Project& copy, const juce::Uuid& mixerId) const;
@@ -555,9 +662,9 @@ public:
     juce::var toVar (bool withWindows = true) const;
     void addWindowsToVar (juce::var& root) const;        // the "takeWindows" and "edits" arrays
     juce::var mixerToVar (const MixerState&) const;      // one mixer, as saved (levels, sends, plug-in states)
-    juce::var editToVar (const EditDef&) const;          // one edit, as saved
+    juce::var editToVar (const EditDef&, bool withVersions = true) const;          // one edit, as saved (3.42.0: withVersions false leaves its frozen versions out - the undo history)
     juce::var takeWindowToVar (const TakeWindowDef&) const;   // one take window, as saved
-    static juce::var editToVarIn (const EditDef&, const juce::File& base);              // the same, with audio paths relative to 'base' (any thread)
+    static juce::var editToVarIn (const EditDef&, const juce::File& base, bool withVersions = true);              // the same, with audio paths relative to 'base' (any thread)
     static juce::var takeWindowToVarIn (const TakeWindowDef&, const juce::File& base);
     bool fromVar (const juce::var&);
 
@@ -568,10 +675,21 @@ public:
     //      not text - turning a big edit into text twice took a second, half a second after every change.)
     static constexpr int kUndoLevels = 30;
     enum class UndoKind { takeWindow, edit, mastering };
+    /** 3.47.0: where the things an undo does not cover - an edit's markers, comment flags, marks 1 / 2 and playhead - stood on its timeline. An
+        operation that moves the music along (a piece put in or deleted) takes them with it, so an undo of it has to bring them back with the music:
+        see restorePiece. ('set' false: an edit step from before, or not an edit.) */
+    struct UndoTimes
+    {
+        std::map<juce::String, double> markers, feedback;                     // by the marker's id / the comment's key
+        double fixIn = -1.0, fixOut = -1.0, playhead = 0.0;
+        bool set = false;
+    };
+    static UndoTimes timesOf (const EditDef&);
     struct UndoPiece
     {
         UndoKind kind; juce::Uuid id; juce::String text;                      // text: the mastering list (and a window whose copy is not there)
         std::shared_ptr<const TakeWindowDef> take; std::shared_ptr<const EditDef> edit;     // the window as it was
+        UndoTimes before;                                                     // (an edit: where those things stood just before the change this step undoes)
     };
     struct UndoStep { std::vector<UndoPiece> pieces; };
     /** A window's state as of the last quiet moment: its hash and a plain copy of the window (the mastering list: its text). */
@@ -579,6 +697,7 @@ public:
     {
         juce::uint64 hash = 0; juce::String text;
         std::shared_ptr<TakeWindowDef> takeCopy; std::shared_ptr<EditDef> editCopy;
+        UndoTimes made, fresh;                               // (an edit: as they stood when this snapshot was made, and as of the last look since - a marker moved makes no new snapshot)
     };
     static UndoSnap snapOf (const TakeWindowDef&);       // the hash and a copy (about a millisecond for a big window)
     static UndoSnap snapOf (const EditDef&);

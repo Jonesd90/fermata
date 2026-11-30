@@ -126,7 +126,7 @@ Bounced files are never overwritten: if the name exists you get "name (2).wav".
 ## Known limits (honest list)
 
 - **Preamp control** (Hapi / Anubis / MT48 over Ravenna): the screens are there, but the link to the hardware is NOT connected yet. I need a capture of the control traffic from your rig. Use MADPanel for gains meanwhile.
-- LTC timecode chase: not built yet.
+- LTC timecode chase: not built yet. (3.56.0: LTC can come in, and go out, as MIDI timecode - the LTC fermata makes from it is recorded; nothing chases it.)
 - Each recorded file must stay under 4 GB (about 58 minutes of stereo at 192 kHz).
 - VST3 plug-ins run inside the program: one that crashes takes the program with it (autosave and the .bak files limit the loss). A plug-in that crashes the scan is skipped at the next scan (2.71).
 - Surround tracks are folded to stereo for monitoring (placeholder).
@@ -1698,3 +1698,3109 @@ Three reviewers, each given the whole diff since 3.27.1 and the current files of
 ### Noted, not changed
 - After one worker's error the others finish their current item before the error shows (a delay, not a loss). Two fix windows each running a job make two pools (overcommit only). The seam of a cut-out shape is now in pitch, not gone: the proper cure (one time span with a pitch mask varying along it) is a bigger change. `learnDenoise` caps each span at 60 s while the picture and `learnFileProfiles` do not (pre-existing).
 - Tool checks: core_test under asan was first run while the reviewers had the machine (the compile was killed for memory and a stale test binary ran against the new core: a false heap overflow in `FixOp` from the grown `FixSpec`); rerun with the machine free: core_test, the stress test, the time-format, remote-hub and ReHarmoniSer tests all clean (0 reports). Fuzz (12 targets, 60 s each): nothing found. ThreadSanitizer: the stress test and the parallel-path program (the pool, an Attenuate and a De-click over 8 tracks at once) clean, 0 reports; core_test under tsan not run again (the hour-long 3.4.0 section, as noted at 3.27.1).
+
+## 3.30.2: one repository for fermata and fermata:Live, built from one shared core
+
+fermata moved to a new repository that also holds its companion, fermata:Live (the live-concert recorder: `docs/LIVE-BRIEF.md`). The old repository is kept as it was. The rules both programs follow are in `COMPATIBILITY.md`, and the working rules for each conversation are in `CLAUDE.md`. **fermata's code is unchanged from 3.30.1**: only the build lines, the checks and the documents changed.
+
+### The layout
+- **Shared** (built into both programs): `src/core` (unchanged, plus `Compat.h` and a `README.md` saying it is shared), `cmake/SharedCore.cmake`, `src/reharmoniser/third_party/pocketfft_hdronly.h` (used by `DenoiseFft.cpp`) and `third_party/signalsmith-stretch` (used by `Retime.cpp`).
+- **fermata's own**: `src/Main.cpp`, `src/ui`, `src/reharmoniser`, `CMakeLists.txt` (its version), `CHANGELOG.md`, this file.
+- **fermata:Live's own**: `src/live` (`Main.cpp`, `Live.cmake` with its version, `README.md` shipped with the program), `LIVE-CHANGELOG.md`, `docs/LIVE-BRIEF.md`, `docs/LIVE-DEVELOPMENT-NOTES.md`, `assets/fermata-live-icon.png`.
+- `src/live` sits beside `src/ui`, so both programs include the core the same way (`"../core/X.h"`), and nothing in fermata had to move.
+
+### The build
+- `cmake/SharedCore.cmake` holds the one list of the shared `.cpp` files (`FERMATA_SHARED_SOURCES`), the JUCE settings (`FERMATA_SHARED_DEFINITIONS`), the JUCE modules (`FERMATA_SHARED_JUCE_MODULES`), and two helpers both targets call: `fermata_use_windows_audio` (ASIO and WASAPI) and `fermata_keep_debug_symbols` (/Zi, /DEBUG and the .pdb copied to `dist/<folder>`). These are the lines fermata's target had, moved so both programs use them.
+- `CMakeLists.txt` keeps fermata's target and its version line and includes `src/live/Live.cmake`, so work on one program never edits the other program's build lines.
+- **fermata is built exactly as before.** Both CMake setups (3.30.1 and 3.30.2) were configured on Linux against a stand-in for JUCE that records what is asked for, with `WIN32` and an ASIO folder given, so the Windows lines ran too. Comparing the compile commands: the same 52 files, and every file's definitions, include paths, standard and optimisation are identical except `FERMATA_VERSION_STRING`. fermata:Live's target has 23 files (its `Main.cpp` and the same 22 core files), with the same shared definitions and drivers.
+- fermata:Live sets `FERMATA_VERSION_STRING` to "Live 0.1.0", because the shared audio engine writes "Fermata " plus that text into recorded WAVs. Its window shows `FERMATA_LIVE_VERSION_STRING`.
+- The GitHub workflow builds both programs (two downloads: "Fermata-windows" as before, and "fermata-Live-windows"). A second job on Linux runs the compatibility check. It runs beside the Windows build, so it adds no waiting, and a failure turns the run red.
+
+### The compatibility check (`tests/compat_test.cpp`, `tools/compat-check.sh`)
+- It compares the numbers in `COMPATIBILITY.md`'s box (contract version, the project file's format and version, the sample rates) with `src/core/Compat.h` and `Project::kProjectRates`.
+- It checks that every file listed as shared exists.
+- It checks that nothing in `src/core` includes a program's own code. Only `../reharmoniser/third_party/` and `../../third_party/` are allowed.
+- It saves a project through the shared code and reads it back: the file must say `"format": "Fermata project", "version": 1`, and the sample rate, tracks and take window must come back.
+- `tools/compat-check.sh` builds it with the WHOLE core and nothing else, which also shows that the shared core links without either program's code. It took about a minute here with JUCE already built. `tools/sandbox-check.sh` runs it too, after the core tests.
+- Checked that it fails when it should: a copy of the repository with the contract version, the sample rates and a shared path changed in `COMPATIBILITY.md`, and a core header including `../ui/Uikit.h`, gave 4 FAIL lines and exit 1.
+- `tools/syntax-check-ui.sh` and `tools/tool-checks.sh` now include `src/live`. fermata:Live's log files in `tool-checks` start with `live_`, so its `Main.cpp` does not share `src/Main.cpp`'s log.
+
+### Left out of the new repository
+- Stray copies that had collected at the old repository's top level, none of them used by the build: the folder `Fermata-3.5.0-everything-changed-since-Sunday-25-Oct-1pm` (92 files from a 3.5.0 upload); loose copies of `HotKeysWindow.h`, `TakeMatch.cpp`, `TakeMatch.h`, `TakeMatchService.h` and `VersionsWindow.h`; an old `core_test.cpp`; an old `DEVELOPMENT-NOTES.md` (the current one is `docs/DEVELOPMENT-NOTES.md`); and `tools/__pycache__`.
+
+### The first upload to the new repository
+- GitHub's web upload takes fewer than 100 files at a time, so the first upload is in numbered parts of whole files with their folders. Upload them in any order, and each part adds to what is there.
+- The workflow is made by hand last (Add file > Create new file, named `.github/workflows/build-windows.yml`, with the text pasted in). That first build therefore has every file in place.
+
+## 3.31.0: never change the audio device without asking; the polarity key; the S1 (built in the fermata:Live conversation, 5 November 2026)
+- **`src/ui/DeviceGuard.h` (new).** `GuardedDeviceManager` (AppContext::devices) is JUCE's AudioDeviceManager with `createAudioDeviceTypes` overridden:
+  every real driver type is wrapped in a `GuardedType` that forwards everything to it, but takes the real type's "list changed" itself (posted to the
+  message thread) and hands it to `DeviceGuard::listChanged`. JUCE's manager hears of it (`passOn`, i.e. `callDeviceChangeListeners`) only while the
+  device in use is still in its type's list - its private `audioDeviceListChanged` then changes nothing. (Without the wrapper: device gone -> JUCE
+  closes it and runs `initialiseFromXML (..., true)` / `initialiseDefault`. Shown by the test below, step 0.) JUCE makes its own type list only while
+  the manager's list is empty (`createDeviceTypesIfNeeded`), so the types must be made by the override, not added beside JUCE's.
+- **`DeviceGuard`**: `known` lists per type; added devices go into `pending` (asked 1.5 s after the last addition, never while
+  `engine.isRecording()`: the 500 ms timer asks once the take has stopped); the question (AppContext's `ask` hook: an AlertWindow whose first button
+  - Keep - is also Escape and the window's close) offers Keep using X / Change to Y / Choose in Audio settings. Y: an ASIO driver first, then one of
+  the type in use, then Windows Audio; for types with separate inputs and outputs the new input of the same type goes with it. Change: stopPlayback,
+  then `closeAudioDevice` + `initialise (256, 256, xml, false)` with the type, the names and the project's rate (the start-up path); if it fails, the
+  previous setup is opened again the same way and the user told. **The device in use gone**: not passed on, said once, `closeAudioDevice` (not while
+  recording: the dead device is left under the take), and opened again from the saved setup (the settings' "audioDevice", which JUCE's
+  lastExplicitSettings keeps) when its name is back - after the take if one records. **Start-up** (Main.cpp): `initialise (..., saved == nullptr)`, so
+  a saved device that fails opens nothing else; `deviceGuard->start (err)` says so 2.5 s later (once the main window is up) and waits for it.
+  Hooks: recording, playing, stopPlayback, afterChange (`applyAudioSettings` + `matchEngineRate`), openAudioSettings, savedSetup, projectRate, notice.
+- Checked on Linux with fermata:Live's "Test signal" type (it can plug and pull a second device; its masks are now clipped to its own channels, as
+  fermata asks for 256): JUCE alone switched to the other device by itself; with the guard: pulled out -> nothing opened, told, opened again when
+  back; plugged in -> asked after 1.5 s, Keep changes nothing, Change stops playback and opens it (and it is remembered); during a recording the
+  question waits; the device gone during a take is not closed under it and is opened again once the take stops; a start-up with the saved device
+  missing opens nothing and opens it when it appears. (A scratch program, not in the repository: it needs a message loop with timers.) Not checked:
+  real ASIO / WASAPI drivers on Windows.
+- **The review (one reader) and what changed in the guard.** (1) Serious: a list change of ANOTHER type was passed on without looking at the open
+  device - one endpoint is listed by Windows Audio's three modes and DirectSound, so after "Windows Audio" said the device in use had gone (left open
+  under a take), the next type's news reached JUCE, which closed it, opened the default endpoint, ended the take and saved the default as the device.
+  Now every list change first applies JUCE's own test to the open device (`listed`: its name in its own type's lists, exactly as JUCE compares) and
+  passes nothing on while it fails; once the take stops, a device still gone is closed. (2) A stale "gone" could reopen the old device over one chosen
+  meanwhile in Audio settings: the wait ends as soon as another device is open, and a device is opened again only when nothing is open (or it is the
+  dead one left under a take). (3) A driver that is listed but cannot open (an ASIO interface switched off: its driver is listed from the registry)
+  was never opened by itself, and plugging its interface in asked to change to its Windows Audio endpoints instead: with nothing open, any list change
+  of any type first tries the saved device again (only if its type lists it), and the devices that came with it are not asked about (3 s).
+  Also: one message at start-up, not two (Main's own error box only when nothing was saved); the startup message only if nothing is open by then.
+  The test program gained a second driver type (one that lists Test signal's devices too, and one that is always listed but opens only while Test
+  signal's second device is plugged in) for these three cases.
+- **The polarity key.** `StripState::polarity` / `BusState::polarity` (Int Buses) - `Flag`, with `lastPol` (audio thread) so that a change is a gain
+  ramp from +1 to -1 over one block; applied in `AudioEngine` right after `lowCut.process`. Saved by `stripToVar` / `busToVar` as `"polarity": true`
+  only when on (rule 4 of COMPATIBILITY.md: a key added; missing = off), read under `faders` like the low cut, and in `mixKeepHash` only when on (so
+  the mixers kept by older versions still match). `LowCutKey` (LowCutPanel.h) takes an optional `Flag*`: given, a Ø key (the preamps' orange) takes
+  the place of the read-out, whose text moves into LC's tooltip. Tests: compat_test (one strip on, one off, round trip), core_test (a bounce with the
+  key on is the same bounce inverted, sample for sample after the first block).
+- **The S1.** `surface::GainFaders` (new last action, so saved maps keep their numbers): `dialGain` and `flipped` together, and both off again; a
+  banner on the S1's bottom line and a notice. Default on `mcu::Left` (the S1's User 3, which EuControl sends as cursor left), moved from MeterBridge
+  (F7 keeps it); `surfaceMapVersion` 2 moves it in a saved map too when User 3 still had its old standard job. `openPorts`: with nothing chosen, the
+  surface-looking port with the lowest number at the end of its name ("Euphonix EuMidi1", not "...EuMidi11"). SurfacePanel: the intro's height from
+  its text (`TextLayout`), the action rows in two columns when the keys area is at least 964 px wide (the window now opens 1300 wide); the new setup text (MIDI Setup, then
+  Applications +, then EuMidi1). The user found that the S1's top-row keys other than Bank and Nudge never arrive (EuControl keeps them).
+
+## 3.32.0: the automation lanes told apart (built in the fermata:Live conversation, 5 November 2026)
+- The user's screenshot (a 2000 px wide edit window, LV08): with Automation on, every lane looked the same - the rows' two shades (`theme::wave`
+  0xff0f1821 / `waveAlt` 0xff131e2a) differ by four steps, `paintLane` then darkened every row by 18 %, and only the name column had a line under
+  each row. All in `EditTimeline` (src/ui/EditWindow.cpp); nothing shared, nothing saved.
+- **`paintLane (g, ed, inf, rowTop, name, lastOfTrack, lit)`**: after the 18 % black, the node's channel colour (`chan::of`) at 11 % over the whole
+  row; a line at the row's foot - under a track's last lane (`lastOfTrack`: the next row is another `RowInfo::block`) the colour at 80 % and a
+  black 55 % line below it, between a node's own lanes the colour at 40 %; `lit` adds white 9 %. The dashed default line of an empty lane: 35 % -> 62 %.
+- **The lane's name at the right-hand edge**: "<name> · <paramLabel>" in a black 45 % rounded box at the right of `viewport.getViewArea()`, at the
+  foot of the row (the low end of the range, where the line seldom is), drawn BEFORE the automation line so points and line stay on top; only for
+  rows of 22 px or more, and not when it would come within 40 px of the names. Width at most `kLaneNameMaxW` (360, then "..."), and only worked
+  out when the clip reaches that far right (the playhead's and the meters' narrow repaints skip it). EditViewport repaints the whole timeline on
+  every scroll (`visibleAreaChanged`), so the fixed-on-screen name is never left behind.
+- **The lit lane**: `hoverRow`, set by `updateHoverRow` from `mouseMove` (the sticky band's shift applied first: over the band, no row) and cleared
+  by `mouseExit`; `setHoverRow` repaints only the old and the new row (the visible width). Scrolling and the row-height keys move the timeline
+  component, and JUCE then sends a fake mouse move (`Component::sendFakeMouseMove` in setBounds), so the lit row follows. The name column of the lit
+  row: white 8 % and a 2 px yellow frame (drawn after the blue frame of a selected track). Lane rows off the clip are no longer painted at all.
+- Checked on Linux (the Linux build of fermata, a 2000 x 800 screen, a project like LV08: four tracks with audio, Room with a Fader and a Pan
+  lane, three Int Buses, an Ext Bus, a VCA; points on Solo, Room's pan and Spots): the colours, lines and names as above; the lit lane follows
+  the mouse and leaves nothing behind; the names are hidden at the shortest rows and move with the window's edge when the vertical scroll
+  bar comes and goes. Not checked: the look on the user's own screen and colours.
+
+## 3.33.0: Noise mode and the ReTouch window - the picture as heard, harmonics, the selection tools (built in the fermata:Live conversation, 5 November 2026)
+- **The picture as heard** (src/ui/FixToolsCommon.h). `TrackPart` was "the piece on top" over each stretch between the pieces' starts and ends, switched hard at every
+  edit point: Noise mode's pyramid, the ReTouch window's picture (`openRepair`, which built its own such parts), its consonant copy and the room tone learned from
+  marks 1 - 2 all read two takes butted together - a full-height line at every join (the user's LV08: "a click that does not sound"). Now a part is one piece's
+  file over its whole audible span (`heardPart`: fadeInBegin .. fadeOutFinish) with its fades and volume changes (`TrackPart::gainAt`, the rules of Playback.cpp's
+  addRegionSegments - the piece's own level holds from its first sound), and the readers add them: `readTrackMix` (mono), `readTrackChannels` (every channel, the
+  widest file's count). A stream window's parts stay plain (`shaped` false). `learnFileProfiles` reads each part's file as it is (the noise of the files the fixes
+  work on). Checked with a scratch program against PlaybackSession::renderSegments over two cross-fades (equal power, linear), a piece level and a volume change on
+  a mono and a stereo track: equal to the sample (4.5e-8); the old reader's step at the edit point 24 x the music's own, now gone.
+- **Alt take-outs** (SpectrogramView::selectionChanged): the 3.30.1 tidy-up kept a box only if it overlapped what was left - a take-out never does (that is what it
+  took out), so every take-out was dropped at mouse-up and the hole closed (shown by a scratch program on denoise::selectionRects). A take-out is now kept when it
+  overlaps the selection made by the boxes before it; the box carrying harmonics is always kept; with brush strokes no box is tidied away.
+- **Harmonics** (SpectrogramView::setHarmonics / makeHarmonics; HarmonicsBar): `harmBase` (a box index) carries `harmBoxes`, put straight after it in
+  `allBoxes()` so a later take-out takes from them. The box's pitch (`measurePitch`): the analysis bins across the box averaged in power over its time (the long
+  bass layer below the cross-over), the peak 6 dB above the median or the box's middle, placed by a parabola on the dB of three bins. Harmonic n of fundamental
+  F = pitch / (k stretch(k)), k = "my box is", at F n sqrt (1 + B (n^2 - 1)), B from Spread (the 10th harmonic that many cents off). Widths in Hz: the box's
+  reach below / above its pitch times (n / k)^(1 - thinning) (thinning 1, the standard: the same Hz), clamped to 45 % of the distance to harmonics n - 1 and n + 1
+  (the user: "at 10,000 Hz it should only have 30 Hz either side as well"); up to the top of the picture (maxHz). Not on a Time box. The count, spread and
+  thinning are in the settings ("harmCount", "harmSpread", "harmThin").
+- **The selection tools** (SpectrogramView::Tool, SelectToolsBar): Rectangle; Time (f0 0, f1 = half the rate: `isTimeBox` - moved and resized in time only);
+  Brush - strokes of `Dab`s (seconds and log2 Hz, the reach up and down from the pitch scale at that height, so the circle on the screen is what is painted; gaps
+  filled at a third of the radius), ordered with the boxes by `seq` (`boxSeq` beside `boxes`). A plain drag (or stroke) starts afresh only once it has moved 3 px;
+  a click places the playhead (`placeCueAt`, as the ruler's click). "selTool" and "brushPx" in the settings.
+- **A brush shape to the fixes** (shared: src/core/AudioOps.h / .cpp): `SoftMask` (a grid over time and log2 Hz, 0 .. 1, edges held beyond its ends) and
+  FixSpec::mask / maskLead. applyFix for a Patch or a Denoise with a mask (and no lost samples to put back): the fix on its box as before, then `keepMasked` -
+  after = before + mask x (after - before), in a Hann STFT three-quarters overlapped (N 2048, 4096 above 64 kHz; exact where the mask is 1). The picture's
+  `buildSoft` paints the boxes and strokes in order on a grid (4 ms x 1/64 octave, at most 1600 x 720 cells, two empty cells round it); each 4-connected piece is
+  one `Part` (its box and its mask; f0 0 / f1 half the rate when it reaches the picture's bottom / top). Both windows build their fixes from
+  `selectionParts()` (rectangles exactly as before when there is no stroke); Noise mode's prepareRepairJobs adds to maskLead where a fix is cut at a piece's start.
+  core_test: a mask of 1 = no mask (1e-4), 0 = nothing changes, a low band only, half = -6 dB, a mask begun part of the way in. Checked in Noise mode on Linux
+  (a piano-like test edit): the masked fix changed only under the stroke.
+- **L C R** (both windows' `setupSides` / `sideKey`): the Before <-> After (Side) slider to 0 / 50 / 100, keys Z \ X, shown with the slider in every method.
+- **specTime**: seconds under a minute, then m:ss(.d), then h:mm:ss - the ruler, the read-out, "Showing", the selection and room-tone texts.
+- Not done: feathering (the user: ship the rest first). The plan: a feather in time (ms) and pitch (semitones) for every tool, as a soft edge on the same grid
+  (a distance transform from the shape, a raised-cosine fall over the feather) - the masks and keepMasked are already made for it.
+
+## 3.34.0: feathering (built in the fermata:Live conversation, 5 November 2026)
+- SpectrogramView: `featherT` (s) and `featherP` (octaves); `softSelection()` is now strokes OR feathering, so every tool's selection goes through the soft
+  shape (3.33.0: `buildSoft`, `SoftMask`, core `keepMasked` - nothing new in the core). The grid is widened by the feather; after the boxes and strokes are
+  painted, the squared distance to the selection in feathers (time and pitch each in their own: (dt / featherT)^2 and (dl / featherP)^2 per cell) by two 1-D
+  lower-envelope passes (`distance1d`, Felzenszwalb - Huttenlocher; an axis without feather is not passed, so the distance across it stays "none"); the value
+  is 1 inside, 0.5 + 0.5 cos (pi d) out to one feather. The parts are the 4-connected pieces of the soft values (so feathered boxes that meet are one part),
+  their masks the soft values. While a box is dragged (selectionChanged without 'tell') the shape is not made again (`softStale`): it shows as a plain box until
+  let go. paintSoft: the selection's edge solid, the feathering shaded by its value, its outer edge dotted; drawn at full opacity (a JUCE image takes the
+  opacity of the colour last set - the shape had been drawn faint after a translucent grid line).
+- A box round a click (findsLost on the hard shape, no brush strokes) is mended from `hardParts()`, exactly as before, feathering or not.
+- FeatherPanel (a CallOutBox from SelectToolsBar's Feather button): in time 0 - 1000 ms, in pitch 0 - 24 semitones, Off. "featherMs" / "featherSt" in the settings.
+- Checked on Linux in Noise mode (the drawing; the fixes through the same masks as the brush, checked in 3.33.0 and by core_test).
+
+## 3.35.0: Glue (the snip taken away), a click clears the ReTouch selection, the ReTouch window shared with fermata:Live's Fixer (built in the fermata:Live conversation, 5 November 2026)
+- Asked for (glue): "a way to sort of 'reverse' the cut. Like glue it back together as though it was never there ... the 'Trim Window' button changes to a T
+  and a needle & thread and then we get a button for cut or split ... (the f1 action) and then glue ... another f key ... like a superglue pot ... the user
+  clicks on the glue button to go into glue mode and then they can click on an sn ... point and it glues it back together. They then click the glue to come
+  out of glue mode. Or they can right click on an sn fade and click 'remove snip'." F3 was chosen for it: F1 is the snip, F2 the Trim window's Audition, and
+  F3 means nothing anywhere else in fermata.
+- Shared: `EditDef::glueSnip (k, why)` (src/core/Edit.h). Refused unless join k is a snip (both flags), neither side waits for processed audio, and both
+  play the same files (file, track, fileStart per file; rate; take length). The glued piece is the first one with srcOut = the second's srcOut: it plays the
+  take on from its own start, so a moment rolled out at the snip (the Trim window's slipIn / slipOut move one side's audio under the join) comes back, or one
+  doubled goes. It keeps the first one's start, fade-in, snipIn / fixIn, normaliseIn, and the second one's fade-out (its curve), snipOut / fixOut, barOut.
+  Volume changes: the first one's before `cut` (= where the second one's audio began, b.srcIn - a.srcIn), then the second one's moved by `cut`; the step
+  that splitRegion put at the second one's start (the level the first had reached, no ramp, no group) is dropped when it changes nothing; the autoNorm
+  glide is left to refreshNormalised. The pieces after it move by (glued end - old second end), so the next join keeps its crossfade exactly; overdubs,
+  markers and fixed automation stay put (the Trim window's slips do not move them either: this undoes a slip). Points pinned to the second piece are
+  pinned to the glued one (resolveAutomation puts them on their audio). insertIndex follows. Undo: Project::changed() records it like any edit change.
+  core_test: glued at once = the edit before the snip (ids, source range, fades, volume change); with a quarter of a second rolled out = the moment back,
+  the next piece and its crossfade back in place, the volume change on its audio, a pinned point on its audio; refused across an offline fix; undo.
+- The edit window (EditWindow.cpp): `snipButton` (Icon::Snip, = F1) and `glueButton` (Icon::Glue, lit in glue mode) beside the Trim button;
+  `EditWindowComponent::setGlueMode` (F3, Esc leaves) and `glueSnip` (stops this edit's playback only when the timing changes; the notice says how much moved).
+  EditTimeline: `glueMode`, `snipNear` (the flag or line within 10 px, or a point inside the snip's crossfade), the glue pot as the cursor (drawIcon into an
+  image, hot spot on the nozzle), the snips drawn in yellow in glue mode (the one under the pointer brighter, its crossfade shaded); `showSnipMenu` on a
+  right-click on a snip's flag (Remove snip, Open in the Trim window) and "Remove snip" first in the piece menu on a snip's crossfade. HotKeysWindow: F3, Esc.
+- Shared: Uikit.h - Icon::Snip (scissors), Icon::Glue (a pot tilted 45 degrees, nozzle to the top left), added at the end of the enum; Icon::Trim is a T with
+  a needle and thread (its scissors went to Snip). fermata:Live draws none of the three.
+- Asked for (the click): "when I click and it moves the playhead, I ALSO want it to remove the selection box". SpectrogramView::clickPlaces: a click without a
+  drag in the picture - on nothing, inside a box (move), on an edge (resize), with the brush - places the playhead and, when plain (no Shift / Alt), clears
+  the selection (boxes, strokes, harmonics: clearSelection). Shift / Alt clicks keep it; the time ruler's click only places the playhead, as before.
+
+### The ReTouch window shared with fermata:Live's Fixer
+- Asked for: "it absolutely should be the same tool as fermata ... it will only be available to the fixer and not the primary". So the window was moved, not
+  copied (COMPATIBILITY.md rule 1): `src/ui/SpectralWindow.h` holds everything from SpectroSettings to RepairDialog and SpectroSettingsDialog, with RepairOp,
+  RepairContext, JobDialogBase, `uiPrefs()` and `formats()`. It includes only the shared look (`Uikit.h`, `TimeReadout.h`) and src/core, so the check lets
+  fermata:Live include it. FixToolsDialogs.h keeps the pitch dialogs; FixToolsCommon.h includes the new file.
+- The two things the window needed from fermata's windows are hooks now: `openDialogHook()` (how it opens its spectrogram settings; fermata sets it to
+  launchDialog, else a plain DialogWindow) and `closeDialogHook()` (how it closes itself; fermata's closes an OUT / IN STREAM window's pair). fermata sets both
+  in FixToolsCommon.h (`fermataDialogsHooked`, `streamCloseHooked`), so fermata behaves exactly as in 3.34.0.
+- RepairContext gained `acceptText` / `acceptTip` (the keep button's name; "" = "Write back to file") and `mayAccept` (asked before keeping; "" = go ahead,
+  else the reason is shown and the window stays open). The window's texts name the keep button as it is named. Rename / Forget of a consonant are greyed
+  out when the program gives no way to do them, and the Consonants tab says copying is done in fermata when it gives no `keepConsonant`.
+- Shared: `FixVersion` (src/core/Takes.h): `takeId`, `flagId` and `replaces` start as `juce::Uuid::null()`. A juce::Uuid made with no value is a new random id,
+  so a version that answered no flag (or was a first attempt) was put into the project by fermata:Live's Primary - and made again on every load - pointing at
+  a flag and an earlier attempt that never existed. Found while trying the Fixer's ReTouch window. compat_test: a version with no flag and no earlier attempt
+  keeps none through a save and a load.
+- Checked: the window-code compile of both programs; fermata:Live linked on Linux with the shared core and the shared look only (nothing else from src/ui).
+
+## 3.35.1: RX's Overwrite Original File; files coming back together; more times on the ruler (built in the fermata:Live conversation, 5 November 2026)
+- Asked for: "when RX does a 'Save' it actually saves the project files and NOT the audio file ... 'Overwrite Original File' (CTRL+ALT+S) ... Can you make
+  it so THAT is the trigger". It already was: the Watcher (RxLink.cpp) looks at the sent WAVs themselves (RxSaveWatch: a newer time, the same twice
+  running); RX's Save writes an RX document and leaves them alone. What was wrong was `howToSave` ("press Save (Ctrl+S) on each tab"): now File > Overwrite
+  Original File (Ctrl+Alt+S), and `howToSaveShort` for the status line. explainOnce's key for RX gained "_overwrite", so the corrected explanation shows once.
+- Shared: RxSaveWatch::ready - when ready files meet another watched file that is still being written (it changed since the last look, or is missing for a
+  moment while it is replaced), they wait (at most maxHold = 30 looks), so Composite View's overwrite of every file in a row comes in as one bringIn - one
+  undo step, one notice. core_test: three files written in turn come back together; one that keeps changing holds the rest for maxHold looks only.
+- Asked for: "the timeline timecode has become so spaced out ... please bring back some of the numbers. Unless it's acting differently on different
+  resolution screens?" Not the screen: timefmt::rulerSteps went from 10 s to 60 s labels at 8 px/s (at 4.65 px/s - the user's 6 1/2 minutes across a
+  wide window - 280 px apart), and from 5 to 10 minutes. Now (shared, src/core/TimeFormat.h) below 60 px/s the shortest of 2, 5, 10, 15, 30 s, 1, 2, 5, 10,
+  15, 30 min, 1, 2, 3, 6, 12 h, a day with labels >= 64 px apart (kRulerLabelGap); the faint lines the finest step (or 1 s) dividing it, >= 10 px apart.
+  Logical pixels, which the desktop scale factor scales with the text. core_test: >= 64 px, never wider than needed, the minors divide.
+- And in the edit window the times were under the edit points' number badges (the same rows of the ruler: labels kRulerTop + 2 .. 18, badges kRulerH - 16
+  .. - 1), so with edits close together most were hidden: the ruler is 10 px taller (kRulerH = 32 + kRulerTop) and the times sit on its top line.
+
+## 3.36.0: Consonants in Noise mode (built in the fermata:Live conversation, 5 November 2026)
+- Asked for: "the 'Consonants' functionality in the 'Noise' mode from ReTouch ... I usually do my consonant tidying on the final pass which is when I use the noise
+  mode". NoiseModeDialog's fifth tab (kTabConsonant), the ReTouch window's controls and wording (SpectralWindow.h's RepairDialog: copy, copy and remove, the kept
+  list, Level, Nudge, Paste), worked against Noise mode's own fixes: each paste is a Step (Step::paste, Step::pasteOp) put into the edit by runFix like the
+  others; a nudge or a level change takes it off (takeOffLast - Undo without the picture's refresh) and puts it in again, so it stays one step; nudges pressed
+  while it is being made (pasteRunning, or the picture after it) wait in pendingNudge / pendingLevel and follow when the picture is done (followPending, from
+  refreshPicture's end). The list and its files: a RepairContext of its own given wireConsonants, so it is the ReTouch windows' list.
+- Copy reads every track's channels round the box (1 s plus twice the box each side) as the edit plays them (readTrackChannels through the pieces' fades -
+  this window's fixes are in the edit already), finds the background side on the tracks' mixes (SpectralRepair::consonantSides) and keeps
+  consonants::extract's difference. The spec is consonants::copySpec of the ReTouch tab's settings (the box's extent and pitch range).
+- prepareRepairJobs (FixToolsCommon.h; only Noise mode uses it): a Paste op is given to each piece it reaches with its own start (unclipped - the core adds
+  only the overlap), as the edit's ReTouch window always did. It used to be clipped to the piece like a box, which would have started the consonant again at
+  an edit point.
+- Keys: C (the tab), P (paste), comma / full stop and < / > (nudge 1 / 5 ms, only while the last fix is a paste). HotKeysWindow: the Noise mode line.
+- Checked on Linux (the Prelude test edit, a note's attack as the "consonant"): Copy (kept "t", 349 ms), Paste at the ruler's playhead, five 1 ms nudges, a
+  5 ms one and one back (+10 ms, still one fix), Undo; a paste across the edit point at 20 s (each piece its part, the lines unbroken); Copy and remove
+  (kept "moved", taken out, two fixes).
+
+### 3.36.0: the next page's sharp picture, made ahead while Noise mode plays
+- Asked for: "it seems that fermata waits until the page turns to generate the next view - for about 1.5 seconds I get the low resolution view before the high
+  resolution one appears ... as soon as it has rendered the page it is looking at, to get it to begin rendering the next chunk".
+- SpectrogramView (shared, SpectralWindow.h): requestForPage (t0) - the PictureRequest that requestDetailNow would make for the page from t0 at this page's
+  width (clamped as setWindow clamps it), size, axis and settings; takeReadyDetail (picture, options) - shows a picture made ahead if it fits the view exactly
+  (bumps detailSeq so a render still running for the page is ignored, stops the debounce); detailShowing() - the paint's own test of whether the sharp picture
+  covers the view. Nothing else uses them; the Fixer's ReTouch window is unchanged.
+- NoiseModeDialog: renderSharp (the old startDetail thread body) and sharpAllowed (kDetailMaxSeconds and the 512 MB guard) are shared by startDetail and
+  prepareNextPage. prepareNextPage runs on every tick while playing (not Loop, not the last page) and starts one render at a time (aheadBusy, aheadCancel) of
+  requestForPage (visT1) once the page in view has its own (view.detailShowing()) and no fix or picture refresh is running; one for a page no longer next is
+  called off. aheadDone (message thread, with aheadBusy cleared there so the next is not begun before this one is in place) keeps it if it is still for aheadRq
+  and the same audio (audioGen, bumped with audioChanged() by runFix's completion and takeOffLast - Undo and the paste's take-off). At the turn, tick() calls
+  useNextPage: takeReadyDetail, or, if the one for this page is still being made, adoptAhead - startDetail then waits for it instead of starting the same
+  picture again, and aheadDone shows it (or asks the view for its own if it came to nothing).
+- Checked on Linux with a test-only copy of the dialog that pretends to play (there is no audio device on the test display) and logs each step: the turn
+  used the picture made ahead every time (19 s pages, about 8 s per sharp picture in the test machine's unoptimised build); a fix while playing threw the one being made away and
+  made it again after the page's own; a zoom while playing called it off; a turn onto a page whose picture was half made showed it 3 s later instead of
+  starting again.
+
+## 3.37.0: the fast FFT, every core, and the sharp picture in the ReHarmoniSer (built in the fermata:Live conversation, 5 November 2026)
+- Asked for: "do 1 and 3 - and try to improve the reharmonizer window" (1 = a faster FFT, 3 = lift the 8-core limit), with "I am usually loading about 10
+  seconds (or less) of music into the reharmonizer window ... it would VERY rarely be above 30 seconds". And, for the next zip, option 2 of the warnings:
+  turn the "missing initializer" warning off in the Linux check rather than edit the program lines.
+- `dsp::FastFFT` (Dsp.h; body in DenoiseFft.cpp, the one translation unit that compiles pocketfft in the shared core - so no build list changed): the same
+  interface as `dsp::FFT` (forward, inverse scaled by 1/n), a `pocketfft::detail::pocketfft_c<double>` plan made once in the constructor (the high-level
+  `pocketfft::c2c` with POCKETFFT_CACHE_SIZE 0 makes a new plan at every call), `exec` on the vector's data as `cmplx<double>` (the same layout as
+  std::complex). exec is const and takes its own scratch, so one FastFFT is shared by the picture's threads. Used by SpectralPicture (render), SpectralPyramid
+  (addTrack) and SpectralRepair (its eight FFTs). `dsp::FFT` stays for the rest (PitchShift, TakeMatch, LowCut's design, WaveColor) - unchanged results there.
+- Measured with an optimised bench (-O2, one thread; fftbench in the scratchpad): sharp picture 19.2 s at 1042 x 535, 96 kHz, one track 4.12 -> 0.90 s, four
+  tracks (two threads) 8.36 -> 1.97 s, 2 s page 0.91 -> 0.22 s; quick picture 22 s 0.32 -> 0.18 s; Attenuate 1 s box 1-6 kHz 0.17 -> 0.05 s; boxGain 0.05 ->
+  0.01 s. Compared: Attenuate and boxGain outputs identical sample for sample (float32), the pyramid's bytes identical, the sharp pictures within 1.5e-5 dB.
+- Threads: picture::render uses `workers::threadsFor (tracks)` (was min (8, hardware)); the ReHarmoniSer's `parallelFor` takes its most from
+  `rehar::setParallelThreads`, which the editor sets to `workers::threadsFor (1 << 20)` at every job (startJob) - the engine stays JUCE-free and its own
+  tests keep the old "up to 8". No parallelFor runs inside another (checked by scanning the bodies and the functions they call). tools/reharmoniser-check.sh
+  (golden made with make_golden.py): output identical to the old code's, line for line.
+- PictureOptions: `sumTracks` (the tracks' energy added, as the ReHarmoniSer's own picture adds its channels by power) and `trackGain` (linear per track,
+  squared onto its power; 0 = skipped). `picture::windowSigma` / `picture::fftSize` split out of render (same values) so the ReHarmoniSer knows the bin spacing.
+- ReHarmoniSer: Spectrogram keeps its decimated channels (`low`, at sr2, at most 24 kHz - the view tops at MIDI 108, 4.2 kHz) and decimates them with
+  parallelFor. The View: `keyNow` (view times and MIDI range, A4, size, Detail, the See gains, the Spectrogram) - when the sharp picture's key is the view's,
+  rebuildImage draws it on the quick picture's scale (0..255 over refDb-70 .. refDb, then contrast / gain / LUT as before); otherwise the quick picture, and
+  the request after 180 ms (sharpTimer; startSharp: a thread, picture::render of `spec->low` with an even-semitone axis (warp 1) from midiHz (vm0) to
+  midiHz (vm1), sumTracks and the See gains, detail 0 / 0.5 / 1 for Pitch / Balanced / Time, cancelled by the next). softenSharp then spreads the power
+  over sigma 1 row (0.6 px across), and low down over 0.4 x the rows between two bins (up to 3.5): a reassigned impulse keeps each bin's own pitch, so with
+  8-9 rows between bins near A2 an attack was a column of dots. The level: the quick picture's p99.5 was about 4 dB under the sharp one's before the
+  softening (a test of four voices on four mics), which the softening takes back, so no offset is added (kSharpLift 0).
+- Checked on Linux (the Prelude test edit, marks at 30 and 40 s, H: the two stream windows): the sharp picture replaces the quick one; lines crisp, attacks
+  continuous after softenSharp; the ReHarmoniSer window code compiles clean under -Wall -Wextra (it is not in syntax-check-ui's list).
+
+## 3.38.0: the sharp picture made in parts - round a fix, and the strip a drag uncovers (built in the fermata:Live conversation, 5 November 2026)
+- Asked for: "if I make a 1/4 second adjustment to some audio, in a window that spans 10 seconds, it seems like the spectral viewer rewrites the entire
+  window ... if I drag forwards 10 seconds ... surely it could just move what was the second 10 seconds to become the new first 10 seconds and just redraw
+  the new second half?" - then "just start looking into and building those resource and loading time ideas".
+- picture::render (SpectralPicture.h) takes a `RenderPart` (firstSample: the timeline sample of the tracks' first sample; c0, c1: the columns to make).
+  The columns are whole pixels of the timeline from time 0 (`firstColumn (t0, t1, W)` = llround (t0 * W / span); a point's column is
+  floor (timeline sample * W / (span * sr)) - firstColumn) and the frames every `hop` samples from time 0 (they were from t0). A part takes the frames
+  whose points can land in its columns (a point moves at most half a window: frame centres within the columns' samples +- N/2 + 2), in the same order
+  as the whole picture, so its columns are bit-identical; a shifted view (same span and size) shares every common column exactly. Checked (fftbench/
+  parts.cpp): a part round a 0.25 s change = the whole picture's columns, 0 differing pixels; views 300 and 300.4 pixels apart: shared columns 0 differing;
+  the uncovered strip alone = the moved whole picture; tracks read from a stretch with its firstSample = from sample 0. Times there (-O2, 3 tracks,
+  1042 x 535, 10 s at 96 kHz): whole 2.95 s, the fix's part (103 columns) 0.40 s, a 301-column strip 0.94 s. `picture::reach` = N / sr + 2 px: how far
+  a change reaches (a frame within N/2 hears it and moves its points up to N/2 further). DetailPicture has c0 / c1 (`whole()`); the rest is -200 dB.
+  Asked for whole, a picture now also takes the frames just outside the view whose points land inside it (they were missing at its edges).
+- SpectrogramView (SpectralWindow.h): `staleC0 / staleC1` (columns of the sharp picture out of date: the quick picture paints there), `detailGen` /
+  `reqGen` (bumped by every change of the sound or the view; setDetail takes a picture only if nothing changed since it was asked for - this also mends an
+  old race: a picture finishing after a fix went in, with the sound before it, was taken and its stale flag cleared). `invalidateDetailRange (a, b)`:
+  the columns a change reaches become stale (outside the view: nothing); `setData (..., changedFrom, changedTo)` does that instead of throwing the picture
+  away when the duration is the same. requestDetailNow asks for only the stale columns (PictureRequest c0 / c1) when the picture is the view's;
+  setDetail copies a part in (and clears the stale range if it covered it). setWindow -> `carryDetail`: the same span, |k| < W columns
+  (firstColumn new - old): the picture moves k columns (std::copy / copy_backward per row), the uncovered strip is stale, detail.t0/t1 are the view's.
+  detailShowing() also needs no stale columns (Noise mode's next page waits for the page in view to be complete); takeReadyDetail clears them.
+- The ReTouch window (RepairDialog): Step keeps from / to (the ops' span +- 0.05 s, seconds); a fix, Undo and Compare pass it to setData. If the picture
+  showed Compare's "before" when a fix went in, it changed where the last fix was too: anywhere. (The first fix of a window used to be treated as that:
+  `showingAfter` starts false - "shown is current" is showingAfter || history.empty().) Its startDetail passes c0 / c1 to render.
+- Noise mode: renderSharp reads only the stretch the columns need (the columns' time +- reach + 4 px + 0.05 s) and passes firstSample; refreshPicture's
+  end calls invalidateDetailRange (t0 - 0.05, t1 + 0.05) (the fix's span: its boxes with their feathering, and the cross-fades). audioChanged (t0, t1):
+  a next page the change does not reach (t1 + reach < its t0, or t0 - reach > its t1) is kept - aheadGen / aheadMaking move to the new audioGen, so one being
+  made carries on; aheadDone now checks aheadMaking == audioGen (the thread's own count went).
+- ReHarmoniSer View: `sharpRaw` (before softenSharp) beside `sharp`; rebuildImage carries both along a move (`sameButTime`: everything but the time;
+  carrySharp shifts by firstColumn's difference, the strip stale) and paints the quick picture in the stale columns; startSharp then makes only the strip
+  (RenderPart c0 / c1) on a copy of sharpRaw, and softens the whole of it again.
+- Checked on Linux (temporary logging, taken out): Noise mode - a ReTouch box re-made [359, 531) of 1042 columns in 1.4 s (the whole page 7.7 s, the
+  unoptimised build), a ruler drag of 270 columns made [772, 1042) in 2.1 s, the join invisible; the ReTouch window - the first fix, Undo, Show before and
+  Show fixed each re-made only [282, 499) of 926; drags both ways [656, 926) and [0, 400); the ReHarmoniSer - Shift+wheel made [518, 574) of 574 in 0.3 s
+  (whole 1.9 s); Noise mode playing (the pretend-play copy) - a fix at 32-34 s kept the next page (49.6-68.8 s), which the turn then used.
+
+## 3.38.1: Noise mode asks before a whole-piece De-click (built in the fermata:Live conversation, 5 November 2026)
+- Asked for: "In noise mode with the whole track loaded, if I click d by accident it does a declick of the whole piece on every channel and takes absolutely
+  ages to process ... (b, better I think) if the user makes a process over the entire piece (ie with no selection made) then there is a splash screen to ask
+  the user 'do you really want to make this process on the whole piece on all (insert number of audio tracks) audio tracks?'". Then: "can we have the
+  positive action option on the left and the cancel option on the right. In general, that is how I prefer the options to exist."
+- Only De-click runs with no selection in Noise mode (ReTouch, Gain and Denoise need one). retouch (declick, wholeAsked): no selection and not yet asked ->
+  askDeclickWhole(): a juce::AlertWindow (warning icon) with the length (m:ss, or h:mm:ss) and cur->parts.size() tracks; buttons "De-click the whole piece"
+  (1, left) and "Cancel" (0, right, with Escape AND Return as its keys); every child's setWantsKeyboardFocus (false), so a Space pressed by habit presses
+  nothing; the callback runs retouch (true, true). Checked on Linux: D -> the box; Return, Escape, Space then Escape: nothing done ("0 fix(es)"); the
+  button: the whole piece de-clicked (1 fix); a box then D: no question, de-clicked (2 fixes).
+- The other question boxes were checked for the order asked for: all already have the action first and Cancel last (confirmAsync, the AlertWindows,
+  fermata:Live's close box).
+- Also found while looking at the user's pictures (no change made, at the user's wish): Click sensitivity 10 sets the time-domain finder's threshold to 3
+  sigma of the prediction residual, which plain noise crosses a few hundred times a second; on a test of church-like rumble with two soft high clicks
+  (fftbench/declick.cpp) 10 mended 211 bits of noise as well as the two clicks, and 3 of those mends left a click of their own; 9 mended 8 and added none;
+  2 to 8 mended just the two (found by the picture check, findLines). The user will keep it lower. (If it is ever wanted: undo any mend that leaves more
+  sound above about 2 kHz round it than there was, and map 10 to about 5 sigma.)
+
+
+## 3.39.0: surround Int and Ext buses (built in the fermata:Live conversation, 5-6 November 2026; in two parts)
+- The whole plan, what the manuals require, what is built and the work list still to do are in `docs/SURROUND.md`. Part 1 (the formats, the panner,
+  the fold-downs, the project model) and Part 3 (the mixer, the Project Designer, the bounce window) were built first, on the `surround` branch;
+  Part 2 (the engine, the plug-in host's layouts and play positions, multichannel bounce files, the Atmos pass) is to be written with Claude Fable,
+  as the user asked ("PLEASE tell me when there is a bit that would really benefit from using Fable").
+- The 3.39.0 history entry describes the finished feature: Part 2 must make it true (or change it).
+- `InsertProcessor::prepare`'s third argument was always 2 at every call; it now means the layout (1 mono, 2 stereo, else a BusFormat value), and
+  InsertSlot owns it (`setLayout`), so none of the 48 call sites had to change.
+- Checked on Linux (the test build under Xvfb): a 9.1.6 and a 7.1.4 Int Bus and a 9.1.6 + headphones Ext Bus in the processing mixer - the format
+  in the coloured bar, the wider strips with a meter per channel (front / surrounds / wides / tops), Main out greyed on the surround Ext Bus, the send
+  panel's panner (follow pan on: the piano's centre pan lights C; unticked and dragged back with 77 % height: Ltr lit, a little Lrs), the output list
+  showing each bus's format, the round panner button on the piano's output once it goes to the 9.1.6 bus. 
+- Part 2 (the engine, the plug-in host, the bounce, the Atmos pass) was built the same night with Claude Fable: `docs/SURROUND.md` lists what, and
+  the decisions. The engine's stereo path is untouched line for line where it could be (the whole test suite pins it); the surround path branches off
+  it at the node's width. The channel order the Dolby Atmos Composer gets on its 18-channel bus (by position) is the one thing only the user's
+  machine can confirm: `docs/SURROUND.md`, "Decisions worth knowing", says what to change if it is wrong.
+
+## 3.40.0: the post-fader slot, and fermata's own Dolby Atmos export (built in the fermata:Live conversation, 6 November 2026)
+- The user asked for a post-fader slot "that literally goes under the fader but before the fader on button", switched on and off in the Project
+  menu: one more insert slot on every audio track and bus, in a row between the fader and the OUT / Main out row, shown while
+  `Project::postFaderSlots` is on. Built with Claude Opus.
+- The slot is the last element of the strip's and the bus's `slots[]` (`kPostSlot`; the arrays are `kChanSlots` long), so preparing, re-preparing,
+  closing windows, the bounce's offline flag, the render copies, the slot layouts and the Atmos-link checks all reach it with the others. Code that
+  means the slots before the fader counts to `kNumSlots`: the processing loops, the visible slot rows, the "slots" list in the project file. Every
+  `kNumSlots` left in the code was looked at.
+- In the engine the slot runs on `post` right after the fader and the mute (a Dolby Atmos Beam there goes quiet with its channel, and follows the
+  fader's automation). `Node::takesPost` is the one rule for what takes its output: a post-fader send that follows mute, and of a track only a stereo
+  one (Direct) - a track's send into a surround bus leaves from its own channels before the stereo fold the post slot works on. A bus's Pan / Fold /
+  Across post-fader sends read `post` (with the switch off they are exactly as before). The delay compensation follows the same rule (`sendLat`,
+  `postOutLat` for an Ext Bus's outputs and the post-fader taps); the slot's posLat is the lateness after the inserts.
+- The project file: "postFaderSlots" (only when on) and "postSlot" (a list of one, only when the slot holds something). An older fermata reads the
+  "slots" list it always read; a project that does not use the slot is written byte for byte as before (core_test checks).
+- fermata's own Dolby Atmos (ADM BWF) export (built with Claude Fable the same morning): the user's decisions, the rules from Dolby's two documents
+  and the design are in `docs/ATMOS-EXPORT.md`. The writer (`src/core/AdmWriter`) was checked line for line against a master that Dolby's tools
+  wrote and Apple Music released (the user's own, trimmed): the bed part of fermata's axml is identical to it apart from the names; the chunk order
+  (JUNK, fmt, data, axml, chna, dbmd), the 40-byte chna entries and the ID numbering follow it. Two things the brief had guessed wrong, found by
+  the reference and the profile: a 9.1.6 bus is a **7.1.2** bed + 6 objects (the largest bed set it holds whole, as the Composer builds a
+  Composite), and a stream's / track's ID carries its channel's number per type (AS_00011003 for AC_00011003), not one counter across both.
+  The export reuses the Mastering window's render batch (`MasterRenderBatch`, with `keepSurroundStems`): each piece's ticked buses are rendered at
+  full width into 32-bit float files over the Virtual Master's stretch, then interleaved into the ADM file with the LFE low-pass and dither.
+- Fable's look at the post-fader slot: the one change made is that which sends take the channel's signal after the post slot (`Node::takesPost`) is
+  now decided when the plan is built and kept in `SendPlan::viaPost`, so the audio thread and the delay lines always agree (it was read from the
+  live PRE / follow-mute flags on every block, which could disagree with the delay line for up to a third of a second after a flip). Everything else
+  - the model, the saving, the engine path, the window - reads right; the tests pin it.
+
+## 3.40.1: the Fable sweep of 3.40.0 (built in the fermata:Live conversation, 6 November 2026)
+- Read in full: the engine diff (the post-fader slot's plan building, the audio-thread path, the latency signature, carryOver), the project file
+  and snapshot code, the mixer window's post row and slot columns, the automation's slot range, the render fingerprint, the AdmWriter, the Atmos
+  job and the Mastering window's tab. Three fixes (CHANGELOG 3.40.1). Confirmed sound, with reasons noted in the code where it was not obvious: a bus's
+  Pan / Fold / Across post-fader send reading `post` with unity ramps equals reading `pre` with the fader ramp (`post` = `pre` * the same ramp); the
+  wells are cleared before the post row's well is added; a VCA strip keeps the post row's room empty so the faders line up; drag and drop between a
+  POST cell and an insert cell goes through each column's own base pointer; the Atmos job's readers are closed before its work folder is deleted;
+  the Composer in a post-fader slot counts for keepRunning only while the slot runs.
+
+## 3.41.0: the heard-take layer in the ReHarmoniSer's stream windows, and the guide that stays put (6 November 2026)
+- **The green layer.** `EditorHost::heardGain (sec)` - set by `openReharmoniser` (FixTools.cpp) for a stream window only (`ss.on`) - is the sum of
+  `EditRegion::gainAt` over that stream's own pieces (pieces of one take joined inside the stream add up as their crossfade does; capped at 1). The
+  stream's audio is loaded without fades (its take as it is in the files, the OUT stream carried on past the edit point, the IN stream started
+  before it), so the layer is what tells the two apart. `View::paint` draws it after the picture and before the note lines and frames: one value
+  per pixel column (at the column's centre), quantised to 48 steps and filled in runs, green 0xff2fd36a at 0.24 x the gain. It does not follow the
+  playhead (the user's choice: it shows what will be heard, before you press play too). Checked on the Linux build with the Prelude test edit (the
+  marks 0:45 - 0:54 over one join): the OUT window green up to the join and none after it, the IN window none before and green after, the edge where
+  the crossfade is (30 ms there, so a short soft edge when zoomed in). Not added to the ReTouch stream windows (not asked; they could have it).
+- **The guide.** `EditDef::rippleAfter` moved the guide when its start was at or after the place of the change. `insertRegion` adds at the end with
+  `rippleAfter (end, length)`, so a guide at the end - and, from the first piece added to an empty edit, one at 0:00 (the first piece goes at 0 too) -
+  was pushed along by every piece added after it. The user: it should stay where it is until moved by hand. So `rippleAfter` never moves it (and so
+  `anchorStart`, which ripples everything, does not either); only the drag and the menu do. Test: core_test "3.41.0 the visual guide stays where it
+  was put".
+
+## 3.42.0: edit versions - Edit 1, Edit 2, Edit 3 (7-8 November 2026, with Claude Fable)
+
+**The model** (`src/core/Edit.h`): `EditVersion { number, subheading, frozenAt, laneShown, shared_ptr<EditDef> edit, var mixer }` and, in `EditDef`,
+`versions` (Edit 1 first), `subheading` and `compareWith` (the changes lane's choice; 0 = closed). The live edit is version `versions.size() + 1`;
+`versionTitle (n)` is "Name - Edit n - subheading". A frozen version's edit is a whole `EditDef` copied at the freeze, with its own `versions` empty:
+that keeps the reader simple (`editFromVarIn` in `Project.cpp` reads a version's edit with the same code as any edit) and means everything that
+walks an edit's files - `forEachAudioFile`, `renameTake`, `relinkAudio` - visits the frozen pieces too (`withVersions (e, f)`), so a relink or a
+take renamed keeps them playable. `shared_ptr` because `EditDef` is copied by value all over (undo snapshots, the trim window) and the frozen
+copies are big; a copy of the live edit shares them, which is right: versions are not undone.
+
+**Not undone, but saved.** Like the comments and markers: `versions`, `subheading` and `compareWith` are in `kEditViewKeys` (stripped from the undo
+text), the undo restore copies them from the live edit, and `undoText` leaves them out (`editToVar (e, false)`) so the history is not six edits
+long per step. `saveHash` covers them (a frozen version's comments change: ticked, deleted, imported), so a freeze or an import gets the edit's
+file written.
+
+**Freezing** (`editversions::freeze`): the copy goes into `versions` with the comments that were on the live edit (they were about that version),
+the live edit's comments and subheading are cleared, and the edit window sets `compareWith` to the new number so the changes lane shows what has
+been done since. Mastering offers it in the done box of the listening copies (`MasteringComponent::showDoneBox` / `freezeExported`), only for
+pieces whose live number is still the one exported (frozen already from the edit window: left alone). `unfreezeLast` undoes the last freeze and
+brings its comments back, mapped.
+
+**Where a comment is now** (`mapSeconds (from, to, seconds)`): the piece of `from` at that time, its take and the place in it; the same piece in
+`to` (by id), else any piece of that take holding that place (the nearest to where it was); in a gap or past the end, the distance from the piece
+before is kept. Not found: the time is kept and the flag is drawn hollow (`floating`). The lanes map at paint time (cheap; the lists are short).
+
+**What changed** (`editversions::compare (a, b)` - a the older): the main track is matched piece by piece - by id, then the same take's audio
+re-cut (the biggest overlap of take positions) - and the longest run of matches in the same order is the alignment; a matched piece outside it
+"moved here from ...", one change (`Kind::Moved`, with `bWas`: where it used to be on B's timeline), whose put-back takes it out where it is
+and puts it in where it was. An aligned pair is compared (`pieceDifferences`: take in / out points, files, both fades, the volume changes, normalise) and the
+gap before it against the previous aligned pair; the unaligned are "taken out" / "new", placed on the other timeline next to their aligned
+neighbours. Changes whose spans touch on both timelines become one (a replaced passage is one flag, "cut new"). Overdubs by id; automation lanes
+by track / parameter / mixer. Nothing is reported for pieces that only moved along because something before them changed length.
+
+**Putting back** (`putBack (b, a, change)`): A's pieces inside the A span, trimmed to it (gains rebased), shifted to the B span's start; B cut at
+the span's edges and what is inside taken out; everything from the span's end moved by the difference in length (`rippleAfter`, so overdubs,
+markers, flags and fixed automation points follow, as they do when a piece is inserted - though not when one is deleted, an older asymmetry);
+the pieces put in; at the two edge joins A's own fades when the neighbours are the same pieces
+as in A, else the default crossfade; the joins inside came with the pieces. A piece whose id is still in B elsewhere comes in as a new piece.
+Overdubs: put back as A had it (or taken away again); a lane: its points as A had them. The whole-version put-back (a tab's menu) copies the
+pieces, overdubs, lanes and guide outright.
+
+**The mixer** (`compareMix (a, b, nameOf)` / `patchedMix`): the two `Project::mixSnapshot` vars (with inserts) walked by strip (track id), bus (bus
+id) and VCA (number), then every key the writers may leave out at its default (`valueOr` / `defaultFor`: inGainDb 0, pan 0, polarity off, low cut
+off at 80 Hz ...), the sends by their bus, the plug-in slots by number (a slot is one change: added, taken out, another plug-in, bypass, or the
+state blob differs - "settings changed"). A change knows its `path`; `patchedMix` clones the newer snapshot and sets that one leaf from the older,
+and `applyMix` with the matching parts (inserts only for a plug-in change) puts it on the mixer. `MixChangesPanel.h` is the list; the METERS strip's
+Changes... key opens it (an edit's own mixer only).
+
+**The windows**: `VersionStrip` (`EditWindow.cpp`, between the buttons and the timeline, sharing its `xOf` and scroll) - the tabs, the subheading
+box, Freeze, Changes..., the comments lanes and the changes lane with the compared version's pieces drawn above the flags. `AppContext::playEditVersion`
+plays a frozen version (`segmentsForEdit` takes any `EditDef`; its automation plan is not followed, so the live lanes do not take over). The playhead
+then runs on the frozen version's timeline, which may differ from the live one: said in the notice. Mastering always renders the live version;
+to master an earlier one, put everything back from it first (or keep that for a later build: a version pick in the Mastering list).
+
+**Checked**: the six checks; `tests/core_test.cpp` (freeze / save / load / undo, mapping, compare and put back on pieces, overdubs, lanes and a
+shuffle, the mixer list and patch), `tests/compat_test.cpp` (the keys, contract 3). The Windows build and the windows themselves could not be
+run here beyond the Linux build; see the delivery message.
+
+## 3.43.0: mixer transport, send dials typed, +36 dB volume changes, the guide's own size, the ReHarmoniSer ruler (9 November 2026)
+
+**Mixer transport** (`MixerComponent::transportKey`, `updateTransport`; `kTransportW`). Five `IconButton`s right of the name box. A key is pressed in
+the window whose audio the mixer plays - an edit's mixer (`MixerState::editId`): the `EditWindowComponent` of that edit; the processing and cue mixers:
+`takeWindowOfMixers` (the take window playing now, else the most recent take window - `ToolWindow::lastTransportWindowWhere` - else
+`AppContext::recordTarget`, else the first) - found among the desktop's windows (`findWindowContent`, so a window down in the bar counts) and sent
+`transportKey (AppContext::TransportKey)`, which both windows now have (it calls their own goTo / jumpBy / togglePlay / goToEnd, so loop, the guide
+solo and the strip check behave as their own keys). With the window closed, `editTransportClosed` / `takeTransportClosed` do the same on the
+project's playhead (EditDef::playheadSeconds, TakeWindowDef::setPlayhead) and AppContext::playEdit / playTakeWindow. Disabled while recording.
+Play shows Stop while anything plays (as in the windows: pressing it stops whatever plays). The tooltips name the window (3 times a second).
+
+**Send dials** (`SendDial`): `knob.onDoubleClick` opens `valueentry::ask` (the small box) - it was 0 dB, with Ctrl + double-click typing;
+`setDoubleClickReturnValue (true, 0, ctrlModifier)` makes Ctrl + click 0 dB, and `Knob::mouseUp` no longer starts the panel's timer for a Ctrl + click.
+The read-out under the dial opens the same box on a double-click (`ReadoutClick`, declared after the label).
+
+**+36 dB** (`kVolumeChangeMaxDb` in `src/core/Edit.h`, shared): `VolumeChangePanel`'s faders use `volumeFaderRange()` - a `NormalisableRange` with its own
+mapping: proportion 0..0.8 is the old -100..+12 dB curve (skew from -20 dB at the middle), 0.8..1 is +12..+36 linear - so the usual range keeps its
+feel; its All fader is +/-36. `RangeVolumePanel`'s faders -100..+36 (0 in the middle), and a level after the change may reach `kMostKept` (+60 dB,
+what `dbFromVar` keeps) so +36 is added in full on top of a raised level. `EditRegion::setPieceLevelDb` clamps at +36 (was +24). The trim window
+widens a Level fader's range to show a piece beyond +/-12 (for the same piece it only widens; `levelRangeFor`), never during a drag.
+
+**The guide's own size** (`EditTimeline`: `guideSelected`, `guideOwnH`, `guideWaveZoom`): a click in the guide's name column (`guideMouseDown`) selects it
+(`selectGuide`), which adds a global mouse listener (`GuideDeselect`) that ends the selection on any click outside `guideNameBox()` (in screen
+terms, so it also works with the sticky band scrolled down and from other windows). `EditWindowComponent::keyPressed` sends Up / Down and , / . to
+`guideHeightBy` / `guideWaveBy` while `guideIsSelected()`. `guideH()` is `guideOwnH` once set (40 px up to half the visible height), else 40 - 90 px
+from the rows as before; the guide's waveform uses `guideZoomNow()`. Per window, not saved (the tracks' heights are not saved either).
+
+**ReHarmoniSer ruler** (`View`, `Mode::rulerPan`): zoomed in (`canPanTime`), a press on the ruler away from the playhead's triangle (`onCueHandle`,
+7 px) pans: `vt0/vt1 = panT0/1 - dx / width * span`, clamped by `clampView` (the sharp picture carries its columns, as when following); a press
+without moving puts the playhead on the mouse-up. The triangle, or the whole ruler with everything in view, is `Mode::ruler` as before. Cursors:
+the hand / left-right arrows.
+
+
+## 3.44.0: the De-Hummer (9 November 2026, with Claude Fable)
+
+**What the user's hum is.** 17 example files (room pairs and twelve spot mics, 96 kHz, 5.2 s: a chord that dies away in 1.3 s, then room). Measured
+with long frames (1.46 Hz per bin): the "hum around 1400 Hz, give or take 100" is two things - a *whistle* at 1439 - 1440 Hz, 25 - 30 dB above the room
+in the room mics, wandering about a hertz; and a *buzz*: a 30.18 Hz fundamental (a motor at 1811 rpm, or a pump) with harmonics 7, 11, 12, 15, 16,
+20, 21, 28 and 42 - 49 (211, 332, 362, 453, 483, 604, 634, 845 and 1268 - 1479 Hz), dead steady, each 15 - 28 dB above the room. The 211 Hz "hum" the
+user heard is the buzz's 7th harmonic, 5 Hz under the chord's bass A (216 Hz, A = 432). Besides those: the mains' 100 Hz in every mic, a 48 Hz
+tone, a 55.56 Hz-spaced comb at 15.0 - 15.8 kHz (-117 dBFS: a switching supply) and quieter rows at 5.4 - 7.1 kHz 50 Hz apart. The Python used to
+measure all this (`analyse.py`, `steady.py`, `region.py`, `comb.py`, `proto2.py` - the finder's prototype, which the C++ follows) lived in the
+conversation's scratch folder; the conclusions are here and in `src/core/DeHum.h`'s head comment, which is the reference.
+
+**The finder** (`dehum::find`, `DeHum.h`). Frames of 2^n samples near 1.5 Hz per bin (65536 at 96 kHz), hop a quarter, at most 64 frames spread
+evenly over the box, per channel (the picture's tracks' mono mixes in Spectral Repair; `readTrackMix` of each track's pieces in Noise mode). The
+*steady spectrum* is each bin's 10th-percentile level over the frames (the lowest with fewer than 10): what is there all the time; the floor is the
+running median over +-40 Hz; a tone is a local maximum 12 dB or more above the floor and at least -126 dBFS, *narrow* (falls 6 dB each side and is at
+most 10 bins wide where it has fallen 20 dB or 70 % of its height: a very loud tone's Hann skirt runs on for many bins; a hum right beside a note
+stops at the saddle between them and still counts), and *steady* when followed frame to frame (the peak within 2 bins: its pitch's 15th - 85th
+percentile range, the *wander*, is 6 Hz or less, and its 80th-percentile level is within 12 dB of its 10th - a note sounding through some frames
+lifts those only). Tones heard by several channels are merged (the channel that hears it best speaks for it). Grouping: *series* first - whole-number
+multiples (up to the 60th) of one fundamental 20 Hz - 2 kHz, the fundamental fitted by least squares through the origin, members within
+min(1.5, 0.5 + 0.001 f) Hz; a series needs 4 + the number chance would give (n x 2.4 / f0) members, three of them up to the 30th harmonic; the gaps
+inside a run of heard harmonics, and one step beyond a run of three, are filled by faint peaks (7 dB) - then *rows* of 4 or more evenly spaced tones
+(10 - 400 Hz) with one gap allowed, extended at the ends by faint peaks; the rest are single tones. Loudest first, the twelve loudest, those 15 dB or
+more above the room ticked. Under 2048 samples: refused with a note. `measureAt` is the same analysis near a typed pitch (+-2 %, at least 5 Hz),
+picking the nearest strong tone (a dB of height counts as a hertz of distance); nothing there: the typed pitch, `aboveDb` 0.
+
+**The remover** (`dehum::remove`; `FixSpec::Kind::Dehum`, `spec.hum`): for each pitch of the ticked hums (each once, `Params::notches`), the sound over the
+box plus 2 s each side is multiplied by a rotating phasor (renormalised every 1024 samples) that shifts the tone to 0 Hz; a 4th-order Butterworth
+low-pass (two biquads, Q 0.541 and 1.307, transposed direct form II started at the steady state) is run forwards and backwards at half the notch
+width (zero phase, flat to the cutoff, steep beyond it - a 2nd-order one left a wandering whistle 20 dB down at the notch's edges); shifted back up
+and summed, that is the hums as they are in the sound; `fraction` x (a 50 ms fade at each edge of the box) of it is subtracted inside the box, and
+nothing outside it. The notch is 1.5 - 4 Hz (Soft .. Hard, `Params::hardness` 0..1) plus twice the tone's wander (so a wandering whistle sits in the
+flat middle); the fraction is 6 - 40 dB (`reductionDb`). The box is worked in one-minute stretches, each with 2 s of context either side, the
+context BEFORE a stretch taken from a copy of the original (`keep`) - the stretch before has already been written over in place, and reading the
+de-hummed sound there put a step into the filter and a 1e-3 click at every join (found by comparing against a single stretch: now 1.6e-8). In `applyFix` it is a per-channel case like Denoise, a Patch-length margin (8 s) is read
+round it, and a soft (brush) mask applies to it as to a Patch. One op per stretch of time of the selection (`selectionSpans`, as De-click) unless the
+selection is brushed (then `selectionParts` with masks). Cost: samples x tones x a few dozen flops - a 5 s box with 18 tones in 0.1 s; an hour's
+Noise mode edit with a dozen tones is minutes, which is why it asks first with no box.
+
+**The windows** (`HumPanel` in `src/ui/SpectralWindow.h`, used by `RepairDialog` and `NoiseModeDialog`): Find hums [H] and a summary line; the list
+(tick, words - `Hum::text()` and `loudness()` - and a `TextEditor` with the pitch: Enter or leaving it calls `onRetune`, which the window answers with
+`measureAt` on a job thread and `set`; a series' fundamental is taken as typed, since it is seldom there to measure); Add with its box; Soft <-> Hard
+(the number shown is the dB that come off; remembered as `repair.humHard` / `noisemode.humHard`). The De-hum button sits in the action corner as
+the other tabs' buttons do. The tab needs five rows, so the tool panel grows by two rows while it shows (the picture is that much shorter on that tab
+only). The scan and the measurement run through `runJob` like a fix (the window's buttons are off meanwhile). Keys: H = the tab and Find; Harmonics
+moved to Shift+H. fermata:Live's Fixer opens the same window, so it has the tab; and its fix list (0.7.0, `FixerWindow.cpp`) has a one-step De-hum:
+`runFix` builds a `dehum::Source` over the chosen part from `readTakeSpan` (each track's channels averaged), runs `dehum::find` on the job thread, keeps
+the hums it ticks (15 dB or more above the room), writes what it found into `what` (said when the try plays) and refuses with the finder's note when
+nothing stands out; the slider is the hardness as dB off (6 - 40). Two seconds of context are read round the part for its filters.
+
+**Tests.** `tests/core_test.cpp` "3.44.0 De-Hummer": a synthetic room (hiss at -100 dBFS, the 30.18 Hz buzz's 16 harmonics at -88 / -94 dBFS, a whistle
+at 1439 Hz wandering +-1.5 Hz, the mains at 100 Hz, a chord at 216 + 432 Hz for 1.3 s). The finder lists exactly the series (all 16 harmonics), the
+whistle (wander 1.5 - 5 Hz) and the mains, never the chord; a 0.1 s box is refused with a note; 1440 typed finds 1439, 5000 typed finds nothing and
+is kept. Hard takes 25 dB or more off every harmonic (measured from 1.4 s, past the chord's tail), 30 off the mains, 25 off the whistle at its own
+pitch in every quarter second; the chord's partials change under 0.3 dB; what comes out has the hums' own rms (9.7e-5), not the hiss's; nothing
+outside the box changes; Soft takes 4.5 - 7.5 dB; an unticked hum stays; `applyFix` gives the same samples. On the real files (not in the repo): the
+finder's lists are in the conversation; after De-hum nothing stands out where the hums were, and the music before the box is bit-identical.
+
+## 3.47.0: the fourth sweep, areas D to I; Delete takes what lies over the music with it (10 November 2026, with Claude Fable)
+
+`docs/SWEEP-4-FINDINGS.md` has every finding. D was read at the agreed scope; E to H "the shorter way" (what changed since 3.27.1 / 3.30.1 /
+3.40.1 / 3.46.0); I is a scan, nothing removed. What a later change must not undo:
+- **`EditDef::rippleAfter (from, delta)` is the one way the timeline closes or opens up** (`removeRegion` with ripple, `closeGap`, `glueSnip`):
+  it moves the overdubs, the markers, the feedback flags, fixIn / fixOut, the playhead and the lanes' points fixed in time that lie at or
+  after `from` (the callers move the regions); what lies before `from` - over a deleted piece itself, say - stays; fixIn / fixOut left the
+  wrong way round are cleared. A new operation that shortens the timeline calls it with the OLD end of what went (`removeRegion` takes
+  `end` before erasing; `glueSnip` takes `oldEnd` before the piece shrinks).
+- **Volume changes are counted from their piece's start**: whatever moves a piece's start without moving its music (`anchorStart`,
+  `trimEdgeToFade`'s reach-back) calls `rebaseGains (old, shift)`; never `g.at += ...` by hand.
+- **Undo and the things undo does not own.** Markers, feedback, fixIn / fixOut, the playhead and the versions are not in an undo step
+  (`UndoSnap` hashes the pieces only). So `restorePiece` copies the live ones into the restored edit - and since 3.47.0 PLACES each one:
+  `UndoSnap::made` / `fresh` (`Project::UndoTimes`, from `timesOf`) remember where they stood when the state was made and at the last tick
+  the edit was unchanged (`UndoPiece::before`: just before the change). One the change did not move, and that has not been moved since,
+  stays exactly where it is; every other is carried through `editversions::mapSeconds (live, restored, t)` - it stays on its music.
+  `undoTick` refreshes `fresh` only when the hash is unchanged. A test
+  that calls `undoReset()` by hand must call `mastering.sync (edits)` first, or the first undo shows a phantom step.
+- **`Project::changed()` commits the joins** (`commitAllJoins`): piece edges settle a few milliseconds. Tests compare places with a tolerance.
+- **`trackHasAudio` counts the frozen versions** (`withVersions`): "is this track empty" must keep doing so.
+- **The version strip asks `undoHash` of the two edits compared**, not `saveHash` (which writes every frozen mixer out as text).
+- Bars from a project file are clamped to `kMaxBar` (99999) in `Project.cpp`'s reader.
+- **Pieces that are slid, shuffled or re-ordered carry what lies over them: `editversions::Riders`** (decided 10 November 2026). The core
+  operations (`slideRegion`, `shuffleRegion`, `moveRegion`, `slipIn`, `slipOut`, `trimEdgeToFade`) move pieces only; the WINDOW makes a
+  `Riders` before and calls `carry` after. A drag makes one when it begins and carries from it at every mouse move (`dragRiders` in the edit
+  window - for the slide and for the shuffle - `riders0` in the Trim window): carrying from the previous move would let a piece pick up a
+  marker lying in a silence it slides across. The rule is `mapSeconds`' (`detail::placeOf`): same place in the same piece; in a silence or
+  past the end, with the piece before; music gone, stay. A new way of moving pieces about must do the same - or use `rippleAfter`, if it
+  puts music in or takes it out. Not carried: a piece's own volume changes when `slipIn` slides its audio (D3 in the findings).
+- Decided, nothing to do: Move clips leaves the frozen versions' pieces on their track (D8); `trackHasAudio` keeps that track.
+- Area I's unused functions are out (the list is in the findings): `AppContext::playDisc`, `discAlign` and `discToken` among them - the
+  Mastering window plays its renders with `playRenders`; `discItems` / `DiscPlayItem` are still used (by the render list).
+
+## 3.48.0: the Edit window's one line, the first automation point, typed values, rows round the clicked track (10 November 2026, with Claude Fable)
+
+What a later change must not undo:
+- **`g.setFont (14.0f)` sets a height, not a font**: JUCE keeps the style of whatever font the Graphics last had. In a paint that is not
+  always run in full (the strip under the playhead, a clipped redraw) the "last font" differs from one redraw to the next, and text
+  flickers between bold and ordinary. The track names of the Edit and take windows name their weight now (`FontOptions (h, bold)`). The
+  other height-only calls left (`grep -n "setFont ([0-9]"`: the rulers, the Trim window's lane titles, `MeterScale`) are each the first
+  text of their paint or follow the same call every time; a new one should name its font.
+- **The Edit window's line**: `VersionStrip` still owns the tabs, the subheading, Freeze and Changes and its lanes below them, and is as
+  wide as the window. `EditWindowComponent::resized` lays `infoLabel` and the lead-in box OVER the strip's top line (they are added after
+  the strip, so they are in front) and tells the strip how much of the line's right end to leave (`rightReserve`); `keysRight()` is where
+  the text starts, `keysNeed()` decides between one line and the old two. `resized()` is called on the strip by hand because its keys' room
+  can change while its own size does not.
+- **`EditTimeline::controlNow (lane, value)`** reads the control a lane drives. It finds it exactly as the player does
+  (`automationPlanFor`, Playback.cpp) - the same mixer for a lane that names none, a VCA's fader only, an Ext Bus's fader and plug-ins only,
+  a send that must exist, pan for mono tracks only. It is a second copy of those rules on purpose (the core has `planForOneLane` /
+  `readControl`, private to Playback.cpp): using them would have changed shared code for a window's convenience. **If the player's rules
+  change, change this with them.**
+- **A lane's first point** (`automationMouseDown`, `l.pts.empty()`): value = `controlNow`, `autoDragHold` keeps the height for the rest of
+  that click (`automationDrag`). `holdAutomatedControls` then records that same value as the control's "before", so deleting the point
+  puts the control back where it was - nothing changed there.
+- **`askPointValue`**: the answer comes later (an AlertWindow, or a menu for a stepped parameter): the point is found again by lane id and
+  point id, and the edit by id, never by a pointer kept from the click. `parseDbText` holds what the lane can hold (below -59.5 dB is
+  'off', as under the mouse). A plug-in's text goes through `PluginHost::valueOfText` (JUCE `getValueForText`: the plug-in's own
+  `getParamValueByString`, else the number as 0 .. 1).
+- **Rows round the clicked track**: `clickedRow` is a row number noted at every mouse-down below the pinned band (the event as it came,
+  before `shifted`); `rowToKeepInTheMiddle()` must be read BEFORE the row height changes, the view moved after `updateSize()`. The guide
+  lane's height follows the row height (40 - 90 px), so `bandH()` is read again after the change.
+
+Asked for the same day and NOT built yet (the next build): the volume changes shown clearly. What was found:
+- There are two kinds. "Change volume from here to next edit" is one `GainChange` in one piece: it ends at that piece's end and does not
+  carry over the join. "Between the 1/2 marks" is a group (roles 1 / 2 / 3) with a fade in, a fade out, and it does cross joins.
+- A piece that STARTS at a level (a change at 0 with no glide) is drawn only as a 7 x 3 pixel mark under its banner: nothing says which
+  tracks or how much. That is why a level carried over a join cannot be seen.
+- The box is drawn round the tracks a change moves by 0.05 dB or more from the level just before it: a box round every track means every
+  track's level changes there.
+- Wanted: whether a change carries over the join to be plain; a fade back shown only on the tracks it is on; a click on the teal triangle
+  to say what the change does and to change its length, its fade in and its fade out. (Today: a double-click opens it; a "from here"
+  change has one glide and no end of its own; neither kind's start or end can be changed.)
+
+## 3.49.0: the levels drawn; tab keys open their tab first (10 November 2026, with Claude Fable)
+
+- **`EditTimeline::paintLevelLines`** draws what `EditRegion::levelDbAt` says, nothing else: it does not look at what made a level (group,
+  role, autoNorm), so it stays true whatever the volume changes become. It is called before the boxes and triangles. The figures: at a
+  piece's start only when the level differs from the end of the piece before (pieces of the edit in order; an overdub: when it is not
+  0 dB); after a change only when its glide arrives (a later change that starts first says where the level goes instead); alike on every
+  row of the piece: once, on the top row.
+- **Tab keys** (`NoiseModeDialog::keyPressed` in FixToolsEdits.cpp; `SpectralWindow.h`, shared, `tabWasOpen`): a tab's key does the work
+  only when `tab` is already that tab. L and P are not tab keys and still act at once.
+
+**The edit that was asked about** (A New Song - EDIT, sent on 10 November) - what its file holds, because it decides the next build:
+- Piece 010 (1:32 - 1:58): one "from here" change at 1:33.27, a 1 s glide, Spot2 +4 dB.
+- Piece 007 (1:58 - 2:07): starts at Spot2 +4 dB (a level of its own that happens to match: nothing ties it to the change).
+- Piece 010 again (2:07 - 2:12): starts at +2 dB on every track and +6 on Spot2 (the Trim window's +2, "normalise" ticked, on top of the
+  carried +4); the normalise glide then takes EVERY track to 0 dB - Spot2's +4 with it; at 2:09.63 a "from here" change takes every track
+  to +0.6 dB over 1 s, where they stay to the end of the piece (the normalise glide never arrives).
+- So: the raise was carried over both joins, but only as loose copies; the fade back was written as a level for all eleven tracks; and
+  the raise had already been melting away under the normalise glide. Every level is stored as an absolute figure per track, in the
+  piece: a raise, the Trim window's level and the normalise glide overwrite one another instead of adding up.
+
+**Proposed for the next build (not built: it is shared code and changes what plays, so it was put to the user first):** a volume change
+as an AREA of the edit, kept beside the pieces and not inside them - start, end, fade in, fade out, and so many dB for each track it is
+on - added ON TOP of each piece's own level (the Trim window's, with its normalise glide). It crosses joins by itself, is not undone by
+a normalise glide, and is opened from its triangle to change its start, end and both fades. The pieces' `gains` stay as they are (the
+Trim window, old edits); the player (`addRegionSegments`, Playback.cpp, the one place that reads them for sound) would play the two
+combined. The project file gains a key (rule 4: it only grows); an older fermata would drop the areas when it saves. "From here to next
+edit" and "between the 1/2 marks" would both make an area; an old change would become one when it is opened and kept.
+
+## 3.50.0: volume areas; Inter throughout in the Fermata style UI; the send dials (10 November 2026, with Claude Fable)
+
+**Volume areas.** What a later change must not undo:
+- **Two layers, never merged.** `EditRegion::gains` is the piece's OWN level (the Trim window's level and its `autoNorm` glide, "between
+  fades", an overdub's little mixer, and every volume change made before 3.50.0). `EditDef::areas` (`VolumeArea`, Edit.h) is the edit's
+  volume changes. What plays is the product. Nothing writes an area's level into a piece, and nothing reads `gains` to learn what an area
+  does. That is the whole point: the absolute levels in the pieces were why a raise, the Trim level and the normalise glide overwrote
+  one another.
+- **The one place the product is made for sound** is `segmentsForEdit` (Playback.cpp): after the pieces' segments are built, each gets
+  `areaGains` (`EditDef::areaGainsFor`), and `PlaySegment::gainAt` multiplies them in. Everything that plays, bounces, masters or exports
+  an edit goes through `segmentsForEdit`. The noise window's own reading "as it is heard" (`heardPart`, FixToolsCommon.h) does the same
+  with `TrackPart::areas`. The LTC track gets none. A player that builds segments any other way must add the areas itself.
+- **An area is positioned on the timeline and kept over its music**: `EditDef::rippleAfter` moves its ends (an end over music taken out
+  comes to where that music was; an area left empty is erased) and `editversions::Riders` carries them when pieces are slid, shuffled or
+  re-ordered. An undo brings the areas back with the edit's copy (`EditDef` is copied whole; `Project::undoHash` counts the areas only
+  when there are some, so an edit without areas hashes as it always did). Nothing else moves an area: a join moved in the Trim window
+  leaves it where it is, as it leaves a marker.
+- **Fades are straight lines in gain** (`AreaGain::at`), as a `GainChange`'s glide is; when the two fades are longer than the area they
+  share it in proportion (`VolumeArea::fades`).
+- **Old changes** (`src/core/VolumeAreas.h`, tested in core_test.cpp on a copy of the edit that was asked about): `takeOutGroup` and
+  `takeOutLoneChange` read an old change as an area and take its points out of the pieces. The amounts of a group are read at its role 1
+  point (where the level before is the piece's own); a role 2 point holds the piece's own level and the area in one figure, so it only
+  speaks for a track the first piece did not have. A lone change is followed through the pieces that START at the same raise, and ends
+  at the change that brings its tracks back level with the others - both are read while the raise is still in the pieces. The level a
+  piece starts with is never an old "change"; an overdub's change stays in its piece.
+- **The box** (`VolumeAreaPanel`, VolumeDialog.h): the area is in the edit while the box is open (so Play plays it); Cancel puts the
+  pieces AND the areas back from the copies made when it opened. For an old change the pieces are changed the moment the box opens
+  (its points come out, the area goes in) - which is why Cancel must restore the pieces too.
+- **Drawing** (`gainUnits` gives an area a unit with `hit.areaId`; `paintLevelLines` draws piece level x areas): the level lines know
+  nothing of areas except through `EditDef::areaGainAt`.
+- Not done, on purpose, and worth doing next: the versions' changes lane (`editversions::changes`) does not compare `areas`; an area's
+  ends cannot be dragged; `Retime` leaves an area's ends where they are on the timeline when a piece under it is stretched.
+
+**Type.** The Fermata style UI's ordinary face is Inter Medium (`fontdata::interMedium`, appended to FontData.cpp from
+`assets/Inter-Medium.otf`, the same Inter 4.0 build as Regular and Semibold; `FermataLookAndFeel::getTypefaceForFont`). Regular is still
+bundled and no longer used. `theme::figureFont` (Uikit.h) is the face of the displays: Inter with the `tnum` feature in the Fermata
+style, the system's console face in the Manuscript UI. A display's font is asked for when it is drawn (or when its strip is rebuilt on a
+change of style), so a switch of UI style changes it. Lists in columns keep `Font::getDefaultMonospacedFontName()`.
+
+**Send dials.** `MixerLook::drawRotarySlider` reads the slider's properties: "arc" (the band's colour - the send dials set green; it was
+the destination channel's colour, invisible when that was dark), "muted" (the whole ring pulses red, timed from the clock so every
+muted dial pulses together; `SendDial::pulse` repaints the dial at 15 Hz only while its send is muted), "pre" (the yellow square).
+
+(The answering of listeners' comments, asked for on 10 November and noted here as not built, is 3.51.0.)
+
+## 3.51.0: replies to comments and the conversation in the listening copy; the score; pins; old volume changes as sections (10 November 2026, with Claude Fable)
+
+**The conversation.** What a later change must not undo:
+- **One list, three new fields.** The editor's replies and notes are `FeedbackNote`s in the same list as the listeners' comments of that
+  version (`EditDef::feedback`, the live edit's or a frozen version's): `editor` (gold ring), `replyTo` (the key of the comment it
+  answers) and `madeIn` (the live version's number when the editor wrote it). A reply has the SAME `seconds` as its comment, so it is
+  in that comment's thread (`feedback::threads`: notes within 0.05 s) and travels with it through every operation that moves comments
+  (rippleAfter, `editversions::Riders`, the undo's carry, freeze / unfreeze). `feedback::sortNotes` keeps a reply after its comment
+  whichever was put in first; `feedback::merge` ends with it.
+- *(Changed in 3.52.0: a note is now shown in the lane it is kept in - see 3.52.0.)* **Where a note is KEPT and where it is SHOWN are different on purpose.** Kept: under the comment (so fermata's lanes show comment and
+  reply together). Shown in the listening copy: in the lane of the round it was made in - a listener's comment in the lane of the
+  version it was made on, an editor's note in the lane of `madeIn` (`reviewpage::historyFor`, ReviewHistory.h). So the live version's
+  lane is "the editor's replies on this version", which is what was asked for (10 November: "They should be able to 'see replies on
+  current version'"). A note with `madeIn` 0 counts as the version it is kept with.
+- **The page only shows it.** `reviewpage::Spec::history` -> the piece's `"history"` in the page's meta JSON (written only when not
+  empty: a first copy's page is byte-for-byte what it was apart from the new script). Times are in the copy's own time
+  (`mapSeconds` to the live edit, less `editOffsetSeconds`); the page clamps them to the audio. What the listener adds goes back in the
+  .fmnotes file as before, a reply with `"re"` (read into `replyTo`; `"editor"` is never read from a file that comes back - nobody
+  outside can claim the ring).
+- **One colour a person**: `feedback::personArgb` (Feedback.h) and `personColour` in `tools/review_page.html` are the same function,
+  written out by hand in both (multiply by 31, add the character, modulo 8 into the same palette). The core test holds the values the
+  page's script gives for six names; change one and the test fails.
+- *(Changed in 3.52.0: the import only adds - see 3.52.0.)* **The import replaces the listeners' comments of a version, never the editor's notes** (`importFeedbackFiles`: the notes with `editor`
+  are put back before the merge). "Mark every comment as done" and "Take away the comments marked done" leave the editor's notes alone;
+  `feedbackui::allDone` does not count them.
+- **`tools/review_page.html` is the page; `src/core/ReviewPageTemplate.inc` is made from it** (`tools/make_review_template.py`). In 3.42.0
+  three lines (the version number that comes back with the comments) were changed in the template only; a regeneration would have lost
+  them. They are in the source now. Always change the .html and regenerate. The page must stay pure ASCII.
+- The page was driven in a browser here (Chromium, by script): the lanes, the ticks (and that they are remembered), a reply, a new
+  comment, a click on a lane's flag, the exported notes file, light and dark, a phone's width.
+
+**The score.**
+- `EditDef::score` is a NAME in `Project::pdfsFolder()` (read through `createLegalFileName`: never a path). `scoreTop` / `scoreZoom` are
+  the window's view. All three are view keys: saved, in `saveHash`, not in `undoHash`, carried over by an undo (restorePiece), the same
+  for every version. `Project::addScore` copies (the same file again is not copied twice; another file of that name gets "(2)").
+- `ScoreWindow.h`: one worker thread owns the open PDF and makes pictures of the pages in view at the size they are shown (the display's
+  scale included, 3600 pixels at most), one at a time (`busyPage`); the message thread keeps the pictures of the pages within three of
+  the view. The window is a ToolWindow from `showWindow` (key `score:<edit id>`, `forwardKeys`, closed with its edit in
+  `refreshWindows`).
+- **`PdfPages.h` is plain C++ with two bodies.** `PdfPagesWin.cpp` (Windows.Data.Pdf through C++/WinRT, C++20, `#pragma comment(lib,
+  "windowsapp")`) is tried by `try_compile` in CMakeLists.txt with `cmake/PdfCheckMain.cpp`; when the trial fails the build uses
+  `PdfPagesNone.cpp` and prints why. **It has never been compiled here** (no Windows SDK on Linux); `tools/syntax-check-ui.sh` skips it.
+  It was written to the documented API: `StorageFile::GetFileFromPathAsync`, `PdfDocument::LoadFromFileAsync`, `GetPage`, `Size`,
+  `RenderToStreamAsync` with `PdfPageRenderOptions` into an `InMemoryRandomAccessStream`, read back with a `DataReader` (the picture is a
+  PNG, decoded by JUCE). Every call is on the worker thread (`.get()` must not run on the message thread). If the first Windows build
+  reports that the reader did not build, the trial's output in the configure step is what to read.
+- Looked at here with a stand-in body that uses the Linux PDF tools (not in the repository).
+
+**Pins.** `Pins` (Uikit.h, shared): the list of pinned windows; one timer brings them all forward, in the order they are in now, while
+an unpinned window of the program's own is the one in front (the single-pin rule's test, kept: the program is in front, no modal box
+is up, the active window is a native-title-bar DocumentWindow). `ToolWindow::setPinned` and a plug-in's window both go through it. A
+plug-in's window (`PluginHost::EditorWindow`) now holds a `Holder` - a 26-pixel bar with the pin, and the plug-in's editor under it: the
+pin cannot be laid over the editor, which is a native window of its own. The holder follows the editor's size (plug-ins resize
+themselves) and gives a resizable editor the room under the bar. **Not seen with a real plug-in here** (none on this machine).
+
+**Old volume changes as sections.** `EditTimeline::oldChangesAsAreas` runs `volumeareas::takeOutLoneChange` on a copy of the edit for
+each lone change (cached on `undoHash`) and `gainUnits` draws the area it gives; a later change that the reading consumed (the way
+back) is not drawn on its own. Drawing only: the pieces are not touched, and a click still opens `showOldChangeAsArea`, which makes the
+same reading.
+
+**The subheading box.** A click on a component that does not take the keyboard hands it to the first child that does
+(`Component::grabKeyboardFocusInternal`): for the version strip that was the subheading box. The strip has
+`setMouseClickGrabsKeyboardFocus (false)` and gives the keyboard to the timeline in `mouseDown`.
+
+*(Built in 3.52.0.)* **Asked for on 10 November and not built**: a listening copy of an older, frozen version, chosen per piece on the Listening copy tab
+(default: the newest). The export renders an edit by its id through `MasterRenderBatch` / `Bouncer`, with the live edit's automation
+(`bi.automationEdit`) and the edit's mixer as it is now; a frozen version needs its own pieces (`segmentsForEdit (live, *v.edit)` is
+enough for those), its own automation lanes and the mixer snapshot it was frozen with (`EditVersion::mixer`, with plug-ins' states),
+and the render store keeps one render per edit id. "Hear Edit N" (`AppContext::playEditVersion`) plays the pieces through the mixer as
+it is now and says so; an export must not do that silently.
+
+## 3.52.0: the comments workflow; a listening copy of any version; removing a frozen version; held pictures behind a process window (10 November 2026, with Claude Fable)
+
+**The workflow, as the user set it out on 10 November 2026** (it replaces parts of 3.42.0 and 3.51.0 - do not bring those back):
+1. Edit 1 is made; listening copies go out. **An export freezes nothing** and offers nothing (the "Freeze now?" in the Export complete
+   box, 3.42.0, is gone with `MasteringComponent::freezeExported` and `lastFormVersions`).
+2. A .fmnotes file comes back. **The import is where the next edit starts** (`EditWindowComponent::importFeedbackFiles`): comments on
+   the live version ask once - "Start Edit N+1 and show them above it?" (freeze through `freezeLiveVersion`, the Freeze key's own code;
+   the comments then go to the frozen version's list, its lane shown) or "Keep on Edit N". Comments on an already frozen version go to
+   its list with no question: that is how a second listener's Edit 1 file joins the first when Edit 2 exists. A file that names no
+   version counts as the live one. Several pieces in one file: one question for all of them.
+3. **The import only adds** (`feedback::merge`: a known key is updated, its tick kept). The old "the first file of a batch replaces the
+   version's comments" lost one listener's comments to the next one's file - it must not come back in any form.
+4. The editor answers by clicking the comments in the lane (3.51.0's Write Reply). A reply is kept in the list of the comment it
+   answers, with the same `seconds`.
+5. **The listening copy shows a round as two lines**: `reviewpage::historyFor` now puts every note in the lane of the list it is kept in
+   (the `madeIn` lane rule of 3.51.0 is gone; `madeIn` is still written, and still decides what is left out of a copy of an OLDER
+   version: a note written while a later one was being made). The page (`tools/review_page.html`) splits a lane into rows - "Edit k
+   comments" and "Edit k editor" (gold) - and a moment's notes into two flags (`HT[k].marks`, `rows`); the list at the side keeps the
+   thread together under a tab for the version. One open / closed choice per version (`hid['v'+n]`: 1 closed, 0 open, absent = the
+   default) drives the tick, the tab and the rows. Default: the newest lane that is not the copy's own version, and the copy's own
+   version, are open; older ones closed. The listener's row is "Edit N: yours".
+Tried in a browser by script (Chromium): the default for a copy of Edit 3 and of Edit 2, opening and closing by tab and by tick, the
+choice kept over a reload, a click on a flag of each line, a reply and a new comment and the notes file they make, dark, a phone's width.
+The import was driven in the Linux build under Xvfb with the test project (Edit 1 frozen, working in Edit 2): a file on Edit 2 asked the
+question, "Start Edit 3" froze Edit 2 and put its three comments in the Edit 2 lane; then two files together, one on Edit 1 and one on
+Edit 2, went into those lanes with no question and nothing replaced; a reply written with Enter (and Shift + Enter for a second line) was
+saved under its comment with `madeIn` 3; listening copies of Edit 3 and of Edit 2 (chosen on the key) were made and opened in a browser.
+No sound here: the renders were silent.
+
+**A listening copy of a frozen version** (`MasterItem::formVersion`, 0 = the newest; saved as `"formVersion"` only when set).
+- `makeFilesSpec` marks the item (`MasterJobItem::frozenVersion`), takes the offset and the conversation from the version
+  (`historyFor (live, version, offset)`), and the names say "Edit N".
+- **Rendered in the Bouncer's private copy of the project, never in the project** (`BounceSettings::overrides`, `BounceEditOverride`):
+  after `cloneForRender` the frozen `EditDef` is put in place of the edit in the shadow, and - with "each piece through its own mixer" -
+  the edit's mixer in the shadow is given the snapshot the version was frozen with (`applyMix` with `clearEmptySlots`; its plug-ins are
+  checked against the snapshot, `Project::pluginsMissingFromSnapshot`). With "all pieces through one mixer" the mixer is as it is now
+  and `MasterExportResult::versionNotes` says so in the Export complete box.
+- A frozen item is **not** rendered through `MasterRenderBatch` (the store keeps one render per edit id, the live edit's): the job
+  has a Bouncer of its own per frozen item (`MasterExportJob::versionRenders`), written into the work folder's `versions`.
+- The core test renders both and compares length and level; it measures the level INSIDE the first piece, because two pieces of a
+  steady made-up sound are louder where they cross.
+
+**Removing a frozen version** (`editversions::removeVersion`): the newest is `unfreezeLast`; any other is erased, the later ones and
+every `madeIn` renumbered, its comments merged into the version before it by their music (`mapSeconds`), `compareWith` moved. The
+window resets `formVersion` of the edit's Mastering piece.
+
+**The comments' safety copy and a freeze** (the doubled comments of 10 November). `Project::saveCommentsCopy` writes `comments.json` at
+an import; `restoreSavedComments` gives it back to an edit that has lost its comments. A freeze empties the live edit's list on
+purpose, so the copy came back as a second set. Now: every freeze / unfreeze / thread-box delete calls `refreshCommentsCopy` (which
+rewrites or removes an existing copy and never starts one); `restoreSavedComments` never restores to an edit that has frozen versions,
+and takes off the live edit any listener's note whose key is on one of its frozen versions (the repair for projects saved by 3.51.0).
+
+**Held pictures** (`HeldPicture.h`, fermata only; `ProcessWindows` in Uikit.h, shared). The log of 10 November: 12 cores at 5 to 15%,
+the message thread held ~290 times for 150 to 470 ms by "drawing the edit window / a take window" while the noise picture played.
+- `JobDialogBase` (SpectralWindow.h) registers every process window with `ProcessWindows`; `inUse()` = one of them is, or was within
+  2 s, the active window.
+- While `inUse()` and the transport plays (or did within 1.5 s) `EditTimeline` and the take window show a kept image
+  (`HeldPicture::show`) instead of painting, skip their timers' repaints and `movePlayhead`; `keep` makes the image at the end of a
+  normal paint whenever a process window is in use, so the first held frame costs nothing. `stale` brings one real repaint when the
+  hold ends. **Never while recording** (the take window's picture is the recording).
+- `SpectrogramView`: `setPlayhead` repaints two 8-pixel strips; `livePlayhead` + a `VBlankAttachment` move the line at the screen's
+  rate (Noise mode sets it; a window that does not still calls `setPlayhead` itself); `BusyLabel ("drawing the noise / ReTouch
+  picture")` for the stall watch; `PlayLog` writes one line per play. `BusyLabel` moved to its own shared header (`BusyLabel.h`).
+- `FERMATA_TEST_HOLD=1`: holds whenever a process window is in use and makes the Edit window ask for a redraw every tick - measured
+  here with `FERMATA_PAINT_PROFILE=1`: 0.3 ms a held redraw against 16 to 33 ms a real one. **Not heard or seen with sound** (no audio
+  device here): the user's next log is the check ("Noise / ReTouch picture playhead: ..." and "redraws held back ...").
+
+**The reply box.** `feedbackui::ReplyEditor`: Return = Add (`onEnter`), Shift + Return inserts a line break.
+
+## 3.53.0: recording reliability (awake, dropouts and device stops marked, take notes kept), the plug-in window's keys, channel names to plug-ins, the report at closing (11 November 2026, with Claude Fable)
+
+**Where the review of 11 November left the recording path** (asked: "any improvements for recording reliability and low latency?"). Built
+here: items 1 to 4 below. NOT built, and still true: the second-drive backup is a copy that TRAILS the main file (`BackupCopier`), so it
+stops when the main drive does - a second writer fed straight from the audio thread would survive that; a plug-in crash still takes the
+program down (in-process hosting); a plug-in with delay in a cue mixer delays the whole of that mixer (delay compensation) - a
+low-latency monitoring switch for live inputs, and two buffer sizes (live inputs small, playback large on the helper threads), are the
+two latency jobs. All four touch the heart of the engine.
+
+1. **Awake.** `CoreReservation::keepAwake (bool)` - `SetThreadExecutionState (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)`,
+   looked up by name. Windows keeps the request with the THREAD that made it: always the message thread (fermata:
+   `AppContext::tickRecordMonitor`, every tick, a no-op unless it changed; fermata:Live: `RecorderService::timerCallback`, while a session
+   exists or a merge runs). JUCE's `Desktop::setScreenSaverEnabled (false)` is not this: it fakes a mouse move every few seconds and only
+   while the program is in front.
+2. **Dropouts located.** `AudioEngine::RecEvent` {kind, at (samples from the take's start), amount} in a 64-slot `AbstractFifo` - one
+   writer (the audio thread), one reader (`takeRecEvents()`, message thread). `noteLateBlock()` is called by the callback when a block
+   took longer than it lasts (`lastRecAt` = where the block began, -1 when the block was not a take's; a run of late blocks within half
+   a second is one event). The driver's own count (`getXRunCount`: JUCE's ASIO counts `kAsioOverload`) is polled by the watcher at
+   10 Hz, so its place is right to a tenth of a second. The watcher (`tickRecordMonitor`) turns each into a Recording-monitor line and an
+   ordinary marker on the take window (`RecordMonitor::dropouts`, `takeMarks`, at most `kMaxTakeMarks`). **Not done on purpose:** judging
+   a dropout from the time between callbacks - drivers that deliver in bursts would mark every block.
+3. **A device that stops in a take** (`fillDeviceGap`). `audioDeviceStopped` with a session sets `recGapPending`; the take's next block
+   measures the time since the take's last block (`lastRecTicks`, the high-resolution clock, stamped in `process()` so the tests'
+   direct calls work), less the block that was due, and - when it is no more than `RecordingSession::gapFillMax` - gives every file that
+   much silence with `TakeWriter::addSilence` (the overrun's "silence owed" path, without counting an overrun) and every live waveform
+   the same (`LivePeaks::addSilence`, by bins: no samples are looked at). Ring (session) mode first delivers everything up to the stop,
+   and its length is `delivered - first + gapSamples` (three places). **Why a cap:** the silence is written by the disk thread BEFORE the
+   sound that follows it, which waits in the files' 8-second buffers meanwhile. `gapFillMax` is what a 100 MB/s drive writes in half that
+   time, between 2 s and 10 min (set in `startRecording` from the take's bytes per second). Longer: `gapNotFilled`, nothing added, the
+   marker says how much is missing. Never end the take for it. A different rate at the restart still ends the take, as since 3.1.5.
+4. **A take's notes** (`Project::saveTakeNotes` / `recoverTakeNotes` / `forgetTakeNotes`; `<project>/Recovery/take-<id>.json`). Written
+   by the watcher every 3 s when the text changed (`lastTakeNotes`), through `replaceTextSafely`: the window's markers from the take's
+   start on, the take's bars, label, note, Dud. Given back in `Project::load` (before the application mends the files and gives the take
+   its length) ONLY to a take saved with length 0 - still recording when the program stopped; markers by id, the rest where the take has
+   none. The file of a take that has its length is removed without being read into anything: a marker the person deleted since must not
+   come back. A merged file stays until the take is whole (a second opening without a save merges the same again: nothing doubles).
+   `readOnlyLoads` (a render's copy) touches nothing. The files of earlier takes go when the next take starts.
+
+Tests (core_test "3.53.0 recording reliability"): `addSilence` (more than the buffer, and at the very end); a device away for a third of
+a second in both modes - the event, the silence exactly in place, the length, no overrun counted; a stop before the take's first block;
+the late-block event; the notes file through save / stop / load / load again / mended / read-only / next take; `keepAwake`'s answers.
+**Not tried with a real device**: a real driver's stop and start, and whether `getXRunCount` ever moves on the Ravenna driver.
+
+**The plug-in window's keys** (`PluginHost::EditorWindow::Holder`, `BarKey`). Bypass is the SLOT's `bypass` flag (found through
+`PluginHost::slotOf`, which the application sets: `AppContext::forEachInsertSlot`), not the plug-in's own bypass parameter - so it is
+what the mixer shows, what is saved, and the plug-in still hears the music (see `InsertSlot::process`). The window polls 5 times a second
+(`syncBar`) so it follows the mixer. Copy / Paste: `copySettings` keeps the description, the identifier
+(`PluginDescription::createIdentifierString`) and the base64 state; `pasteSettings` calls `setStateInformation` on the RUNNING instance
+(message thread, as a preset change in any host; the slot is not locked for it - locking would pass the sound round the plug-in dry for
+that moment); `createFromCopied` is the project's factory with the copied state, for an empty slot. The keys never take the keyboard.
+A plug-in narrower than the keys keeps the pin and Bypass.
+
+**Tried here with a plug-in built into fermata** (`src/ui/TestPlugin.h`, only with `FERMATA_TEST_PLUGIN=1`: a `juce::AudioPluginFormat`
+of its own with two kinds, "Test plug-in A" and "B" - a gain, a second control, and a window that shows the channel name it was told;
+`PluginHost` takes its types out of the known list at every start without the variable). In the Linux build under Xvfb: inserted from a
+slot's menu; the top row and its keys; Bypass from the window lights the key and colours the mixer's slot, and from the mixer's menu
+puts the key out; Copy, then "Paste Test plug-in A with the copied settings" on an empty slot made a second one already set (1.74 /
+0.62); its controls changed and its Paste key put them back; Paste is dim in a window of plug-in B with the tip that says why; both
+were told "PnC - LV08 - Tender" / "PnR - LV08 - Tender"; the project closed cleanly. **Not tried: a real VST3**, and Pro-Q's list.
+
+**Channel names.** `Vst3Insert::tellTrack` -> `AudioProcessor::updateTrackProperties` (JUCE passes it to a VST3 as
+`IInfoListener::setChannelContextInfos`), only when name or colour changed; `AppContext::tellPluginsTheirChannels` once a second from
+the load ticker. The name is "channel - mixer name" exactly as the mixer is called. Not checked against Pro-Q 4 here (no plug-ins on
+Linux): the user's own look at its instance list is the test.
+
+**`madeIn` after a freeze is undone** (the user's four edits of 11 November: Edit 1 frozen, the edit in Edit 2, every reply in Edit 1's
+list stamped `madeIn` 3). `historyFor` leaves out an editor's note with `madeIn` above the copy's version; `unfreezeLast` did not bring
+the stamps down, so after "Edit 3 -> take the extra freeze away -> Edit 2" every copy of Edit 2 dropped the replies.
+`editversions::settleMadeIn` (no stamp above the live version's number) is called by `unfreezeLast` and, for every edit, when a
+project is read (`Project::restoreSavedComments`); `historyFor` also takes a stamp above the live number as the live number.
+`removeVersion`'s own renumbering (3.52.0) was right. **The page** no longer draws a done comment's flag at 40%: a tick and full
+strength; a nameless listener's flag says "Note" (it was "?").
+
+**The report at closing** (the dump of 10 November 2026, 22:59:33). One thread left in the dump; at the bottom of its stack the C
+runtime's exit, then Windows' loader unloading libraries, then `Windows.Data.Pdf.dll` -> `d3d11.dll` -> `dxgi.dll` -> RaiseException
+0x87A with 0x887A0001 (DXGI_ERROR_INVALID_CALL): Windows' PDF reader letting go of its Direct3D objects during process exit, after
+fermata's `shutdown()` and its static destructors. Our unhandled-exception filter was still installed and wrote a report.
+- `crashreport::closingFinished()` at the end of `shutdown()`; the crash handler asks `closingHasFinished()` first, writes one log line
+  and `endThisProcess()`.
+- `pdfpages::everUsed()` (set when a document is first opened): `shutdown()` then ends the process itself (`TerminateProcess`, code 0)
+  right after closing the log, so the PDF reader's unload code never runs. Everything is saved and closed by then.
+(The symbols of Windows' own libraries were not available here: the reading rests on the single thread and the order of the modules.)
+
+## 3.86.0 - several tracks deleted at once in the Project Designer (30 November 2026)
+
+`GridEditor` (`src/ui/GridEditor.h`, used only by the designer) gains `setMultipleSelection`, `getSelectedRows`, `onDeleteRows`,
+`deselectAll` and `addToSelection`. With it on, a cell's `mouseDown` selects the row alone on a plain click, hands Ctrl / Shift clicks
+to JUCE's `selectRowsBasedOnModifierKeys`, keeps the selection on a right-click over a selected row, and leaves the selection alone
+when the click is on the row's own button (whose `onClick` still selects and acts on that row). JUCE's list box does not say whether
+multiple selection is on, hence the grid's own `multi`.
+`DesignComponent::buildTracksPage`: `removeRows` takes rows, turns them into track ids before asking (the list may change behind the
+question), and removes them one by one with `Project::removeTrack` - each its own `structureChanged`, which the undo timer and the
+change messages fold into one. Nothing shared changed: a single `Project::removeTracks` would have made fermata:Live rebuild for it.
+Fit scene `designer-tracks` (`tools/fit-check/FitCheckDriver.h`): the tracks page with rows 1 and 3 (and a fourth, when the project
+has one) selected.
+
+## 3.85.0 - importing a take list from a PDF (30 November 2026)
+
+**Three files, fermata's own** (nothing shared: fermata:Live is not rebuilt for this):
+- `src/ui/PdfText.h` - `pdftext::read`: the text of a PDF as `Run`s (page, x, baseline from the page's top, width, type size, text).
+- `src/ui/TakeListImport.h` - `takelist::parse` (runs -> the list's parts and rows), `plan` (a part against a take window: a `Change`
+  per row), `apply`, `guessWindows` / `alike`.
+- `src/ui/TakeListWindow.h` - the window (`TakeListComponent`) and the menu's dialog (`importTakeListDialog`). Opened through
+  `AppContext::showTakeList` (set in `src/Main.cpp`; window key `"takelist"`).
+
+**The PDF reader.** Written here, not brought in: fermata had a PDF WRITER (`src/core/Pdf.h`) and Windows' own renderer for the
+score's pages (pictures, no text). What it does:
+- finds objects by going through the file for "N G obj" (not by the file's own table: a damaged table is no loss), stepping over
+  each stream in one go; unpacks object streams; a later object of a number replaces an earlier one;
+- the tokens may be separated by anything (the list this was built for has every token on its own line: "3\n0\nobj");
+- streams: plain or Flate (`juce::GZIPDecompressorInputStream`, zlib format), the length from `/Length` when it is a plain number
+  followed by "endstream", else up to the next "endstream" (in that list every `/Length` is an object that comes after its stream);
+- fonts: Type0 (two-byte codes) and simple ones; `ToUnicode` tables (`bfchar`, `bfrange` in both forms, surrogates); widths from
+  `/W` (both forms) and `/Widths`; a simple font with no table is read as WinAnsi (fermata's own PDFs);
+- the drawing commands: `q Q cm BT ET Tf Tm Td TD T* TL Tc Tw Tz Ts Tj TJ ' "`, `Do` for forms (six deep at most), inline
+  pictures stepped over. A run ends at ET and wherever the text is placed anew. A `TJ` gap of a fifth of the type's size or more
+  is a blank;
+- the page's `MediaBox` and `/Rotate` turn the PDF's co-ordinates into "from the top left".
+Not done: predictors (only needed for the file's own tables, which are not read), encryption (said in words), fonts with neither a
+table nor a standard encoding (counted in `Document::unreadable`).
+Everything read is bounded - depths, counts, sizes, the hops of a reference - and `load` never trusts a length it has not checked.
+
+**The table.** Lines are runs on one baseline. Runs that stand close are joined (touching: the same word; up to 0.45 of the type's
+size apart: the next word), because a browser draws letter by letter where a spreadsheet draws a cell at once. The titles' row is the
+first line with a "take" title and a "from" or "to" title. **Column edges** (`findBounds`): between two titles, the middle of the
+widest strip that no take's row has anything in; half way between the titles only when there is no such strip. Half way was the
+first version, and it was wrong in the very list this was built for: its later pages write the notes from the LEFT of their column,
+and "fs" there stood nearer "Master". A piece of text belongs to the column its middle is in.
+A row is a take when its take cell is a number. A line without one, close under a take, with words only in the other columns, is
+the rest of that take's note; a date is not. A new part starts where the take number does not go up.
+
+**The rules** are in `plan()` and in the header's comment, with the person's own words. `Change::id` must start as the null Uuid
+(a default `juce::Uuid` is a random one: the test for "no such take" caught that).
+
+**Checked against the real list** (kept out of the repository): `pdftotext -bbox` gave the words with their boxes; the takes' rows
+were put together from those by the columns' x ranges and compared - 284 of 284 the same in take, FROM and TO.
+
+**The samples** in `tests/data` are made up: `take_list_sample.pdf` is written by `tools/take-list/make_sample.py` in the real
+list's construction (tokens on lines of their own, Type0 fonts whose codes are scrambled, `/Length` after the stream, a second page
+without titles); `take_list_browser.pdf` is `tools/take-list/browser_sample.html` printed by Chromium.
+
+**Not done:** the list's time of day is read and shown nowhere (it could confirm that a take of the list IS the take of that number,
+against the take's own recording time); a CSV of the same list would be a few lines more (`parse` only needs cells).
+
+## 3.84.0 - the edit window's "fx joins" tick box (30 November 2026; fermata:Live 0.10.27)
+
+**The model** (`src/core/Edit.h`): `EditDef::showFxJoins` (true) and `isHiddenJoin (k)` = `! showFxJoins && isFixJoin (k) && !
+isSnipJoin (k)`. A snip that a fix has also marked still shows (asked for: "keep the sn joins visible like the take changes"). Saved,
+hashed and carried across undo with the other view keys (`"showFxJoins"` in `kEditViewKeys`).
+
+**The drawing** (`EditTimeline::paint`, `src/ui/EditWindow.cpp`), all behind `isHiddenJoin`:
+- the banners: with the box off, a pass before the pieces draws one banner per RUN of pieces joined by hidden joins (culled by the
+  run's extent, not by its first piece's - the first piece may be off the screen while the run is not). A run of one is drawn exactly
+  as before. The name is the longest piece's; the times are `first.srcIn - last.srcOut` only when the run begins and ends in the same
+  take. A selected piece's stretch of the banner is filled orange (clipped to its own extent, so the banner's rounded ends stay);
+- the pieces: `hidL` / `hidR` per piece. A piece whose end is hidden is as wide as up to the next piece's first pixel (`xOf (next
+  start) - x0`; the usual width is rounded down and could leave a pixel). `openBox` draws its fill and frame 14 px wider on a hidden
+  side, clipped to the piece: no corner, no frame end. The wave's room (`wr`) goes right up to a hidden end - a pixel short of it, as
+  everywhere else, left a 2 px gap in the wave at each join (seen in the first picture). A SELECTED piece gets its whole frame;
+- the fades' tints (`shade`), the crossfades' hatching and tints, the file name of a piece that starts at a hidden join, the join's
+  line / triangle / tag, and the tuning lane's "where the piece starts" line: skipped. The crossfade's mixed wave is still drawn;
+- the click: the search for the nearest join skips hidden ones; unticking drops a selected join that is no longer shown.
+
+**The tick box** is painted and clicked in the timeline's names column (`fxTickBox`, `paintFxTick`, `foldClick`, `getTooltip`), like
+the LANES key beside it: "fx joins", "fx" when the column is under 166 px, the box alone under 124 (the column goes down to 110).
+**Why not a key at the top:** a 34 px key there took the head's buttons from two lines to three at 1280 x 680 (found by running the
+fit check on the window as it was and as it became). In the line under them, 120 px more would have sent the hint text to a line of
+its own in the same window.
+
+**Fit check:** `editwindow-fx` and `editwindow-fx-hidden` (`tools/fit-check/FitCheckDriver.h`: `fxJoins` cuts the longest piece in
+three and marks the two joins as a fix does). The only lines the report has for the edit window are the hint text being cut short
+("2 Takes, 00:28 - click a join..."), which it had before.
+
+**Left as it was:** T on a selected piece trims the join before it, hidden or not. The Trim window, the Changes lane and the frozen
+versions' piece lanes draw joins their own way and do not follow the box.
+
+## 3.83.0 - "Give plug-ins time to prepare" (29 November 2026; fermata:Live 0.10.26)
+
+**What the log of 3.82.0 settled** (the user's export of 10:35): `Seventh Heaven Professional on Reverb: sound in from 0.10 s ...; out
+from 3.75 s`, then `was rendered again: not ready when the render began ... different from second 1 of the piece`, then `out from
+0.32 s` and `the start run again came out the same`. Over the whole piece the two renders' reverb levels were -42.6 and -42.5 dB:
+the reverb was missing from the first 3.65 s only. The routing was as it should be (Spots -> Reverb at 0 dB, Reverb -> Main) and the
+copy's 68 settings were as in the mix. So 3.81.1's reading was right, and the plug-in does give silence, not the dry sound, until it
+is ready - but for less than the ten-second start, so it was the check that caught it and not the "given sound and gave none" wait.
+
+**The box.** `MasteringDef::prepareOn` (off) / `prepareSeconds` (5; the window offers 5, 10, 15, 20; read back within 1..60 so a test
+can use 1). The Bouncer's constructor takes them from the live project (`prepareMs`) and notes when the copy's plug-ins had been
+started (`startedMs`). In `render`, the first time a mixer is used and only when it has counted plug-ins: while less than `prepareMs`
+has passed since `startedMs`, `startAgain (the first ten seconds)` then `ringOut()`; then the readers are opened again and the piece
+is rendered as before. Read from the project and not from `BounceSettings`, so every maker of a Bouncer (the master renders, the
+exports' versions, the Bounce window, fermata:Live) has it without being changed. Not part of a render's fingerprint: ticking it
+makes no render out of date.
+
+**Why real sound and not silence while it waits:** it is not known whether this plug-in gets ready as time passes or only once it
+is given sound (its own notes speak of a silence detector that bypasses it). The opening of the piece covers both.
+
+**Where the box is:** beside the tabs. In the row below it made the DDP page 1452 wide (the fit check at 1360). Its width is 208:
+at 198 the fit check found the text 3 px short. The Listening copy page scrolls down on the two smallest screens (14 and 10 lines in
+the fit check's report) exactly as it did before this build - checked by running the check on the window as it was.
+
+**Asked while this was being built:** whether the first three seconds of the fixed export were still a little dry. Not answerable
+from that log. What the check cannot see by its nature: anything the plug-in does the same way every time it starts from silence (a
+slow start that is its own, or one that takes real time and is stretched by a render that runs faster than the music). The log now
+has the opening second by second (`RenderSums::inSl` beside `outSl`; "the opening second by second (dB): in ... | out in the render
+... | out when run again ..."). If the numbers show the reverb coming up over the first seconds while what goes in is steady, the next
+step is to keep the plug-ins from starting cold - not to let the mixer fall fully silent before the piece.
+
+**Still open:** the progress bar stands still while the plug-ins prepare (the Mastering renders' status line says why; the exports'
+does not). The Bounce window has no box of its own; it follows the project's.
+
+## 3.82.0 - every mixer in a file of its own (29 November 2026; fermata:Live 0.10.25)
+
+**Asked for** after the dry-export report: the project's Mixer Windows folder held one file (the processing mixer) for six mixers,
+because an Edit's mixer lived only inside its `.fmedit`. Wanted: a file for every mixer, older projects opening as before and getting
+the files at once, and "a log of how it works".
+
+**Decided: a second copy, not a move.** Moving the mixer out of the Edit's file was looked at and not done:
+- an older program reads every entry of `"mixerFiles"` as one more mixer and ALSO the mixer in each Edit's file, so the Edits' mixers
+  could not simply be added to that list (twice the mixers), and taking the mixer out of the `.fmedit` would make an Edit's file no
+  longer bring its mix into another project (`importWindowFile`) and split an Edit and its mixer over two files that an interrupted
+  save can leave from two different saves;
+- nothing the person asked for needs the mixer file to be the one that is read. So the `.fmedit` is unchanged and still read; the
+  `.fmmix` is written beside it by the same save, and is what "Import a mixer file" reads.
+
+**How** (`src/core/Project.cpp`):
+- `planWindowFiles`: after the other mixers, one `consider()` per Edit mixer into `"Mixer Windows"`, keyed in `windowFiles` by the
+  MIXER's id (so the existing machinery places, renames and tidies it: `_removed` when its Edit is gone, deleted when renamed). Its
+  hash is `tracksHash-busesHash-mixerHash` (`editMixerFileHash`; the mixer's fingerprint is the one `editFileHash` already makes - no
+  second pass over the plug-ins' states). Listed in the project file as `"editMixerFiles"`, each with `"print"` (that fingerprint).
+  They are pushed into `job.windows` after the Edits' files: stopped between the two, an Edit's file is newer than the listed print
+  and the mixer file is written again.
+- `mergeWindowFiles` keeps what `"editMixerFiles"` lists (`editMixerFilesRead`) and reads none of the files. `refreshWindowFileHashes`
+  (after every load) gives each a hash when the listed print equals the fingerprint of the mixer just read - the project file is
+  written last in a save, so what it lists was written - and otherwise takes the file as this mixer's with no hash. Not listed at
+  all (a project from before, or saved since by an older program): a file under the name this mixer's would get is taken back when
+  it parses as a mixer file with this mixer's id; otherwise `place()` would leave it and make a "(2)".
+- `writeEditMixerFiles` (called by `refreshWindowFileHashes` unless `readOnlyLoads`): makes the plan a save would make
+  (`planWindowFiles` on the root already built for the hashes - it changes nothing of the project) and writes only the Edit mixers'
+  files in it. The project file is not written: opening a project must not rotate its `.bak`. The list reaches the project file with
+  the next save; until then every opening finds the files by name.
+- `deleteEditAndFile` forgets the mixer's file with the Edit's.
+- The comparison of a stored fingerprint with one made after reading relies on a mixer giving the same `toVar` after a save and a
+  load. The test opens a saved project and checks that no mixer file is written again. Where it does not hold for some value, the
+  cost is that file written once more on opening.
+
+**The mixer in words:** `Project::mixerSheet` - one line per strip / bus that carries anything (gain, fader, the VCAs' sum, MUTE, SOLO,
+polarity, plug-ins with BYPASSED, output, sends with level / before the fader / MUTED / through which plug-ins), a line for what is
+connected to nothing, and "SOLO IS ON" in the heading. `Bouncer`'s constructor logs it for every mixer the render uses, from the
+render's COPY ("Render mixer: ..."), next to 3.81.1's "Render copy:" lines.
+
+**Tests** (`tests/core_test.cpp`, "mixer files"): see the history entry. The window-file counts in four older tests gained one file
+per Edit.
+
+## 3.81.1 - a render that checks itself against plug-ins that are not ready (29 November 2026; fermata:Live 0.10.24)
+
+**The report.** Exports "much drier" than the mix, "most obvious after the beginning phrase"; one plug-in in the project, a reverb on an
+Int bus fed by a send from another Int bus; 96 kHz; the log shows the render's copy starting the plug-in in 0.4-0.5 s and the render
+taking 19 s. **What was ruled out here:** the bus-to-bus send (a new core test renders it - the probe gave 0.5303, 0.7071 and 0.3536
+for plug-in in, bypassed and no send, as wanted); the transport the plug-ins are told (`renderOffline` says playing); the offline flag
+(`setNonRealtime` before the engine's `prepare`). **What could not be run:** the plug-in. **The reading:** a master render has no
+lead-in (`leadSeconds` 0), the copy's plug-in is created, given its state and prepared twice within half a second, and is then fed
+the piece many times faster than real time. A plug-in that loads in the background for even a second is not itself for the first
+several seconds of music (at ten times real time, ten of them). Hosts that render with the SAME instance that played never meet this; fermata renders through a copy
+(`Project::cloneForRender`) so the live mixers are never disturbed.
+
+**The mechanism** (`Bouncer::render`, `src/core/Bounce.cpp`; the counting in `InsertSlot`, `src/core/Mixer.h`):
+- `InsertSlot::countRender` gives a slot a `RenderCount`; `process()` then counts, around the plug-in's own `process`, what went in and
+  what came out of the first two channels (`RenderSums`: peaks, energies, the energy of the difference, where sound first went in and
+  out). The live slots never have one: the audio thread's only cost is one null test. The Bouncer's constructor switches it on for
+  every loaded slot of the copy, next to `setNonRealtime (true)`.
+- "The start" of a piece is ten seconds from the first sound into any counted plug-in (a minute at most, or the whole piece if it is
+  shorter). When the render reaches its end the counts so far are kept (`countMarkStart`).
+- **Asleep:** at that point, a plug-in with more than -70 dB going in and less than -100 dB coming out. The files are dropped and the
+  start is run again every quarter of a second (the mixer rung out before each go) until it gives sound, 15 s at most; then the piece
+  is begun again. Once per piece.
+- **The check:** after the piece, `ringOut()` (the 3.46.0 loop, now a function) and `startAgain (markedAt)`; `differs()` compares the
+  energy of what came out and of what was changed (out minus in), second by second within 2 dB and over the whole start within 1 dB
+  (under -90 dB nothing is compared). What was changed counts only when the change is itself at least a hundredth of what came out:
+  an existing test (a 20 ms delay on a send whose level is automated up from off) gave -27.7 dB the first time and -29.0 dB the
+  second under an output of -9 dB, from a few samples left in the delay - the send's slot is not run while the send is closed, so
+  the ring-out cannot empty it - and was rendered twice for it before this rule. Second by second because a plug-in that wakes one
+  second into a ten-second start moves the whole start's level by less than half a dB. Any difference: the files
+  are dropped, the mixer rung out, the piece rendered again and checked again; a second difference is noted and the second render kept.
+- `BounceResult::notes` carries what was waited for or rendered again (nothing shows it yet; the log has the same lines).
+- The constructor also reads every automatable setting of each plug-in in the mix and in the copy and logs the ones that differ.
+
+**What may raise a false alarm:** a plug-in that does not do the same thing twice to within 2 dB in some second of the start - one that learns
+as it goes (an adaptive noise reducer, a leveller with a long memory). The cost is one more render of the piece and a line in the log;
+the sound is no worse for it. A modulated reverb or chorus given the same sound twice should be well inside 2 dB over a second (not measured with a real one).
+**A known weakness of rendering again:** what the ring-out cannot reach - a plug-in behind a send that is closed at that moment -
+keeps what was in it, so a second render can begin with a few milliseconds of the first. Only a piece that had to be rendered again
+is exposed to it; the files of a piece whose check passes are from the first, untouched render.
+**Not covered:** a plug-in that takes longer to load than the whole render AND passes sound meanwhile (a short preview): both goes of
+the start then agree. The asleep wait covers the silent kind.
+**Tests** (`tests/core_test.cpp`, the bounce section): `HalfD` (ready: one render, no notes, and the bypassed case), `LateDry` (passes
+the sound unchanged for 40 blocks: rendered again, right from the first sample, one file), `LateSilent` (silent for 0.6 s of real time:
+waited for).
+
+## 3.81.0 - Redo in the ReTouch, Noise mode and Mastering windows (29 November 2026; fermata:Live 0.10.23)
+
+**ReTouch / Noise mode** (`RepairDialog`, `src/ui/SpectralWindow.h`, shared): `history` holds the state BEFORE each fix; `revert()` now
+keeps what it takes off in `undone` - the tracks and picture WITH the fix (`origTracks`, `origSpec` as they were) and the fix's
+`RepairOp`s in order - and `redo()` puts them back: a `Step` onto `history`, the ops onto `committed`, `dropPendingPrepared()`, the
+picture made again over the fix's span only. A new fix (`history.push_back` in the job's finish) clears `undone`. `adjustPaste` - which
+takes the last paste off with `revert()` and makes it again - therefore leaves `undone` empty once the new paste is in, and the old one
+on it if the new one fails. `kFixesW` grew by the key's 70 px (the fit check caught "Show fixed" squeezed to 50 px without it).
+**Mastering** (`SpecEditWindow.cpp`): `takeOffChange` keeps the edit's `regions` and `specGains` as they were just before, and the edit's
+`undoHash` just after, in `takenOff`; `redoLast()` assigns them back when the edit's hash is still that one (else it empties the list
+and says the piece has changed). Exact - a brushed or feathered box comes back as it was, which making it again from its outline would
+not give; the files a box made are never deleted, so the pieces find them. Cleared by a new gain box (`reduceDone`) and by another piece
+(`setEdit`). Each take-off and each Redo is one project undo step, as before.
+**The fit check:** `specedit-box` goes on to Redo, Changes, Undo (1), Changes. It needs `specedit` and `specedit-measured` run before it
+(they make the render that `soundInRender` fills): alone, the piece is silent and nothing is made.
+On the rig: after the second Reduce, levels -25.6 / -34.7 and "Undo (1)"; Take it off: -24.0 / -33.1, Redo lit; Redo: -25.6 / -34.7,
+"Undo (1)", Redo grey; Undo (1): -24.0 / -33.1, Redo lit.
+**Not run:** the ReTouch window's Redo (no mouse on the rig to make a fix); the six checks (last: 3.78.0).
+
+## 3.80.0 - the ReHarmoniSer measures a note at a lower rate; "Tune it all together" (28 November 2026)
+
+**Where the time went** (a bench: 12 channels at 96 kHz, a 3 s note with a voice 26 cents beside it, on the rig's two cores): measuring
+43 s of which 63 % in pocketfft, 13 % in `lowpassGaussian` itself - about 3,800 calls of it, each a forward and an inverse complex FFT of
+the whole stretch (4.6 s + 0.3 s of padding) at the project's rate, 83 % of them from `refineTrackLocked`, which then reads one value in
+`dec` = sr / 400. The A4 from 10 s either side: 0.8 s. The channel choice and the overtone check: 0.1 s.
+
+**What changed** (`src/reharmoniser/Engine.cpp`, `Dsp.cpp`):
+1. `measureNote` is now a front: `measuringDivisor (sr, fHi)` gives 1, 2, 4 or 8 - the largest power of two with the rate still at or
+   above 11 kHz and above 8 x 1.05 x 1.0656 x 1.03 x fHi / 0.45 (the eighth overtone of a line 110 cents above the box's top - where
+   `findNeighbours` looks - with the loops' own 5 % and 3 % for a vibrato, under the loops' own 0.45 of the rate). The channels are
+   decimated ONCE (`decimateSharp`: a Kaiser sinc, beta 9, 96 x down + 1 taps, flat to 0.9 of the new half-rate, -93 dB above it, zero
+   delay) and everything else - `measureNoteAtRate`, the old body - runs at that rate. Powers of two only, so `trackNote`'s window
+   (`pow2Round (sr2 * 0.34)`) is the same length in seconds as at 24 kHz. Every loop's `h * f0max * 1.05 > 0.45 * sr` then stops at the
+   same overtone as at the full rate; a note too high for that keeps the full rate.
+2. `lowpassGaussianAt (z, sr, bw, step)`: the Gaussian's bins (within 8.5 sigma) are folded to 1 / step of the length and only that is
+   transformed back - exactly the full result at every step-th sample (the test: the same to 1e-9). `refineTrackLocked` uses it.
+3. `refineTrackLocked` counts the overtones first and makes every (overtone, channel) pair one `parallelFor` job (up to 32; it was a
+   `parallelFor` over at most four channels inside a loop over the overtones). The sums are made in the same order as before.
+NOT done: pocketfft's plan cache (`POCKETFFT_CACHE_SIZE`; 7 % of the time is `comp_twiddle`) - the header is shared with
+`src/core/DenoiseFft.cpp`, and the macro would have to be the same in both. `peelLine` / `linePower` still make full-rate results (they
+need them) and gain from (1) only. `detectPartial` and `refPoints` are as they were.
+
+**Checked:** old against new on four notes at 96 and 48 kHz, with and without voices beside: the note's line within 0.036 cent (mean
+under 0.01), a neighbour's within 0.05, the same number of voices found. `tools/reharmoniser-check.sh` with the golden folder made here
+(`tools/reharmoniser/make_golden.py`: numpy and scipy are on the rig): ALL CHECKS PASSED and ALL OK before and after; the voices test's
+figures moved in the third decimal. New tests in `tests/reharmoniser_voices_test.cpp` (the divisor, the folded filter, the decimator).
+Timings on the rig, 96 kHz: 39.5 s > 3.2 s with a voice beside, 5.0 > 0.5 s without; 48 kHz: 20.5 > 3.1 s.
+
+**The window** (`ReHarmoniserEditor`): `oneVoiceBox` reads "Tune it all together" (the parameter is still `Params::oneVoice`);
+`togetherBtn` beside Measure again, shown by `updateInfo` while `cand.nb` is not empty and the box is not ticked (it clicks the tick box,
+which measures again); `juce::String (wmax, 0)` printed every decimal (0 places means "as many as needed") - now a rounded int.
+**Not run:** the window (the fit check's `pitch` scene is only its opening dialog); the six checks (last: 3.78.0).
+
+## 3.79.0 - the tuning line's scale; lanes' heights by dragging the line under them (28 November 2026)
+
+**Scale** (`TuningLine.h`): `Settings::scale` (25 / 50 / 75 / 100, `validScale`) replaces the constant `kScale`; `paintLaneBack`, `yOf` and
+`paintLine` take it; the name box prints it. Saved as `"scale"` in the project's `Analysis/Tuning.settings` (`AppContext::setTuningSettings`,
+`afterProjectReplaced`; older files: 25). Menu: `showTuningMenu`, a Scale submenu (ids 11 - 14). The colours stay by cents (green to red /
+blue over 3 - 15 c), whatever the scale. Readings are still kept within 50 c of the one before (`appendPoint`), so in Relative a line can
+wander past +-50; at the edge it is held at the edge, as before.
+
+**Lane heights** (`LaneFold.h`): `Folds::height / setHeight / clearHeight / clearHeights`, kept as `laneHeights_<window id>` =
+"tuning=84,video=120" in the user settings, beside the folds; `onJoin (y, laneBottom)` is the grab zone (4 px above the line, 2 below).
+- Edit window (`EditTimeline`): `laneJoinAt` (guide, tuning, video - not folded, not on the names column's width handle), `laneDragId` /
+  `laneDragTo` (by screen y, so a scrolled band does not matter), limits 40 / 46 / 56 px up to what leaves the tracks 80 px. The public
+  `mouseDown / Drag / Up / Move` take it before everything but the fold click. `tuneH()` and `videoH()` read the height; `guideH()` uses
+  `guideOwnH` (the keys' own, 3.43.0) or the kept height; `videoClipRect` and the pictures (`picH` = the clip's height less the sound's 16
+  and 2) follow. The small pictures are stored at their old size, so a much taller lane shows them softer.
+- Take window (`TakeTimeline`): the tuning lane only (`onTuneJoin`, `laneDragTo`, `wantLaneH`).
+- A double-click on the line, or the LANES menu's "Lanes back to their usual heights" (`onHeightsCleared` zeroes the guide's own).
+- NOT adjustable, on purpose and said to the user: `markH`, `fbH`, the banners (`kLaneH` 38 / `kBannerH` 50, with offsets written into the
+  drawing and the hit tests in a dozen places) and the versions strip's lanes (18 px flags).
+**The fit check:** new scenes `takewindow-tall` and `editwindow-tall` (lanes at 120 / 130 / 100 px, +-100 c). Clean but for the edit
+window's hint line, known since 3.76.0.
+**Not run:** the drag (no mouse on the rig); the six checks (last: 3.78.0).
+
+## 3.78.1 - the device restart loop at a change of rate (28 November 2026)
+
+The user's log of 28 November, 21:42 - 21:46: a 96 kHz project opened with the device at 48 kHz; the engine moved the device to 96 kHz
+and then "Audio device setup changed" / "Enabling all 288 inputs and 288 outputs of the driver" / "device starting ... 96000 Hz ... in 144,
+out 144" came round 1,307 times until fermata was ended from the Task Manager. `AppContext::syncWithDevice` sets the setup to every
+channel the device NAMES (`getInputChannelNames`); after the change of rate JUCE's ASIO device still names the 288 of 48 kHz while the
+driver opens 144, so the setup never matches, and each `setAudioDeviceSetup` restarts the device, whose change message calls
+`syncWithDevice` again. A start with the device already at 96 kHz names 144 and is fine (the 3.77.1 session at 15:24).
+The fix: `channelsAskedFor` (device | rate | named ins | named outs) - the request is made once per key; when the same key comes back still
+short, the active channels are taken (`getActiveInputChannels / Outputs`, highest bit + 1), the name lists cut to them, one log line
+("The driver names 288 inputs ... but opened 144 and 144 at 96000 Hz: those are used"), and `project.syncWithDevice` with those. The key is
+forgotten as soon as a setup matches, so a later real change asks again.
+**Not run:** no ASIO driver here; the loop could not be reproduced on the rig. fermata links.
+
+## 3.78.0 - the Mastering window's transport keys; the video report and five old diagnostic leftovers taken out (28 November 2026; fermata:Live 0.10.22)
+
+**Confirmed by the user on 3.77.1:** the plug-in's settings now reach every ticked track ("working as expected") - 3.77.0's
+`giveWaitingEdits` and 3.77.1's Copy to ticked tracks, which could not be run here. Adding a video works too (3.75.1's
+`MF_MT_AUDIO_SAMPLES_PER_SECOND`).
+
+**Transport** (`SpecEditWindow.cpp`): `playBtn` is an `IconButton` now (it draws Stop while its text is "Stop", as the edit window's), with
+`startBtn`, `backBtn`, `fwdBtn`, `endBtn` beside it, 34 by 26 as there. `jumpTo (t)` moves the playhead in both pictures and, while
+playing, calls `startPlay (t)`: the new argument plays from t - to the end of the selected part when t is inside it, else to the end of
+the piece (without it a jump while a part was selected would have started the part again). A jump to within 0.05 s of the end stops.
+Home and End use it. None of the five takes the keyboard, so Space stays the window's.
+
+**The video report** (3.73.0) is out: `saveVideoReport` and the Help menu's item (`HelpMenu.h`), `video::buildReport` and the include of
+`VideoBuildReport.h` (`VideoSource.h/.cpp`), and in `CMakeLists.txt` the three statements that turned `video-reader.txt` into that header
+and put `generated/` on the include path. KEPT: the trial compiles of the video reader, `video-reader.txt` and
+`video-reader-did-not-build.txt` in the build folder, and the workflow's copy of them beside Fermata.exe - if a build ever has no reader
+again, that file says why. `Video.cpp`'s "NOT ADDED" message for such a build points to it.
+The change to `CMakeLists.txt` could not be run here (the programs configure and build on GitHub only): it is the removal of whole
+statements, and nothing else read what they made.
+
+**Tidying** (the user: remove the diagnostic bits left from previous tests; keep the preamp traffic and what was advised to keep). Out:
+- `FERMATA_LOG_AUTOSAVE` (`AppContext.cpp`, autosaveIfIdle: the reasons it waits are still in the comments beside each `return`);
+- `FERMATA_LOG_PLAYSTOP` (`AppContext.cpp`: the "Play / Stop timing" line is written for a slow press only, as it was without the switch);
+- `FERMATA_TEST_HOLD` (`HeldPicture::testing`, and the edit window's redraw-while-held that went with it);
+- shared, `src/core/TakeMatch.cpp`: `FERMATA_TM_DEBUG` and its two lines on stderr (and `<cstdio>`, which nothing else there used);
+- shared, `src/ui/SpectralWindow.h`: `PlayLog` / `notePlay` - the "Noise / ReTouch picture playhead: ..." line after every play.
+- then, offered and agreed ("Take it out"): the edit window's `HitchLog` / `noteHitches` / `endHitchLog` - the "Edit window playhead: ..."
+  line after every play (`EditWindow.cpp`). `DirectWaveCache::readCounter()` (`WaveDraw.h`) is still counted and no longer read by anything.
+LEFT IN, and why: `FERMATA_PAINT_PROFILE` (`PaintProfile.h`, 19 uses in the take, edit and main windows' painting: the most to take out
+and to check again, one bool test when off); `FERMATA_TEST_PLUGIN` (`TestPlugin.h`: a plug-in built in for trying the plug-in window on
+a machine with none - NOTE: on 28 November it was forgotten, and 3.77.0 / 3.77.1 were sent with "no plug-in can be loaded here"; use it,
+it goes through `Vst3Insert` like any other, though it cannot show a VST3's two-part state); `FERMATA_SEAT_TEST_FEED` (fermata:Live);
+the Ravenna lines (`Device ... SENT / REPORTED / MODULE`), the crash reports, the stall watch, the closing log.
+fermata:Live 0.10.22 for the two shared files.
+
+**The six checks, and what the third one found.** `tools/check-windows-code.sh` FAILED on its first run: `VideoReaderWin.cpp` uses
+`MF_MT_AUDIO_SAMPLES_PER_SECOND` (right since 3.75.1; the user's build reads video) and the check's stand-in header
+`tools/win-stubs/mf/mfapi.h` declared `MF_MT_AUDIO_SAMPLES_PER_SEC`. That misspelling in the STAND-IN is the root of the 3.73.0 - 3.75.0
+video fault: the reader was written against it, the check passed, and the real Windows SDK refused the name, so the trial compile failed
+and the build went out with no reader. Lesson kept here: a stand-in header checks spelling only against itself - a name in it must be
+taken from Microsoft's documentation, not from the code it is meant to check. The stand-in is corrected.
+Four of the scripts (`syntax-check-ui.sh`, `check-windows-code.sh`, `sandbox-check.sh`, `tool-checks.sh`) are not marked executable in
+this copy: run them with `bash tools/...`.
+All six then PASSED on the final code (28 November 2026, 15:57 - 16:46): `compat-check.sh` (COMPATIBILITY CHECK PASSED),
+`syntax-check-ui.sh` (run again after the edit window's change: no error), `check-windows-code.sh` (Windows code: OK, with the corrected
+stand-in), `sandbox-check.sh` (ALL TESTS PASSED and the others it runs, 20 minutes), `live-check.sh` (LIVE RECORDER TESTS PASSED),
+`tool-checks.sh live` (address, thread and realtime: 0 reports each). Both programs link on the rig. NOT checked here, as ever: the Windows
+build itself (the change to `CMakeLists.txt` included), playback, real plug-ins.
+
+## 3.77.1 - Copy to ticked tracks, in the plug-in's own window (28 November 2026)
+
+The user's fail-safe beside Link (which depends on noticing a move): a key that copies when pressed, from the instance whose window it is.
+- `PluginHost::tracksToCopyTo` / `copyToTracks`: two hooks the Mastering window sets in its constructor and clears in its destructor
+  (there is one such window). `EditorWindow::syncBar` (five times a second) asks the first: -1 = not that window's plug-in (no key),
+  0 = no other track holds it (grey), n = the tooltip's count.
+- `SpecEditComponent::Impl::copyTargets` finds the others by the post-fader slots of the piece's rows and the plug-in's identity - not by
+  `plugId`, which is only set once the Plug-in page was looked at. `copyToTicked` is `PluginHost::copyState` (3.77.0: the giver is handed
+  its waiting edits first, every setting is compared afterwards), then Link's bookkeeping (the others' values taken as seen, the quiet
+  moment, nothing due), project dirty, latency, `soundChangedHere`.
+- The bar (`Holder`): `layKeys()` is the keys' part of `resized()`; `toTracks` sits left of Bypass and, in a narrow window, stays when
+  Copy and Paste go. `say()` puts a line where the plug-in's name is until `saidEnough`.
+**Not run:** the plug-in window cannot be opened on the rig (no plug-in loads): the key's place and look are unseen. fermata links.
+
+## 3.77.0 - a plug-in at rest is handed what was set in its window; Link; each track's plug-in window (28 November 2026)
+
+Reported on 3.76.0: the Mastering window's plug-in is heard on the track whose window is open and on no other, with Link on.
+
+**The cause, in the plug-in host.** A VST3 plug-in is a controller (the window) and a component (the sound). JUCE's host keeps a value the
+window changed (`VST3HostContext::performEdit` > `VST3Parameter::setValue` > `cachedParamValues.set`) and hands it to the component in ONE
+place: `processAudio`, as the block's `inputParameterChanges`. `getStateInformation` asks the COMPONENT for its state. So a plug-in that
+is not being run answers with its old settings however long ago they were changed in its window. In fermata that is every plug-in in an
+edit's own mixer while that edit is not playing (`AudioEngine.cpp: mixerIsLive`; the 30 s tail after a stop aside), in a mixer with no
+output, and all of them with no audio device. 3.75.2's Link copied "the whole state" precisely because a state is taken with the mixer
+resting - true of the plug-ins that TAKE it, but the one GIVING it was resting too.
+
+**The fix** (`src/ui/PluginHost.cpp`, `Vst3Insert`): `giveWaitingEdits()` runs the plug-in once over 64 samples of silence on the message
+thread - which is all "its next block" needs to be - when (a) a parameter was changed since it last ran (`editsWaiting`: set by the
+listener `audioProcessorParameterChanged` and by `setParamNorm`, cleared at the top of `process()`), and (b) the engine has not run it in
+the last 250 ms (`lastRunMs`). `runLock` (a SpinLock) keeps the engine out meanwhile: `process()` try-locks it and lets that one block
+pass the plug-in by, which can only happen when a mixer wakes in the very moment of a flush. It is called from `getStateBase64()` - so
+the save, `Project::cloneForRender` (every bounce and both mastering windows' renders), Copy settings and `PluginHost::duplicate` are all
+right - and from `copyState` for the giver before its state is read and for each taker after it was written.
+`editsWaiting` is also set when the plug-in reports a value of its own (the same listener): the cost is one needless 64-sample block the
+next time a resting plug-in's state is asked for.
+`copyState` then reads every automatable parameter of each taker back against the giver's and sets by itself any that differs by more
+than 1e-4 (a plug-in that keeps a setting out of its state; a flush that could not run). It writes one line to the log each time:
+"Plug-in settings copied: <name> to N others (M set one by one)" - if Link is reported again, that line says whether it ran.
+
+**Link's quiet moment** (`SpecEditWindow.cpp: lookAtPlugParams`): after a copy the others' parameters read as "moved" for a while, so
+moves were ignored for 0.8 s - on every instance, the giver included, and the values seen in that time were stored as seen, so they were
+never noticed again. Now the instance the copy was made from (`linkCopiedFrom`) counts at once; its stored values are no longer refreshed
+after a copy either (nothing wrote to it).
+
+**Each track's window:** `TickList::Row::key` / `keyLit` - a small key drawn at the right of a row, its click is `onOpen` (as the row's
+double-click). The Plug-in page sets "Window" on the rows that hold the plug-in; `lookAtPlugParams` (five times a second) lights the keys
+of the tracks whose editor is open (`PluginHost::editorOpen`). The plug-in window's own bar already names the track (3.53.0).
+
+**Exports:** `specEditBtn` taken out (asked for). The Mastering window's `pieceBox` chooses the piece.
+
+**Not done / to know:** a change in a plug-in's window that moves no automatable parameter (a display option, something kept only in its
+state) does not start a Link copy - the next parameter move takes it along. The self-moving guard (`linkRuns`) is as it was.
+**Not run:** no plug-in loads on the Linux rig: everything about plug-ins above is from reading JUCE 8.0.9's host and is untested.
+fermata links on the rig; the fit check ran the Exports and Mastering scenes. The six checks: not run (last on 3.71.0).
+
+## 3.76.0: every fx clip remembers its original; the list of changes; Mastering / Exports (28 November 2026, Claude Fable; fermata:Live 0.10.21)
+
+**Asked** (28 November): changes "overwritten as new files for just that bit of audio" with "a list of changes made somewhere that the user
+can undo or change"; "revert to original" on an fx clip in the edit window, for ALL fx clips (external software, ReHarmoniSer, ReTouch);
+Mastering = the spectrogram window alone ("can now just be called 'Mastering'"); Exports = the old Mastering window (Listening copy,
+Virtual Master, DDP, Atmos) between Mastering and Help; Audio settings into the Project menu.
+
+**What was there already:** every fix cuts the piece at the fix's ends ("fx" joins: `fixIn` / `fixOut`, linear crossfades, not edit points)
+and swaps a short new file into the middle piece (`applyRegionJob`; `takeInWaitingFile` for a linked program; the hand re-link in
+FixTools.cpp). The gain box does exactly that. What was missing was any memory of what the middle piece played before: the only way back
+was the edit's undo history.
+
+**The memory - `RegionFile::before`** (`src/core/Edit.h`, shared): a list of `{ file, fileStart, name }`, oldest first, pushed by
+`RegionFile::swapIn (file, start, pieceName)` at the three places a file is swapped in. `front()` is the recording, `back()` what the
+newest change replaced. A piece cut again later copies its files, so each part keeps the list. Saved under `"before"` in the file's
+object (only when not empty; at most 64 read). In `Project::undoHash`, in the file walkers (relink, rename on a take's label, gather into
+the project folder: `AudioGather.h`), so a remembered original moves and is copied with the rest.
+- `EditDef::revertToOriginal (pieceId, lookup)`: each track -> `before.front()` (list cleared), or `lookup` for a track with no memory;
+  the name back to what it was (`Before::name`, else the part before " ("); then `healAround`.
+- `EditDef::takeOffFiles (files, lookup)`: every track of every piece (and overdub) that plays one of `files` -> `before.back()`, popped.
+  A piece still holding an earlier change gets the name it had under that one.
+- `healFixJoin (k)` / `healAround (i)`: a fix join whose two sides play the same files (file, start, linked-program file, and the same
+  NUMBER of remembered changes) and run straight on in the take and on the timeline becomes one piece again - `mergePieces (k)`, which is
+  glueSnip's body moved out unchanged (glueSnip calls it after its own checks). Nothing moves on the timeline: `b.srcIn == a.srcOut`.
+- `Project::originalFileOf (edit, piece, file, out)` for a clip from before 3.76.0: the take's file for that track (`findTake`), else the
+  file a piece of the same take (a real `takeId`) in the edit still plays whole (nothing swapped in, `fileStart` 0, not in a "Fixes"
+  folder). Not known otherwise - and then nothing is guessed.
+- Not covered: a TAKE's own fixes (take windows keep them in the take: `TakeGroup::waiting` and its files) - a different structure.
+
+**The list - `EditDef::specGains`** (`EditDef::SpecGain`: id, when, gainDb, boxes on the edit's timeline as it was, `at` = where its first
+piece began, shaped, tracks, files). `piecesOf (g)` counts the pieces that still play its files: 0 = dead (undone by the edit window's
+Undo fix or a revert), not shown, and dropped from the list at the next Reduce. A change's place NOW is its boxes moved by
+(first piece's start now - `at`), so it is found again after the edit before it has changed. Saved under `"specGains"`.
+- `SpecEditWindow.cpp`: `reduce` notes `pendingGain`; `reduceDone` gives it its files and puts it in; `takeOffChange (id)` =
+  `takeOffFiles` + out of the list + `project.changed()` (ONE undo step: Ctrl + Z brings both back; it does not arm the edit window's
+  "Undo fix", which puts back regions only and would leave the pieces without their entry); `changeAgain (id)` = take off, then
+  `view.selectBoxes (boxesNow)`, the gain slider and the track ticks as they were, the Peaks page. The 3.75.0 `steps` (regions kept in
+  the window, valid only while the edit's hash stood) are gone: `undoLast` is `takeOffChange (newest)`.
+- A box too short to cut a piece for (`applyRegionJob`: under 0.06 s) leaves no piece: it is not listed, and the status says so.
+
+**Edit window** (`showPieceMenu`): item 13, shown for a piece that looks like an fx clip (remembers something, or has a fix join, or a
+"(word)" in its name), enabled when at least one track can be put back.
+
+**Top row:** `MainWindow.h` - `audioButton` gone (Project menu item 26), `exportsButton` after `masteringButton`. `AppContext::showMastering`
+still opens the old window (key "mastering", class `MasteringComponent`, now titled "Exports", its tab buttons laid out
+Listening copy / Virtual Master / DDP / Atmos - the views keep their numbers); `showMasteringNow` (new) opens the spectrogram window as it
+is, or for the edit window used last. `deskKeyFor ("mastering")` is the spectrogram window's key, so a controller's key follows the top row.
+
+**Tests** (`tests/core_test.cpp`, beside "processing across edit points"): for every marks-across-joins case the fix is taken off again and
+the edit must be piece for piece what it was (ids, ranges, files, fades, curves, flags) and render the same samples; then one fix inside
+another (the inner alone, the outer under the inner, revert on each), a clip with no memory with and without a relative, a volume change
+surviving, save and read back, the undo hash. Run here: the whole core test (ALL TESTS PASSED), `tools/compat-check.sh`.
+A trap met on the way: compiled as `tests/core_test.cpp` (a relative path) the test cannot find `tests/data` (`__FILE__`) and four
+unrelated checks fail, then it crashes - use the script's absolute path.
+
+**Not run:** Windows; the menu item; RX / linked-program clips; `tools/syntax-check-ui.sh`, `check-windows-code.sh`, `live-check.sh`,
+`tool-checks.sh` (the six were last run on 3.71.0).
+
+**The fit check** (the rig: 1536x816, 1280x680, Manuscript at 1366x728; scenes main, Exports, the Mastering window's three, the edit
+window, ReTouch, Noise mode; fermata:Live at 1536x816): the new Changes page and the reordered Exports tabs fit. What it reported is NOT
+from this build (no layout of those windows changed here) and is left for a decision:
+- Exports > Listening copy scrolls at 1280x680 and at 1366x728 (contents about 690 tall, 580 to 630 to show them): it did before.
+- The edit window's line "N Takes, 00:28 - click a join and press T ..." needs 753 px and has 180 (1280 wide) to 440 (1536): it is cut
+  short with dots. The edit window's scenes had not been run since 3.71.0.
+- Manuscript, Exports: the tick box "Per album: one gain for all the files ..." is 12 px short at 1366 wide.
+- fermata:Live: the outputs list "1-2  1 - Output 1 / 2 - Output 2" is 16 px short (the rig's device names).
+
+## 3.75.2: the Spectrogram Editing window - Play is live, Link copies the state (28 November 2026, Claude Fable; fermata only)
+
+**Reported** with a screen recording (3.75.0, FabFilter Pro-Q 4 on 11 tracks of "A New Song - EDIT", a 2 kHz high-pass): no audible
+difference, the plug-in's analyser shows nothing while the window plays, the status line says "Measured ... up to date" after the
+high-pass is set (Keep up to date off), and after Measure again the new render still has all its bass.
+
+**Three causes, one root: an Edit mixer sleeps.** `AudioEngine` runs an Edit's own mixer only while that Edit plays (`mixerIsLive`; then a
+30 s tail). The piece had its own mixer, so its plug-ins were never processed while this window was in use, because:
+1. **Play played the render** (`playRenders`, straight to the outputs: 3.74.0's choice, when the window only measured). Nothing went
+   through the mixer; the plug-in had no sound. Now `playEdit (editId, editOffset() + from, editOffset() + to)` - the window's time is the
+   render's, which starts at `audibleStart` - and `mine()` is "this edit is playing".
+2. **Link set parameters one by one** (`setParamNorm` -> JUCE `VST3Parameter::setValue`: into `cachedParamValues`, handed to the plug-in in
+   its next `processBlock`). No `processBlock`, so the other instances' processors never had them; `getStateInformation` (the save, the
+   render's copy, the fingerprint) gave their old state. Now `PluginHost::copyState`: `getStateInformation` of the instance being set,
+   `setStateInformation` on the others - what Paste settings does, which needs no running mixer. The instance being set is the one whose
+   window is open (`PluginHost::editorOpen`) and whose automatable parameters moved; the copy is made 250 ms after its last move (every
+   2 s at the latest while it moves), then every instance's parameters are read again and nothing is looked at for 800 ms.
+3. **"Moved" every look** (worked out from the recording, not seen in a debugger: the status stayed "up to date" for as long as nothing
+   was pressed, yet Measure again found the piece changed). The likeliest reason: the mirrored values, read back, differed again each time
+   (the plug-in's controller going back to what its processor had), so `markDirty` was called five times a second and
+   `dirty && now - dirtyAt > 1200` never came true: the fingerprint was never compared. `markDirty` now keeps `dirtySince`, and the look is made 6 s after the first word at the latest.
+
+**Also:** a render that finishes out of date because the piece was changed meanwhile (`changedWhileRendering`: set by `markDirty` while a
+render runs) and "Keep up to date" is on -> rendered again by itself (3.75.0: `staleAfterRender`, wait for Measure again). The count of
+cancelled renders (`cancelsInARow`) is gone; a plug-in whose parameters move by themselves is caught in `lookAtPlugParams` instead (15
+two-second runs without a pause: Link and the measuring leave it alone until its window is closed). `startRender` waits while anything
+plays (`app.isPlaying()`): the render runs flat out on other threads and the live sound must not stutter. `analysisDone` no longer stops
+playing (it did because the file that played was the render's).
+`lookAtPlugs` no longer empties `seen` (it is called by the dirty look, which threw a pending copy away).
+
+**Not run:** any of it - no audio device and no plug-in on the rig. To check on Windows: the plug-in's analyser moves when the window plays;
+a high-pass set in the first track's window is on every ticked track (open another track's window: the same curve); the status line goes
+to "The piece has changed" / renders by itself.
+**Known and left:** a plug-in that keeps its settings only in its processor and takes GUI changes through the host (not Pro-Q) would give an
+old state while its mixer sleeps, here and in every other slot of an Edit mixer - the engine would have to flush parameters to sleeping
+plug-ins. The meters show the render at the playhead, not the live sound.
+
+## 3.75.1: the video reader compiles - one misspelt Media Foundation name (28 November 2026, Claude Fable; fermata only)
+
+**Reported** since 3.71.0: every video "NOT ADDED - this build of fermata cannot read video on this computer's system", and no
+`video-reader-did-not-build.txt` in the download. 3.73.0 built the report into the program (Help > Save the video report); the user's report
+from 3.75.0 (MSVC 19.52, Windows SDK 10.0.26100, Visual Studio 18 2026) showed both trials failing on the same two lines:
+`VideoReaderWin.cpp(276)` and `(490)`: `error C2065: 'MF_MT_AUDIO_SAMPLES_PER_SEC': undeclared identifier`.
+
+**Cause:** the attribute is `MF_MT_AUDIO_SAMPLES_PER_SECOND` (mfapi.h). The file has never compiled anywhere - it is Windows-only and the
+Linux checks cannot see into it - so since 3.68.0 every build fell back to `VideoReaderNone.cpp`, as CMakeLists.txt is made to.
+**Fix:** the name, twice. Nothing else in the file was reported (C2065 does not stop the compiler: it went through the whole file).
+**Not known until the next Windows build:** whether the trial now LINKS (it builds a whole small program with `cmake/VideoCheckMain.cpp`:
+the libraries are named by `#pragma comment (lib, ...)` in the file) and how the reader behaves with a real file - none of it has ever run.
+If the trial fails again the build still succeeds, and the report carries the new output.
+**For the next first-time Windows-only file:** read every Windows name against the SDK's headers before delivering; the trial hides a typo
+as "this computer cannot".
+
+## 3.75.0: the Spectrogram Editing window, part 2 - the spectrogram, the peaks, the gain box, the plug-in (28 November 2026, Claude Fable; fermata:Live 0.10.20)
+
+**Asked** (27 November, build B of the two agreed): the spectrogram "for the selected audio track", the top X true peaks marked (X the
+user's), a time-and-frequency box round the loud part reduced with "the gain module from the retouch part of the program" (feathering on the
+box), done "on the multitracks rather than a stereo file" so the project stays editable to the export; and a plug-in "for every audio file"
+on the tracks the user selects, "just before the mix". Order agreed in the conversation: tracks -> gain boxes -> each track's strip
+(inserts, fader) -> the plug-in on chosen tracks -> mix -> Virtual Master -> dither -> export.
+
+**What a gain box is - said plainly, because an earlier message in the conversation described it otherwise.** It is a ReTouch fix: new piece
+files in the edit (Fixes folder), the recordings untouched, one Undo step. It is NOT a setting kept in the project and applied as the piece
+plays, so it cannot be turned up or down afterwards: undo it and make it again. That is what "use the gain module from ReTouch" gives, and
+it is why the result is seen and heard only after the piece is rendered again.
+
+**All of it is in `src/ui/SpecEditWindow.cpp`** (now with `FixToolsCommon.h`: the picture, the track readers, the repair jobs):
+- The picture: `PictureBuild` (thread) makes a `SpectralPyramid` of the render - every channel a "track", so the picture is the louder of
+  left and right at each point; `sliceForView` hands the view a slice (as Noise mode); `sharpOfRender` makes the sharp picture of a view up
+  to 180 s wide on a detached thread (`picture::render`, as Noise mode's `renderSharp`, read from the render's channels). A new render of the
+  same piece and length keeps the view and the selection (`pictureDone`: `keepView`), otherwise the view starts again.
+- The peaks: `wavestats::topPeaks` (below), each with `bandAtPeak`: 8192 samples round the peak (16384 / 32768 at the higher rates), faded
+  only in their outer quarters, one FFT; bin k adds `(2 / N) Re (X[k]) (-1)^k` to the middle sample, so the thirds of an octave (from
+  20 Hz; one band below) sum exactly to the sample at the peak. The band that adds most in the peak's direction, with the neighbours that
+  add at least half as much, is the band shown; `share` = their sum / the sample. It is the nearest SAMPLE to the true peak, one channel.
+- `pickPeak` zooms to 4 s round the peak (or stays closer); `boxPicked` draws the box: the band (made at least `6 x rate / 8192` Hz tall),
+  0.1 s either side (more below 120 Hz: 12 waves, to 0.5 s).
+- `reduce` -> `reduceDone`: one `RepairOp` for each of `view.selectionParts()` (mask and lead as Noise mode's `opsForSelection`),
+  `prepareRepairJobs (Fixes, regions, audibleStart, audibleEnd, rate, ops, ticked tracks)` on the window's `AudioJob`, then `applyRegionJobs`
+  (suffix "gain"), `setUndoForEdit` (so the edit window's Undo fix has it) and `project.changed()` (so Ctrl + Z has it: this window holds no
+  `undoHold`, it is not modal). The box's times ARE the edit's from `audibleStart`: a master render starts there (MasterRender.cpp: `bi.start`).
+- `shownHash`: `Project::undoHash` of the edit the picture is of - set when the render is found up to date, and after each of this window's
+  own boxes and undos (a gain moves nothing in time, so more boxes can go in before the render has caught up). `reduce` refuses when the
+  edit's hash is another: a box drawn on an old picture would land in the wrong place.
+- `steps` / `undoLast`: each box keeps the regions as they were and the hash it left; Undo here puts the regions back only while the edit
+  still has that hash (else: "use Undo in the edit window"). The files of an undone box are NOT deleted (Redo in the edit window can bring
+  the regions back; Noise mode can delete because it holds the undo history while it is open).
+- `bandsForBox` / `gainReachingMiddle`: see the measurement below.
+- Which tracks: `startBreakdown` (250 ms after the selection or the pick changes; detached thread, `breakdownGen` drops stale ones) reads each
+  track's mono mix over the box (`buildTrackParts` / `readTrackMix`; 30 s at most, its middle) and `bandLevelDb` gives the band's RMS (a
+  full-scale sine = 0 dB; 4096-point windows, a shorter stretch its own window). Shown with the strip's fader + input gain added. It is the
+  track before its inserts and pan, not its share of the render - the tooltip says so.
+- The plug-in: the tracks' `slots[kPostSlot]` in the mixer the piece renders through (`mixer()`: as `masterRenderFingerprint` chooses it).
+  `plugId` (`PluginHost::identityOf`) is the plug-in most of the piece's tracks hold there; a track holding another is shown and left
+  alone. `putOn`: a new one (`PluginHost::create`) or a copy of the first with its settings (`PluginHost::duplicate`, new);
+  `postSlotsOn` switches `Project::postFaderSlots` on as the Project menu does. `lookAtPlugParams` (every 180 ms): the instances'
+  parameters against the values last seen; a moved AUTOMATABLE one is set on the others when Link is on (`setParamNorm` on the processor,
+  message thread - not through the slot's lock, which would make the audio thread skip the plug-in for a block), and any move marks the
+  piece for measuring again. A setting that is not a parameter is not linked.
+- `soundChangedHere`: this window changed the sound - a render being made is cancelled (`renderAgainAfterCancel`; at most 4 times running:
+  a plug-in whose parameters never stand still must not stop every render) and the piece is looked at again 1.2 s after the last change.
+- `mixerLevelsHash`: faders, pans, mutes of the piece's mixer, looked at every 1.5 s: a fader moved sends no change message, so "Keep up to
+  date" never heard it (3.74.0 said it did; the Mastering window has the same gap and is as it was).
+- The playhead is one: the waveform's, mirrored into the picture's cue (`setPlayheadAll`); a click in the picture is found by comparing
+  `view.cueTime()` each tick (the view's ruler click tells no one - shared code, left alone).
+
+**`src/core/WaveStats.h`: `topPeaks (profile, count, apartSeconds = 0.5, from, to)`** - each tick's highest true peak over the channels,
+sorted, taken highest first unless within `apartSeconds` of one already taken. Tests in `tests/wavestats_test.cpp` (seven bursts of known
+height and place: order, level, channel, place, grouping, a range, silence).
+
+**Measured: ReTouch's Gain on a narrow low box** (a one-off program against `SpectralRepair::repair`, not kept: a 160 Hz tone, -3 dB asked
+for in 143 - 180 Hz, read at the box's middle):
+
+| rate | box | 1024 bands | 4096 bands |
+|---|---|---|---|
+| 48 kHz | 0.06 s | -1.15 dB | -1.57 dB |
+| 48 kHz | 0.2 s | -1.23 dB | -2.86 dB |
+| 48 kHz | 0.3 s | -1.23 dB | -2.88 dB |
+| 96 kHz | 0.2 s | -0.89 dB | -1.99 dB |
+
+`boxGain`'s slope at each edge is `max (3 bins, 12 % of the edge)` wide, half-way at the edge: with 23 Hz bins a 37 Hz box never reaches the
+gain. So `bandsForBox` picks the window (2048 / 4096 / 8192) for which `6 x rate / N` is no more than the box's height, and
+`gainReachingMiddle` (the same slopes, and 0.35 + 0.57 x box / window for a box shorter than 1.2 windows) agrees with the table within
+0.1 dB; under 80 % of the gain asked for, the status line says so. `boxGain` itself is untouched (Noise mode and ReTouch pick Bands by hand).
+
+**Shared `src/ui/SpectralWindow.h` (`SpectrogramView`): `setTimeMarks` / `TimeMark`** (a line - dashed, solid for the picked one - under the
+playhead, its flag over it), **`selectBox`** (clearMarks, one box, `selectionChanged (true)`), **`showSpan`** (setWindow, public). Nothing
+else in it changed; fermata:Live uses none of the three.
+
+**`src/ui/PluginHost`: `duplicate`, `identityOf`.**
+
+**Checked on Linux:** wavestats tests (1698); both programs build; fit-check scenes `specedit`, `specedit-measured` (its three pages),
+`specedit-box` (picks peak 1 - `SpecEditComponent::checkStep`, for the check only - then clicks Box it and Reduce: the gain went into the
+trial edit, Undo (1) lit, the piece was rendered and measured again by itself) at 1280x680, 1366x728, 1536x816 and 1920x1040, both looks:
+0 problems. `retouch` and `noisemode` scenes as before.
+**Not checked:** Windows (MSVC); any plug-in (the rig loads none: `putOn`, `lookAtPlugParams`, `choosePlugin` were read, not run); `undoLast`
+(not run); playing; the gain's effect on a real render (the trial project's render is silent: its tracks' outputs are off).
+
+**Left open:** the box as a stored, adjustable cut (would need the engine to apply it as it plays); the export's LoudnessMeter still has its
+own true-peak interpolator (3.74.0's note); the Mastering window does not hear a fader either.
+
+## 3.74.0: the Spectrogram Editing window, part 1 - the figures and the meters (28 November 2026, Claude Fable; fermata only)
+
+**Asked** (27 November): RX's Waveform Statistics for the Mastering window's piece, whole and for a selection; live meters "similar to the TC
+Electronic Clarity M Stereo device and the Dorrough Loudness meter". Agreed in the conversation: it works on the multitracks' result, stays
+editable to the export, in two builds - A (this: the measuring) and B (the spectrogram, the top true peaks marked, feathered gain boxes with
+ReTouch's gain, a mastering plug-in on chosen tracks just before the mix).
+
+**`src/core/WaveStats.h` (new; plain C++, no JUCE; `tests/wavestats_test.cpp`):**
+- `TruePeak`: the points between two samples from the 12 either side (Kaiser beta 6 windowed sinc, each phase at unity gain; 3 phases at 4 x,
+  1 at 2 x). `cell (xi)` = the peak of sample i and the points up to the next. Flat to 0.45 fs within 0.01 dB; what is left is the spacing of
+  the points (cos (pi f / 4 fs)). `oversampleFor (rate)`: 4 below 80 kHz, 2 below 160 kHz, else 1. `kClipOver` = 1 + 2e-6: "over 0 dBTP".
+- `KFilter` (the BS.1770 shelf and high-pass, designed for the rate - the same numbers as Loudness.h), `channelWeight`.
+- `Analyzer` -> `Profile`: 10 ms ticks (`tickLen` = rate / 100) per channel: lo / hi sample, sample peak, true peak and its sample, clipped
+  count, sum, sum of squares, sum of K-weighted squares; `cross` (L x R per tick); running sums `sqUpTo` / `kUpTo` made in `finish()`. The true
+  peak of sample i needs 12 later samples: a tail of 23 samples is kept between blocks, and `finish()` feeds 12 zeros (silence follows the
+  file). Block sizes do not change the result (tested bit for bit).
+- `measure (profile, from, to, options, reader)`: whole ticks from the Profile; the two ends that are not on a tick are read through the
+  `Reader` and measured sample by sample (`detail::measurePiece`, with 12 samples of context either side), so peaks, clipped samples, DC and
+  total RMS are exact; without a Reader the part is rounded out to ticks (`exactEnds` false). RMS windows: W ticks, a tick apart, inside the
+  part (a part shorter than a window is its own window); AES17 adds 3.01 dB. Loudness: 400 ms blocks / 3 s windows every 100 ms from the
+  part's first whole tick; integrated = BS.1770 gates; LRA = Tech 3342 (gates -70 LUFS and -20 LU, percentiles 10 and 95 by
+  floor ((n - 1) q + 0.5), as libebur128). `Profile::momentaryAt / shortTermAt / power / correlation` serve the meters.
+- Speed: about 1.6 s for 10 minutes of 48 kHz stereo (-O2, one thread); `measure` about 1 ms.
+- NOT changed: `Loudness.h` (the export's LoudnessMeter: its own 12-tap Hann interpolator, always 4 x). The two true peaks can differ by a few
+  hundredths of a dB (more near the top of the spectrum). One meter for both would be the tidy end state; it changes the export's levels by
+  that much, so it was left for a decision.
+
+**`src/ui/SpecEditWindow.h / .cpp` (new, fermata only; window key `specedit`, one window; `AppContext::showSpecEdit (editId)`):**
+- The piece's render: `MasterRenders::check` with the piece's fingerprint; Ready / Previous -> `FileAnalysis` (a thread: the file through the
+  Analyzer, `done` on the message thread, guarded by a shared `alive` flag). None / Stale -> its own `MasterRenderJob` for that one piece
+  (`startRender`), then the same restamp rule as MasteringComponent::renderFinished (`renderDone`: only when what differs is known to change
+  by itself; otherwise "changed while it was rendered" and no automatic second try until the project changes again).
+- `MasterBusy.h`: a message-thread count of who is rendering previews. MasteringComponent holds one while `job`, `renderJob` or `atmosJob`
+  exist (`syncBusy()`, in its timer and where they are made) and waits (`othersRendering()`) in checkRenders / startJob / startAtmosExport;
+  this window holds one for its job and does not start while the count is over 0.
+- A project change marks it dirty; 1.2 s later the fingerprint is compared and the render looked at; every 2.5 s the store is looked at in case
+  the Mastering window rendered the piece meanwhile.
+- `WaveView`: columns from the ticks' lo / hi, or (under 0.75 ticks a pixel) from the samples, read when the view changes (`fillFine`); the
+  loudness lane from `momentaryAt / shortTermAt`; selection and playhead; wheel zoom about the mouse (no closer than 4 pixels a sample).
+- `StatsPanel`: the two blocks; tooltips per row; a click on a peak's figure -> `onGoTo (frame)`; `asText` for Copy.
+- `MetersPanel`: reads the Profile at the playhead's tick - no audio-thread tap. Playing: bars fall 20 dB / s, hold 2 s, the integrated loudness
+  and LRA of [the tick Play started at, now] by `measure` four times a second. Standing still: the values at the playhead. The vectorscope and
+  the spectrum (8192-point Hann FFT, both channels' power, 31 third-octave bands, a full-scale sine = 0 dB) read the file (`FileSamples`) -
+  the stretch before the playhead while playing, around it standing still.
+- Playing: `AppContext::playRenders` (the render at unity to the Ext bus's outputs, as the disc audition), its own token.
+- Settings (user): `specEditRmsMs`, `specEditAes17`, `specEditAuto`.
+- The small-screen check: scenes `specedit` (the window renders and measures the piece) and `specedit-measured` (the render filled with a test
+  sound first - `soundInRender` - so the figures and meters have something to show whatever the project's mixer lets through).
+
+## 3.73.0: the video report, the head's buttons on two lines, softer corners (27 November 2026, Claude Opus; fermata:Live 0.10.19)
+
+**Asked:** the video reader was missing from the user's build ("this build of fermata cannot read video on this computer's system" - the text
+of `VideoReaderNone.cpp`) and `video-reader-did-not-build.txt` was not in the download; the edit window's buttons on two lines on the smaller
+screen; rounded corners everywhere, as the time readout's.
+
+**The video report (CMakeLists.txt, the workflow, `VideoSource.cpp`, `HelpMenu.h`):** after the video trials, CMake always writes
+`build/video-reader.txt` - the source built in, the trials' outcome (`FERMATA_VIDEO_TRIALS`: "not tried (the compiler is not MSVC)" too, so a
+skipped block shows), CMake, generator, compiler, `CMAKE_VS_WINDOWS_TARGET_PLATFORM_VERSION`, each trial's output (the last 60000 characters)
+- and the same bytes as `build/generated/VideoBuildReport.h` (`kVideoBuildReport`, a byte array; on Fermata's include path). `VideoSource.cpp`
+includes it with `__has_include` (the Linux checks' builds have none: `buildReport()` says so). Help > Save the video report writes
+`Documents/Fermata/fermata-video-report.txt` (version, `video::systemName()`, Windows, the report) and reveals it. The workflow copies
+video-reader.txt beside Fermata.exe always (a line saying it was not made, if Configure did not make it). Video.cpp's NOT ADDED message points
+to the report when the system is "none in this build". The old `video-reader-did-not-build.txt` is still written and copied as before.
+
+**The head's buttons (`src/ui/HeadButtons.h`, new, fermata only):** `headbuttons::choose (items, widthAt)` tries way 0 (as they are), 1
+(`compact`: 34 -> 28, other widths -6 / -12, gaps 6 / 8 -> 4, 14 -> 10 - still 10 or more, so grid::flow's groups still end there) and 2 (1 with
+`keepGroups` off) and takes the first that needs no more than two lines; when none does, the one with the fewest lines (the first of
+equals). `widthAt (level)` is the buttons' room at that level: the edit window's name box is 240 / 170 / 150, the take window's column 200 /
+170 / 160. The zoom keys stay in the corner (LaneFold.h's placeZoomKeys). The take window at 1280 wide still needs three lines (within its
+head's height).
+
+**Corners (`Uikit.h`, shared):** `theme::kCorner` = 4 (TimeReadout's radius), `cornerFor` (no more than a third of the shorter side),
+`fillBox` / `drawBox` (int and float rectangles; drawBox draws inside the rectangle, as drawRect does). The look-and-feel (text editor - not
+opaque in JUCE 8, so its corners show the parent -, combo box, toggle, sliders, scroll bar thumb, tabs: top corners only, the front tab's
+accent line clipped to them), MixerLook (keys, combo, fader slot, pan, scroll thumb), the LevelMeter's well (its bars clipped to the rounded
+well, the edge drawn over them), DeskLook's and MainWindow.h's displays, the input strips (MainWindow.cpp, LiveMainWindow.cpp: clipped to the
+rounded strip, so the colour bars follow it), MarkerStrip's flags (a plain fillRoundedRectangle: it does not include Uikit.h), and fermata's
+windows: the timelines' clips, banners, overdubs, guide and video clips, volume boxes, flags, selections and lasso; BarCoverage (its cells
+clipped to the rounded strip); TakeChart; Mastering's DDP tracks; the colour picker; the mixer's wells; graph frames. The Manuscript keys use
+the same radius (was 2.5; the mixer's 1.5 -> 3). Not rounded: rows, lanes, name plates and panels that tile; lines and grids; windows, menus,
+tooltips and alert boxes (Windows' own windows); the spectral selection and the score's marks (they show exact areas).
+
+## 3.72.0: lanes that fold, the take window's PDF key, the zoom keys on line 2 (27 November 2026, Claude Opus; fermata only)
+
+**Asked** (with a picture of the edit window's lanes): the PDF key in the take window; - and + on the buttons' second line; fold and open the
+lanes above the tracks one by one or all together, to give the tracks more room.
+
+**`src/ui/LaneFold.h` (new, fermata only):**
+- `lanefold::Folds`: one window's folded lanes - a set of ids, kept in the user settings as `laneFolds_<window id>` (a comma list: the edit's id
+  for an edit window, the take window's id for a take window). `set`, `toggle`, `setAll (lanes, fold)`, `countFolded (lanes)`; `onChange` (the
+  window lays itself out again). A fold of a lane that is not there just now (no guide, the tuning line off) is kept for when it comes back.
+- Lane ids: `markers`, `feedback`, `guide`, `tuning`, `video` (the timelines' band); `comments:N`, `pieces`, `changes` (the edit window's
+  VersionStrip). The take window has `markers` and `tuning`.
+- Drawing: `triangleBox (nameX, nameW, laneTop)` (18 x 14 at the top right of the name box), `paintTriangle`, `paintFoldedBand` and
+  `paintFoldedName` (a folded lane: `kFoldedH` = 16), `keyBox` / `paintKey` / `keyTip` (the LANES key), `showMenu` (Fold all / Open all / each
+  lane, ticked when open).
+- `placeZoomKeys (r, minus, plus, iconH)`: the zoom keys in the corner reserve (`grid::cornerReserve`), centred on the flow's second line
+  (`max (rowH, iconH + 8)` below the top). The flow no longer has them (`zoomItems`), except in the narrow layout, where the buttons go under the
+  head and the zoom keys are appended to them as before.
+
+**Edit window (`EditWindow.cpp`):**
+- The band's heights were constants (`markerui::kStripH`, `kFbH`, `kInsY`, `kRulerTop`, `kRulerH`, EditTimeline's `kGuideTop`); they are EditTimeline members
+  now (`markH`, `fbH`, `insY`, `rulerTop`, `rulerH`, `guideTop`), worked out by `refreshBand()` (in the constructor, in `setViewing`, and on a
+  fold change). `markH` / `fbH` are 0 when folded - except that the feedback line stays while a frozen version is on show (its notice is
+  there). `guideH()`, `tuneH()`, `videoH()` give `kFoldedH` when folded; their paint functions draw the folded band / name and return early.
+- `foldClick (e, shift)` runs in `mouseDown` before anything else (a frozen version on show too): the LANES key (`lanesKeyBox`: in the names
+  column, 7 below the ruler's top), the triangles (a right-click: the LANES menu), and any click on a folded lane (on its name: open it; along it:
+  nothing). `foldGesture` keeps the drag and the release of that click away from the rest of the mouse code. Folded markers: no flags, no strip
+  clicks (`markers.mouseDown` only while `markH > 0`); their faint lines are drawn by the timeline itself (MarkerStrip.h is shared and
+  unchanged).
+- VersionStrip: `folds` (the window's), `foldLanes()` (for the menu), `idealHeight()` leaves folded lanes out, `paint` skips them and notes
+  where it drew each triangle (`triRects`), `mouseDown` folds on a triangle; a TooltipClient now (the triangles' tip).
+- EditWindowComponent owns `laneFolds` (declared before the timeline and the strip, so destroyed after them), gives it to both, and builds the
+  menu's list (`foldableLanes()`: the strip's lanes, then the band's, top down; only the lanes there are just now).
+- `scoreKey` / `scoreMenu` call `score::toggle` / `score::showMenu` (moved to `ScoreWindow.h`, fermata only, for the take window to share).
+
+**Take window (`TakeWindow.cpp`):** the file-level `kRulerH` (34 + the marker strip) is the TakeTimeline member `rulerH` (with `markH`); `laneH`
+comes from `wantLaneH()` (the tuning lane folded: `kFoldedH`); `refreshBand()` lays the rows out again (`applyHeightLevel`, so the rows take the
+room). The marker strip has a name now ("Markers", with its triangle), as in the edit window. `scoreEdit (make)`: the window's target edit
+(made, as `openEditWindow` makes it, when there is none and `make`); the PDF key is lit while that edit's score window is open (the timer).
+
+**The small-screen check:** `FIT_ONLY` (names, with commas) runs only those scenes. New scenes: `takewindow-folded`, `editwindow-folded` (every
+lane folded through the settings, then cleared), and last `editwindow-versions` / `editwindow-versions-folded` (the edit frozen as Edit 1 with a
+comment, compared with: the comments, pieces and changes lanes).
+
+## 3.71.0: windows that fit the screen (26 November 2026, Claude Opus; fermata:Live 0.10.18)
+
+**Asked** (with a picture of the Listening copy page on a smaller screen, "Your name" a sliver): detect that a box will not be properly visible,
+and either change the relative sizes or make a scroll bar - program wide. The cause there: `layoutForms` took its rows with
+`r.removeFromTop (h)` one after another; when the page ran out JUCE gave the last row what was left.
+
+**`src/ui/FitLayout.h` (shared, JUCE only):**
+- **Squashed** (`fit::squashed`, with a `Roomy` snapshot): the contents are laid out once on a roomy page (as wide, much taller - or much wider,
+  as tall), each component's bounds noted, then at the real size. A piece (a control, a list, a self-fitting component, or a component with no
+  children) is squashed when it is shorter (narrower) than on the roomy page AND shorter than it needs (`leastHeight`: a label's font, a text
+  box's font, 14 for a button or list box ...; `leastWidth`: a label's or button's text squeezed as far as JUCE squeezes it - at most 100 / 120
+  pixels, so a long hint line is cut on purpose - 48 for a list box ...). Also squashed: a component that was all inside its parent on the roomy
+  page and now shows less than it needs. Comparing with the roomy page is what keeps rows that are 0 high on purpose, or always narrow, from
+  counting. `kMayShrink` (hint and status lines) never counts across; `kNoText` (IconButton) has no text to measure.
+- **`WindowFit`** (a member of each window: `ToolWindow`, `FittedDialog`, `GuardedDialogWindow`, `StreamWindow`, fermata:Live's LiveMainWindow,
+  RecorderWindow, FixerWindow, ReTouchWindow): after the window's `resized()`, `refit()` lays the contents out on the two roomy pages and at the
+  window's size - three layouts when it fits - and only when something is squashed searches (in steps down to 8 pixels) for the width they need,
+  then the height at that width; a scroll bar each way that does not fit (across, up to `kSlackW` = 24 pixels short is let go: a text squeezed a
+  little more, rather than a bar). The contents stay the window's content component - only taller / wider and moved up / left by the scroll - so
+  every `getContentComponent()` cast still works. Covers (drawn as the window draws itself there) hide the contents where they reach under the
+  window's own edges (the wooden bottom and sides). `childBoundsChanged` is ignored while it lays out at trial sizes (a window that follows its
+  contents' size - `setContentOwned (c, true)` - would otherwise grow with each trial). A timer (3 Hz): when WHICH components are visible changed
+  (a tab, a row that appears) it fits again; when only WHERE they are changed (something moved or grew - a playhead), it checks the layout as it is
+  against the last roomy pages, without laying anything out, and fits again only if that squashed something. Contents marked `kSelfFitting` are
+  left alone (Main.cpp: take, edit, mixer, video, score, meter bridge; HotKeysComponent itself - its list scrolls; fermata:Live: its main window,
+  the Fixer, take window, mixer).
+- **Speed** (every trial size is a whole layout of the contents): text widths are remembered (`fit::textWidth`; the Listening copy page counts its
+  paragraphs' lines with it; the Mixer controller measures its intro only when it or the width changes). On the Linux -O0 build: the Listening
+  copy page 1.7 s -> 55 ms to fit when it scrolls, the ReTouch window 390 -> 25 ms; the HotKeys list (it lays out hundreds of lines at each width,
+  0.3 s) is self-fitting, and it no longer lays its lines out again when only its height changes.
+- **`fit::stack` / `Rows`**: a page of rows laid out twice - once to measure, then with the gaps cut (down to the least gap) when they do not fit.
+  Used by the Listening copy and Atmos pages.
+- **`keepOnScreen`**: no bigger than the screen's usable area less the window frame, and on it. Called by showWindow (Main.cpp), launchDialog
+  (FixTools.cpp) and `FittedDialog`; a window whose contents grow it past the screen is shrunk back (WindowFit, async).
+- **`launchAsync`** (`FittedDialog`): JUCE's DefaultDialogWindow, with the fitting. Every `o.launchAsync()` in the code now goes through it.
+- **`audit`**: for the check - squashed leftovers, text wider than its control, controls over one another (a label by where its text is), controls
+  off the window where nothing scrolls.
+
+**The small-screen check** (`tools/fit-check.sh`; `tools/fit-check/Checker.h` does the looking, `FitCheckDriver.h` has fermata's scenes,
+`LiveFitCheck.h` fermata:Live's; hooked into `src/Main.cpp` and `src/live/Main.cpp` under `FERMATA_FIT_CHECK`, which only the check defines):
+each window as it opens, its tabs, then filling the screen and its tabs again; report.txt and a picture each. The Manuscript UI (wider serif
+type: the user's) is the harder case - run it too (`FIT_STYLE=1`; `FIT_PROGRAM=live` for fermata:Live, which opens the project it had last - the
+script sets that). The script was run end to end here (fermata: 1536 x 816, Manuscript UI, the same 2 windows scrolling as below; fermata:Live:
+1366 x 728, nothing scrolling); it builds JUCE once (-O1, shared by both programs) and each program's own files when they change. On the rig
+this session used, `$S/fitrig/run.sh` / `run-live.sh` did the same faster with the rig's objects (STYLE=1 for the Manuscript UI).
+
+**What scrolls now on the small screens** (both UI styles; the last round of the check, 64 windows and tabs a screen): 1536 x 816 - only the
+ReHarmoniSer (its last rows, about 45 pixels); 1366 x 728 - the Listening copy page and the ReHarmoniSer; 1280 x 680 - those, the Mixer
+controller and the Bounce window (about 20 pixels). Nothing at 1920 x 1040. Nothing squashed anywhere. fermata:Live: nothing scrolls on any of
+the four. The slowest fitting there: 79 ms on the Linux -O0 build (the Mixer controller).
+
+## 3.70.0: a full-length meter and HEADROOM on every input strip (26 November 2026, Claude Opus; fermata:Live 0.10.17)
+
+**Asked** (with a screenshot of the MT48's four preamp strips beside four plain inputs): every input strip's meter the full height, as the
+plain inputs' already were (3.60.0), and a "headroom" reading on each that holds until reset - one reset per channel and one for all - to set
+the preamps' gains in a rehearsal.
+- **Layout** (`InputRow::resized` in MainWindow.cpp, `InputStrip::resized` in LiveMainWindow.cpp): the meter (10 px) and its scale (19 px,
+  `fine`) are a column on the left from the top of the GAIN caption to the bottom of the lower area, on every strip; everything else is a
+  column beside it (68 px - the controls were 72), so the strips went from 84 to 112 px (`kStripW`; nothing else measures a strip). The heights
+  (`sizesFor`, `heightFor`) are unchanged, so the squeezing for short screens is as before. fermata: the lower area is HEADROOM (28 % of it)
+  then the monitor keys two by two; GAIN is centred over the column (`gainCapArea`). fermata:Live: the lower area is the REC / PRE lamp, then
+  HEADROOM; "no preamp control" above the lamp.
+- **The peaks:** fermata - `AppContext::inHeld`, the max of `inPeaks` (the engine's sample peak per input since the previous read,
+  `takeInputPeak`, 30 times a second) kept in the peak poller, so it holds whatever window is open; `resetHeldPeaks (input | -1)`.
+  fermata:Live - `StationModel::inHeld`, the max of each "meters" event's peaks (the recorder's sample peak since its previous event, every
+  50 ms while a window is connected); `resetHeld`.
+- **The display:** `desk::PeakHold` (DeskLook.h, shared): `setPeak` every meter tick, `onReset` (a click), `onMenu` (a right-click; the strip's
+  own right-click menu is told to leave it alone). `PeakHold::showPeak()` - headroom ("16.9 dB") or peak ("-16.9") - is one static for the
+  program, kept as the user setting "inputPeakShown" ("peak" / "headroom") in each program's settings. Colours follow the meter's: red above
+  `LevelMeter::kRedDb` (-2 dBFS), orange above `kOrangeDb` (-9); "AT 0 dBFS" from 0.99999.
+- **RESET PEAKS:** fermata - on the controller row of the top row (`resetPeaksKey`, counted in `controllerRowWidth`); fermata:Live - beside
+  the DRIVER INPUTS caption.
+- **Tried on the rig** with trial-only copies of MainWindow.cpp / LiveMainWindow.cpp whose `hasPreamp()` is `idx < 4` (in the session's scratch
+  folder, never in the repository). No audio device there: the readings were drawn offscreen for a range of peaks instead.
+
+## 3.69.0: the keys can be changed (26 November 2026, Claude Opus; fermata:Live 0.10.16)
+
+**What was asked.** "There is a hot keys option in the menu that lists the hot keys. Can we make that editable? And then have a save/export
+hotkeys option? So multiple users can set and save their preferences?" On the questions: "fermata will default use the last loaded [hotkey]
+file. It will store a copy in the fermata documents folder (near where the crash logs go). If there is no saved [hotkey] file then it reverts
+to what is in there now (the default). Yes combinations are OK. It should also look for the same file that fermata uses and just work it in
+the same way, importing the same file etc..." (the last about fermata:Live).
+
+**The design: translate at the door, touch no window's key code.** About 150 keys are checked in some 30 `keyPressed` handlers, by key code,
+by typed character, with their modifiers, and passed between windows. Rewriting each to ask a key map was the alternative; instead
+(`src/ui/KeyMap.h`):
+- The standard keys come from the HotKeys list itself (`src/ui/HotKeysLines.h`, moved out of HotKeysWindow.h, fermata's lines unchanged, plus
+  fermata:Live's): each key of a line of a window's own jobs is a `Binding` (section, standard key); two lines of one section with the same key
+  are one binding (Everywhere's Space plays and stops a recording). `editableLine` / `editableKey` say which: not Esc, Tab, the mouse, a box's
+  keys ("In ..." lines), the questions' or the mixer's.
+- `Translator` listens (a JUCE KeyListener, asked before the component's own keyPressed) on whatever has the keyboard - moved there by a
+  FocusChangeListener - and on every top-level window (for when nothing in it has the keyboard). A key press is looked up in the lists that
+  count where the keyboard is (`contextOf`: the nearest component marked with `KeyMap::setSection`, else one marked within two levels of a
+  window; a window that forwards its keys - `ToolWindow::forwardKeys` - counts as `ToolWindow::lastTransportWindow()`'s contents; then
+  `fallbackSection`, "Everywhere" in fermata). Found as another job's key now: the STANDARD key is made (`pressOf`: Windows' key code, the
+  modifiers, the character it types - a British keyboard's for Shift) and handed to the window's peer again from the top, while the listener
+  stands aside. Found as a standard key whose job moved: dropped. Not found: as it is. A text box being typed in (TextInputTarget active),
+  anything modal (a message, a menu) and a component marked `setRaw` (the key catcher, a plug-in's window) are never touched. So every
+  handler still sees only standard keys, and keys the program makes itself - the Stream Deck's, the control surface's (`keyToWorkWindow`),
+  one window handing a key to another - never pass through it.
+- **Keys watched on the keyboard itself** (not events): `AppContext::pollTransportKeys` (Space stops a recording from any window; R starts one)
+  and the plug-in window's Space now watch `KeyMap::current ("Everywhere", ...)` with `KeyMap::isDown` (exact modifiers). R is `setPolled`:
+  a key that does R's every-window job is not handed on as R (the edit window's R butts) - the watcher does the job. `rKeyHasOwnJobHere` now
+  asks the window's list whether the key pressed is one of its own jobs (the take window's own R records, so it does not count).
+- **Marked windows:** TakeWindowComponent, EditWindowComponent, TrimComponent, RepairDialog (shared), NoiseModeDialog, CurveDialog (Pitch),
+  ReHarmoniserEditor, RetimerPanel, MasteringComponent, OrganiserComponent, TakeDisplayWindow; fermata:Live's LiveMainComponent and
+  PrimaryTakeComponent ("the Primary's take window"), FixerComponent and KeysToFixer ("the Fixer"). A window not marked has only the
+  Everywhere list. **Adding a key to a window:** add its line to HotKeysLines.h - that is the standard key and the binding. A new window
+  with keys of its own: a section in HotKeysLines.h, `editableSection`, and `setSection` in its constructor.
+- **The file:** `Documents\Fermata\Hot keys in use.fermatakeys` (both programs; written through a temporary file), only the keys that are not
+  the standard ones, by name (`describe` / `parse`: JUCE's key codes differ between systems). Entries of sections a program does not know
+  are kept (`foreign`). Both programs register BOTH lists, so either keeps the other's keys. `reloadIfChanged` every 2 s (the other program).
+  Load keys... copies a file in; Save keys as... writes one and names the set after it; Back to the standard keys deletes the copy.
+- **The window** (`src/ui/HotKeysWindow.h`, shared, `HotKeysComponent (bool live)`): the list draws each changeable key as it is now
+  (orange edge: not the standard one), a click opens the bar (KeyCatcher takes any key; Esc gives up; Tab and Esc refused). Same window:
+  swap or leave the other with none. Other windows with the same standard key and the same key now (same program): a list with tick boxes,
+  ticked where the first three words of what it does match - `firstWords` - so Loop's L is offered in the take window and ReHarmoniSer but
+  not ReTouch's L (room tone).
+- **Tests:** `tests/keymap_test.cpp` + `tools/keymap-check.sh <JUCE>` (no screen; not one of the six checks - run it when KeyMap.h or
+  HotKeysLines.h changes: it reads back every standard key of both lists). On the rig: see the history entry.
+- **Not done / to know:** tooltips and labels that name keys ("Mixer [M]", "Note [N]" in fermata:Live, tooltips everywhere) still name the
+  standard keys - only the take window's REC / STOP follow (each is a line of code when wanted). A Mac: "Ctrl" in the file is the command key.
+  The race: a focus change is reported to the Translator a moment later (JUCE calls focus listeners asynchronously); a key pressed in that
+  moment reaches the window untranslated unless nothing inside handles it first (the window's own listener then catches it).
+
+## 3.68.0: video in the edit window (25 November 2026: part 1 with Claude Opus; part 2 - the decoder - with Claude Fable)
+
+**What was asked.** 24 November: "Is it possible to be able to add video to a project? ... having the video in the project playing alongside,
+synced up with the audio may help steer the mix ... I'd just need one video playing at a time (so 1 video track)"; parked while the user
+looked into codecs. 25 November: "the next thing to add will be a video clip into the edit window ... .mp4 h264 video files ... the video
+engine ... as light weight as possible, to cover that .mp4 h264 files and as many other formats as possible with not having to install
+extra codecs but just rely on what a PC may already have installed as default ... I'd like to make a Mac version of this at a later date ...
+so it can easily be done on a mac too, without the need to include extra codecs". On the plan: lining up - "First, the program should see if
+there is a timecode sync available and if so, use it. If not, it will do it by sound. If it has no sound then just place it at 00:00:00.
+The user should be able to move it by 'Unlocking' the sync and clicking and dragging it around"; the camera's sound "Can be switched on";
+small pictures along the lane. Model choice (the user's): the lane, the window and the rest on Opus 5.5; the decoding and keeping the
+picture in step on Fable High.
+
+**The shape.** Nothing of the video is decoded by fermata's own code: `src/ui/VideoSource.h` is the one door to the computer's video
+system for everything else of fermata. (As part 1 left it there was to be one file per system behind it; part 2 made that two layers -
+see below.) Its comment is the contract.
+
+**Part 1 (built, Opus):**
+- Model (shared): `EditVideo` (`src/core/Edit.h`): file, start (seconds on the edit's timeline of the first frame), length, fps, size,
+  `locked`, `synced` (how it was placed), the camera's sound (`sound`, a WAV in the project's "Video Sound" folder, its channels and rate),
+  `soundOn` / `soundDb`. `EditDef::videos`, `showVideo`, `videoAt (t)` (the latest-starting clip covering t), `findVideo`. Saved in the edit's
+  file as `"video"` (only when there are clips) and `"videoSound"` (on / level: a view key, never undone); `showVideo` a view key.
+  Undo: the clips are part of it (the hash, and a missing file / sound kept from the live edit, as for pieces).
+- Lining up (`src/core/VideoSync.h`, header only, core-tested): the timecode track of an MP4 / MOV (`tmcd`: read from the file's boxes -
+  moov / trak / mdia / hdlr "tmcd" / minf / stbl / stsd + stco|co64 - nothing decoded; checked against ffmpeg's own files, 25 fps and 29.97
+  DF); a Sony XML file beside the clip (`LtcChangeTable`, BCD "ffssmmhh" - from the known layout, not tried on a real Sony file); LTC on a
+  channel of the camera's sound (`scanFileForLtc`). Placed against the edit's pieces' own timecode (each piece's take file on the LTC track,
+  `videoexport::timecodeAt`): the piece whose timecode overlaps the clip's most decides. By sound: the camera's energy (high-passed at 200
+  Hz) a thousand times a second, its onsets (log-energy rises) correlated with the edit's - the tracks marked Main for Time alignment, else
+  up to six tracks - first at 100 Hz over every placement (FFT), then to the millisecond within 15 ms. Accepted when the best match is 8
+  standard deviations above the rest and 1.25 x the next best more than 0.5 s away. On a made-up dull, echoing, noisy camera 40 s into
+  an edit cut from two takes: 0.4 ms out; an unrelated sound: rejected (7.6 sd, 1.03 x). The camera hears the hall from where it stands:
+  lined up by sound, its PICTURE is late by about 3 ms a metre the camera is further from the stage than the mics (the box says so).
+  Else 0:00 - or, for a file added with others, straight after the one before it (a camera's split files run on).
+- The lane (`EditTimeline` in `EditWindow.cpp`): under the tuning line, `video::kLaneH` (72 px). Small pictures (`video::Stills`: a thread,
+  one picture every max(2 s, length / 1200), kept in Analysis/Video Pictures/*.fvpics as JPEGs, never made while a take records or is being
+  finished); the camera's sound faint under them (the edit's own waveform drawing); a padlock - locked, a drag only says it is locked;
+  unlocked, a drag moves it (one undo step; then "placed by hand"). A click: the playhead there. Right-click on a clip: lock / unlock, line
+  it up again, a frame earlier / later, its start at the playhead, type its start, show / find the file, take it out. The name box:
+  Picture, Sound, the menu (add, the picture, bring the picture here, the sound, hide the lane). The edit window's **Video** key: adds a
+  video the first time, then opens / closes the picture; right-click: the lane's menu.
+- Adding (`video::addVideos` / `AddDialog` in `Video.cpp`): any number of files (sorted by name); for each, on the job's thread: open, read
+  its sound into the project (`Source::readSound`), timecode, sound, 0:00; then one undo step. Needs a saved project (the sound's folder).
+- The picture (`Picture` in `Video.cpp`, window key "video:<edit id>", made by Main.cpp's `showWindow`): the frame at the edit's playhead
+  (`playheadSecondsSmooth()` while this edit plays, else `EditDef::playheadSeconds` - part 2 made that the sound being heard: below),
+  60 times a second, never waiting (`Source::frameAt`). Double-click: full screen on the screen it is on (`Desktop::setKioskModeComponent`), Esc leaves it. It goes back to
+  where it was left on ANY screen (`place::ownPlace` - meant for a television or projector, as the Take Display's screens); the first time
+  over the window clicked in; "Bring the picture here" fetches it (`AppContext::bringWindowOver`). Keys it does not use go on to the edit.
+- Tried on the Linux build's screen with a trial-only stand-in decoder (ffmpeg, in the session's scratch folder, never in fermata): a 25 s
+  H.264 MOV with timecode 10:00:00:00 and the trial edit's sound from 3 s on - its timecode could not be used (the trial project has no LTC
+  track), lined up by sound at 2.9998 s, locked; the pictures along the lane; the picture following the playhead (frame 21 at 0.833 s in);
+  a locked drag refused, unlocked and dragged 5 s, Ctrl + Z back; the clip menu; full screen and back; saved and opened again (the lane and
+  its pictures came back from the Analysis folder).
+
+**Part 2 (built, Fable, 26 November): the decoder, the picture in step, the camera's sound, a review of part 1.**
+
+*The shape changed from the handover:* not one `VideoSourceWin.cpp` holding everything, but two layers, so that the part with the threads
+is the same on every system and could be tested where it was written.
+- `src/ui/VideoReader.h` (plain C++, no JUCE): what a system's own decoder must do, and nothing more - `PictureReader` (the next frame; copy
+  it out as BGRA rows; seek to the key frame at or before a time) and `SoundReader` (the next block of interleaved floats, with its time),
+  both blocking, without threads, used by one thread at a time; `ThreadUse` (COM on Windows) held by each thread that touches one.
+  `VideoReaderWin.cpp` (Media Foundation), `VideoReaderNone.cpp`; a Mac needs only a `VideoReaderMac.mm` (AVAssetReader).
+- `src/ui/VideoSource.cpp` (every system): `video::Source` over a reader. Its top comment is the design - read it first. In short: one
+  decoder thread per Source and the message thread share, under a lock held only for moments, what is wanted (time, playing, size) and
+  `shots` - the decoded frames ready, by time, ending where the decoder stands. The thread rests, steps or seeks; a frame on the way to the
+  one wanted is not even copied out of the decoder (on a graphics card that is the costly part). `frameAt` only looks in `shots`.
+  - Sizes: `wantSize` (the picture's pixels) picks a step of 180 / 270 / 360 / 540 / 720 / 1080 lines; the reader is opened again when the
+    step changes and has stayed changed for 0.3 s. Never above 1080 lines (a 4K frame is 33 MB: nothing in a window for checking a mix
+    is worth that; say so if the user wants more).
+  - Kept: at most 96 MB of frames (6 to 40); standing, the 10 before the playhead and 2 after; playing, 0.35 s ahead.
+  - Let go: after 10 s without `frameAt` the reader and the frames are freed (a camera's other files do not each hold a decoder); a Source
+    that goes hands its thread to `retire` (it ends by itself when its last decode returns; `finishDecoders` joins them as fermata closes -
+    `video::shutdown`). So neither `frameAt` nor closing the picture ever waits for a decoder: measured, 0.14 ms at most.
+  - The first frame's time on the file's clock is taken as 0 (`t0`): frames and sound are both counted from it, so a file whose first
+    frame is not at 0 (B-frames without an edit list) still lines its sound up with its picture. The stand-in and the test use 0.08 s.
+  - Slow computer: while playing, frames behind the playhead are still shown if they come more than 60 ms apart; a second behind, it
+    seeks to the key frame before the playhead. (Not done: seeking AHEAD to the next key frame, which would keep a slow machine nearer.)
+  - A graphics card's decoder that fails in the middle: the reader is opened again without it, for that Source (`hardwareFailed`).
+- `tests/video_source_test.cpp` + `tools/video-check.sh <JUCE> [plain|tsan|asan]`: the Source over a made-up decoder whose frames say which
+  they are (a key frame every 12; decode time and failures can be set). Standing, stepping, playing in real time, a jump, a decoder too
+  slow, sizes, the card switched off and failing, the small pictures, the sound's start / hole / early start, 180 Sources made and thrown
+  away mid-decode. Passes plain, under ThreadSanitizer and under AddressSanitizer with no reports. NOT one of the six checks (nothing else
+  touches these files): run it when VideoSource.cpp or VideoReader.h changes.
+
+*The Windows reader (`src/ui/VideoReaderWin.cpp`) - NOT COMPILED ANYWHERE YET.* There are no Windows headers on the machine it was written
+on. What stands in for a compiler: `tools/win-stubs/mf/` (stand-ins for the few declarations it uses, written from memory of the SDK - they
+prove the file's grammar and that it uses each call the same way throughout, not that the SDK agrees), in `tools/check-windows-code.sh`,
+with and without `FERMATA_VIDEO_D3D`; the signatures of `MFCreateDXGIDeviceManager`, `MFGetStrideForBitmapInfoHeader`, what
+`MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING` does with an output type's frame size, and the top-row rule for `Lock` / `Lock2D` were
+read again on learn.microsoft.com. And CMakeLists.txt tries the file before using it (`try_compile`, as for the PDF reader): with the
+graphics card's decoder, then with `FERMATA_VIDEO_D3D=0`, then `VideoReaderNone.cpp` - writing the compiler's output to
+`video-reader-did-not-build.txt`, which the workflow copies beside Fermata.exe. **If the user sends that file: fix exactly what it says.**
+- IMFSourceReader, synchronous. Output RGB32 at the size asked (so Windows resizes, on the card when it decodes there). Three ways, tried
+  in order when a file is opened, each proved by decoding the first frame: 0 = D3D11 device manager + hardware transforms + advanced video
+  processing; 1 = advanced video processing only; 2 = the old `ENABLE_VIDEO_PROCESSING` (no resizing: frames at the file's size).
+- Nothing of Media Foundation is imported by name: `mfplat.dll`, `mfreadwrite.dll` and `d3d11.dll` are loaded when the first video is
+  opened and the five or seven functions found with GetProcAddress (their pointer types are `decltype (&::MFStartup)` ..., so the real
+  headers still check the calls). Reason: an "N" edition of Windows has no mfplat.dll, and a program that imports it does not start at
+  all. check-windows-code.sh fails if the file ever calls one by name. Media Foundation is started once and never shut down.
+- One D3D11 device for all readers (video support, multithread protected), never freed.
+- Rows are read through `IMF2DBuffer::Lock2D` (top row and pitch, whichever way up; a frame on the card comes into memory there), else
+  `Lock` with the format's default stride (below 0: bottom row first). The display aperture is honoured (1080 of 1088 lines).
+- Sound: a second Source Reader, the first sound stream as float (else PCM of 8 / 16 / 24 / 32 bits, converted). Its first block is read
+  as it opens, because some sound (HE-AAC) only shows its true rate once decoding has begun.
+- Unknowns for the first real try, in the order I would look: (1) does it compile (the txt file); (2) is the picture the right way up
+  and the right colours on way 0 (untick "Decode on the graphics card" to compare with way 1); (3) the sound of the videographer's files -
+  AAC should be fine; PCM in MOV / XAVC S ("twos", "in24") is whatever Media Foundation's MP4 reader makes of it; (4) a file whose first
+  frame is not at 0; (5) `MF_MT_VIDEO_ROTATION`: a phone's upright clip is shown as stored (the log line of the open says "turned by 90");
+  (6) kiosk full screen: JUCE gives the window a JUCE title bar for the duration on Windows - `ToolWindow::isKiosk` hides the wooden
+  sides and the corner buttons and stops `keepTitleBarClear` / `reportBounds`; tried only on Linux.
+
+*The picture in step (`Picture::timerCallback` in `Video.cpp`).* Standing: the frame at `EditDef::playheadSeconds`. Playing:
+`playheadSecondsSmooth() - AudioEngine::heardDelaySeconds (edit) + 25 ms + the user's "videoPictureMs"`. heardDelaySeconds = the edit's
+mixer's latency (`MixerPlan::latency`) + the driver's output latency + the live converter's delay: the session's position is the sound
+being MADE; the picture is for the sound being HEARD. 25 ms is a guess at a computer screen (paint, the next refresh, the panel); a
+television is the user's figure. Nothing measures either: if the user reports the picture early or late by a steady amount, that constant
+is where to look. The clip that comes next within 2 s is opened and its first frames decoded while the one before still plays.
+
+*The camera's sound (shared core).* Not a new player: one more track in the edit's own `PlaybackSession`, beyond the project's tracks
+(`monitorTrack`), so it loops, jumps and starts exactly as the edit does. `cameraSoundSegments` places each clip's WAV where its picture
+shows (`videoAt`), `late` by the edit's mixer's latency; `CameraSoundReader` (Playback.cpp) gives two channels at the session's rate from
+any file - a four-point curve, stateless, on the disk thread; the engine adds the track to the first Ext Bus outputs of the mixer the edit
+plays through, after the mixers, at `monitorGain` (0 / 1: the Sound key; it glides over a block). It is in every play of an edit with video
+(silent until switched on), so the key works while playing. Never in `segmentsForEdit`, so never in a bounce. `EditVideo::soundLtc`: a
+channel of it that is timecode - found when the clip is added, whichever way it was lined up - is neither compared nor heard.
+
+*Review of part 1.* Changed: `video::open` no longer runs on the message thread (the picture uses `openForPicture`); LTC on a channel of the
+camera's sound is now looked for even when the file has a timecode track of its own (it was then compared as if it were music); the small
+pictures' thread is stopped with `stopThreadOrLog (30 s)` (was 6 s, then killed - inside a decoder); no black flash between two clips
+(the last frame stays 150 ms; "Reading the video..." only after 0.6 s); a frame's own shape is drawn (non-square pixels). Looked at and
+left: `EditTimeline` asks each clip's file `existsAsFile()` every 2 s on the message thread (a sleeping drive would be felt; the same is
+true of missing audio); a clip moved while playing keeps its old sound until the next Play.
+
+## 3.67.0: the pass with Fable over what was built on Opus since 3.55.0 (25 November 2026, with Claude Fable)
+
+**What was asked** (25 November 2026): "we have fable usage. Can you please check and build everything/finish anything off that needed
+Fable to look at that we have left." The list kept for this (memory: the Fable list): MTC / LTC timing (3.56.0), Int-bus solo (3.58.0),
+the recording tap `AudioEngine::LiveFeed` and `LiveWaveColours` (3.59.0), the tuning line's threads (3.63.0), window placement (3.64.0),
+then everything else built on Opus since 3.55.0 (fermata 3.56.0 - 3.66.0, fermata:Live 0.10.6 - 0.10.12). The items "to build or tune
+with Fable" (take matching, PanNoir-style spot delay, the ReHarmoniser's tuning, direct network input) wait for the user's material or
+decision and were not touched.
+
+**What was read, and how.** Line by line: `Mtc.h`, `Ltc.*`, the whole `AudioEngine` diff since 3.55.0 (the tap, the solo, MTC),
+`LiveWaveColours.h`, `TuningLine.h` and its wiring in `AppContext`, `WindowPlace.h`, the `Project.cpp` diff, `AudioGather.h`,
+`TrackLayout.h`, `StripOrder.h`, the `StereoJoin.h` and `ImportPlan.*` diffs, `WaveColor.h`'s diff, `MeterBridge.h`, `ExportDone.h`,
+fermata:Live's diff, and the `FixTools.cpp` diff (the import laid out like a window, Move onto a window's tracks, Import source tracks,
+the AAF's one track one row). NOT line by line: the diffs of `TakeWindow.cpp`, `MixerWindow.cpp`, `EditWindow.cpp`, `MainWindow.cpp`,
+`ScoreWindow.h` and `AppContext.cpp` beyond what the above touches - those were searched (every line added since 3.55.0) for callbacks
+that could outlive their window (`callAsync`, `callAfterDelay`, menu and box callbacks capturing `this` without a guard: only
+AppContext's own, which lives as long as the program, and three guarded by an `alive` flag), for `juce::Uuid()` meant as null, for static
+JUCE objects, and for the nested-lambda capture that stopped the Windows build (0.10.13); and both programs build with no warnings.
+
+### MIDI timecode: the timing (`src/core/Mtc.h`, `Ltc.*`, `AudioEngine`)
+
+What was wrong or rough, and what is there now.
+
+1. **A missed read was taken for "no timecode"** (a real fault). `MtcReader::ref()` tried its seqlock eight times and then returned an
+   empty reference; `MtcChase::fill` then stopped the generator and wrote a block of silence, and `MtcOutput`'s timer set `sending =
+   false` (a full-frame locate and a fresh start). Eight tries pass in well under 100 ns, so the read fails whenever the writer is put
+   aside by the system in the middle of its five stores - seldom (my reckoning: once in some hours for timecode coming in, the MIDI thread
+   being an ordinary one; not measured), but in a take. Now `MtcReader::read (Ref&)` says whether it read, `MtcChase` keeps the last
+   reference it read (good for the 0.25 s that timecode counts as arriving anyway), and the timer simply looks again a millisecond
+   later. `ref()` stays for the message thread and the tests (it tries until it has it). The test hammers a writer against 400,000
+   reads: 1,500 - 64,000 of them cannot be read at once (a writer going flat out is far worse than 100 messages a second), every one
+   that is read is whole (`tc - start == at - t0`), and a read that fails leaves the caller's reference untouched.
+2. **The seqlocks lacked a release fence** after the writer's first increment (`MtcReader::publish`, `MtcOutput::stamp`). The readers
+   had their acquire fence. Without the writer's, the language allows a reader to see new values and still the old count (the stores
+   are relaxed and nothing ties them to the increment); on x86 it cannot happen, on ARM it can. Added (free on x86).
+3. **23.976 / 29.97 NDF against 24 / 30**: decided from the frames' speed since the run began, from six seconds on, with one threshold
+   half way - so one message 3 ms late just after the six seconds flipped the format for a message, and `MtcChase` set the generator
+   again at each flip. Now it changes its mind only when eight messages in a row (two frames) are past three quarters of the way to the
+   other speed (0.075 % and 0.025 % below nominal). A run that starts 23.976 is still made as 24 for the first six seconds: that cannot
+   be known sooner from MTC.
+4. **Where the block is in time.** (a) `mtc::BlockClock`: the time read at each block is steadied by the audio's own clock (each block
+   expected one block's length after the last; the reading pulls it with a time constant of about a second; a block more than 20 ms +
+   half a block from where it was expected starts it again - a dropout, the device away). A first-order loop: a PC clock and an audio
+   clock 0.01 % apart sit 0.1 ms apart in it, which is nothing here. With the sample-rate converter the engine's blocks come in bursts
+   and it mostly degenerates to the plain reading (recording is not possible like that anyway). (b) The block's first sample is as old
+   as the driver's input latency (`AudioIODevice::getInputLatencyInSamples`, passed straight from ASIO's `getLatencies` by JUCE: "the
+   age of the first sample of the block when the callback comes", so it includes the block) - never taken as less than the block's own
+   length, which is what a driver that says 0 gets (and what 3.56.0 used for all). `AudioEngine::setDeviceLatencies`, from
+   `audioDeviceAboutToStart`; 0 when prepared without a device (the tests). Logged at device start. (c) MTC out is stamped with the
+   moment the block's first sample is HEARD (the output latency, and the converter's delay when there is one), so MTC out and LTC on an
+   output channel agree. At a start from 00:00:00:00 the first few milliseconds of MTC therefore say 23:59:59:xx (where the "heard"
+   position is before the generator's first sample is out), then a locate to 00:00:00:00 - harmless, left as it is.
+5. **Following, not standing still** (`MtcChase`). `LtcGenerator::setSpeed` (a multiplier on the bit clock; 1 after `start` /
+   `startExact`, and then every sample is bit-for-bit as before - tested). The error against the reference is averaged over about half
+   a second (`kAverage`; one block counts for 20 ms at most, so one message that came late with a long block cannot look like a jump),
+   and the speed is 1 + average / 8 s (`kPull`), held within 0.02 % (`kMaxTrim`). A proportional loop: against a source that drifts by D
+   it sits D x 8 s behind (0.4 ms at 0.005 %); an integral term would take that out and was not thought worth its risk. With
+   `kPull = 16 x kAverage` it cannot swing past (damping about 2). Set again (`startExact`, a break in the code) when the error is over
+   half a second at once, or the average is over 5 ms (`kJump`) - a jump of more than 20 ms is followed after about 0.15 s. 0.02 % is a
+   fifth of the way from 24 to 23.976, and `analyseLtc` takes the middle of the frame lengths of the whole take, so a trimmed take still
+   reads as its own rate (tested: a minute at the full trim reads 25, no jumps).
+6. **The offset** (`AudioEngine::setLtcMidiInOffset`, fermata's user setting `mtcInOffsetMs`, `AppContext::mtcInOffsetMs`). What is left
+   once the driver's latency is allowed for: how late the MIDI arrives (the Hapi's own reading of the LTC, the network, rtpMIDI). Kept
+   with the computer, not the project: it is a property of the network, and a project file is not touched. **Measuring it**
+   (`LtcCompare`, `AudioEngine::setLtcCompareInput` / `ltcCompareResult`, `MainComponent::measureMtcOffset`): the same timecode as MIDI and
+   as LTC on an audio input; the audio thread decodes that input (an `LtcDecoder` that keeps no frames) and, for every frame that follows
+   the one before it by the right number of samples, compares the frame's own time with where the chase generator was at the sample the
+   frame began (the generator's place at the block's first sample, carried back). Mean and spread over 8 s (about 200 frames at 25);
+   the box offers "offset now + mean". The LTC on the audio input goes through the same converters as all the audio, so it IS the right
+   answer; what the measurement finds is the MIDI's lateness less any error in the driver's stated input latency - which is exactly
+   what the offset has to make up. Under 50 frames, or more than 100 ms apart, nothing is offered.
+7. **Ports.** `isOpen()` was a read of the `unique_ptr` from the audio thread while the message thread could reset it: now an atomic flag.
+   A port open here but gone from the system's list (looked at every 3 s while a MIDI timecode port is chosen) is closed after it was
+   missing twice running - and never while timecode still arrives on it - so that the retry there already was opens it afresh.
+
+**Not built, on purpose: an offset for MIDI timecode going OUT.** The generator behind LTC OUT runs free (the time of day, or from a start
+time): nothing in fermata ties its sound to that timecode, so a few milliseconds either way at the Hapi's LTC output change nothing fermata
+records. What is recorded with a take is the LTC IN side, which has its offset. An OUT offset would matter only if fermata's own LTC
+track were fed from its own generator inside the computer while cameras took the Hapi's LTC output; if that is ever the set-up,
+`LtcCompare` can measure it the same way (the Hapi's LTC out patched to an audio input, compared with `ltcGen` less the two latencies).
+
+**Still not checked:** any real MIDI port, rtpMIDI, the Hapi. Every figure above is from tests with made-up messages. The first run on
+the real thing should look at: the log line with the driver's latencies; whether the lamp stays lit; the measured offset and its spread
+(under a millisecond expected on a wired network); and the LTC track's timecode against LTC on an audio input over a long take.
+
+### The solo of an Int Bus (3.58.0) - checked, unchanged
+
+`processMixer`: `soloSelf` (soloed itself, or by a soloed VCA), `soloHeard` (feeds a soloed channel: the backward pass over the order),
+`soloAfter` (a soloed channel and what it feeds: the forward pass); a strip is audible when any is set; a path is open out of an 'after'
+channel, or into a soloed or 'heard' one. Worked through: a soloed bus with tracks sent to it (heard through it only, not on their own
+outputs or other sends); a chain T -> B1 -> B2 with B2 soloed, and with B1 soloed; a soloed track with a send to a reverb bus that other
+tracks also feed (the bus carries the soloed track only); a muted send (keeps nothing open); a bus with a generator in it but nothing
+soloed feeding it (its way out is shut); VCA solo. All right. Two tests added to the mixer section of the core tests: the chain (the
+output is exactly what the chain alone gives, to 1e-6, and the Foldback send is silent), and the soloed track's bus (exactly the output
+with the other track muted).
+
+### The recording tap and the live colours (3.59.0) - checked, unchanged
+
+`AudioEngine::LiveFeed`: one writer at a time (the audio thread; at Stop the message thread once the audio thread has left the take),
+`begun` before and `count` after each write, the reader checks both sides of its copy: a seqlock over a ring, with its fences in the
+right places. Nothing in it allocates or waits; the ring's pages are touched when it is prepared. All three places that write a take's
+file feed it. `LiveWaveColours`: reads only; a take's job leaves through `takeReady` after `handOver`; every finished take is reaped
+through `takeInFinishedTakes`. Nothing to change. (One thing beside it: `WaveColorCache`'s workers held off only while a take recorded;
+they now also hold off until its files are finished - `AppContext::takesBusy`, below.)
+
+### The tuning line (3.63.0) - four faults in `Store` and `Live`
+
+- **The race at Stop.** `tuningOf` asks `Store::get` for a take as soon as it is drawn; for the take that is recording that is usually
+  before the take window's timer has handed its feeds to `Live`, so `Store` holds a job for the recording take, going round until
+  `holdOff` (was: `engine.isRecording()`) lets go. At Stop that is at once - while the engine's finisher is still writing the last of
+  the sound and the headers. `measureFiles` then read files that were too short (or said 0 samples), and when it finished after
+  `Live`'s `put`, `finish` put that line over the live one and `saveLine` wrote it to the Analysis folder. Shown with the trial
+  (`tune.cpp`, "the live line comes while the take's files are being measured") against 3.66.0's header: the live line was lost; with
+  this build it stands. Mended three ways, each enough alone: `holdOff` is `engine.isRecording() || takesBusy` (`AppContext::takesBusy`,
+  an atomic the 100 ms watcher keeps: recording, or `engine.anyFinishing()` - which only the message thread may ask); `put` drops every
+  waiting job of its take; and `finish` takes a line only for an entry that is still pending with the same key (`wanted`), and the file
+  is written only after `finish` took it.
+- **A take with files away** (`measureFiles`' `allRead`): not written to the folder, `whole = false`, so it is measured again next time.
+- **`held`**: jobs that cannot be measured yet wait in a second queue, put back all together each second; stored lines are read at once.
+  A job remembers that the folder was looked in (`looked`), so held jobs do not ask the disk again every second beside a recording.
+- **Joining late / catching up** (`Meter::startAt`, `Meter::skip`, `Decimator::skip`): `Live::watch` on a take whose feeds have already
+  wrapped starts at `written - capacity / 2` (rounded up to the decimator's step) with the line marked not whole; a reader that fell
+  behind counts the lost stretch as silence instead of filtering it. `watchTuning` returns at once when the take is already watched.
+- **The edit window's lane** (`EditTimeline::tuningSegs`, found while reading the window code): it ran at every repaint that touched the
+  lane, and for every piece found its take (a search of every take window), built the take's source key (`tuning::sourceOf`: the files'
+  paths sorted, joined and hashed) and asked `Store::get` - and for an edit with pieces that name no take (an AAF import) first made a
+  map of every take file in the project. Now the pieces' places are worked out first and the rest is done only for the pieces the
+  clip touches, and from the start of the edit as far as the first piece with a reading (the reference Relative needs - so the values
+  shown are the same). The AAF map is kept (path -> take id, not a pointer) until the project next changes. The tooltip still looks
+  up all of them (it runs when the mouse rests). Checked on the trial's edit: the lane's picture before and after is the same to the
+  pixel, and stays right after narrow redraws (the cursor moved about inside the second piece, whose values hang on the first's).
+
+### Window placement (3.64.0)
+
+`Tracker::check` asked `anchor()` for the window to move a new box over; with `last` empty (no click yet, or the clicked window gone)
+that fell to `TopLevelWindow::getActiveTopLevelWindow()`, which by then is the new box itself, and `anchorNow == c` left it where it
+was. `anchor (hint, notThis)` now skips the window asked about, so it goes on to the main window. The "please wait" window
+(`busy::setAreaProvider` in `Main.cpp`) is given the part of the anchor that is on its screen. Many boxes still pass no window to JUCE
+(`AlertWindow::showAsync` without `withAssociatedComponent`): they open in the middle of Windows' main screen and the net moves them when
+the anchor is on another - as designed in 3.64.0; with the mend above that now holds in every case.
+
+### Smaller things
+
+- `FixTools.cpp` `finishImport`: a one-sided stereo part made from the RIGHT file (`ImportPart::kOneSide`, `sourceRight`) kept the name in
+  `TakeFile::sourceName`; now `sourceName2`, as `stereojoin::applyInto` does. `Project::relinkAudio`: "recorded here" needs both names empty.
+- Read and found right, nothing changed: `AudioGather.h` (the copy is checked by CRC before it gets its name; a cancel removes what was
+  made), `TrackLayout.h`, `StripOrder.h`, `StereoJoin.h`'s `planInto` / `applyInto`, `ImportPlan.cpp`'s one-sided join, `WaveColor.h`'s
+  queue and workers and the knock weighting, `MeterBridge.h`, `ExportDone.h`.
+
+**Checked here:** the core tests (new: "3.67.0 MIDI timecode, the timing" and the two solo cases), the tuning trial (`tune.cpp` in the
+session's scratch folder, not in the repository) with its new cases, both programs built and linked with no warnings, on the Linux
+build's screen the LTC IN menu, the offset box (a wrong entry refused, 3.4 kept and shown, saved in the settings) and a measurement
+with nothing to measure (the 8 s box, then "Nothing could be compared"), and the six pre-delivery checks. Also `tools/tool-checks.sh`
+`rtcheck` and `tsan` on the engine (the core tests and the stress test): 0 realtime reports, 0 thread reports. `asan`: the stress, time
+format and control-port tests passed with 0 reports, but `tests/core_test.cpp` could not be compiled with `-fsanitize=address,undefined`
+on this machine any more (cc1plus was killed at 6 GB - the file is 16,600 lines); instead the two MIDI timecode sections were built on
+their own with the same flags, and the tuning trial too: 0 reports. To do when there is a bigger machine, or by splitting the test
+file: the whole core tests under the address check. (The realtime check does not reach the MIDI timecode's branch of `process()` - no MIDI port in a test - so that branch
+was read for it instead: atomics, the generator, a decoder that keeps no frames; nothing allocates.) One run of the stress test
+aborted ("munmap_chunk(): invalid pointer") - a header was edited while the check was building, so half of it was built against the old
+layout; the run on the finished tree passed. **Not checked:** see above for MIDI; the box that offers a measured offset (it needs a
+real measurement); the window-placement mend on a screen (the Linux rig does not make a new box the active window as Windows does, so
+it was checked by its logic: `anchor (nullptr, box)` gives the main window); Windows.
+
+## 3.66.0: an edit's pages of its score (24 November 2026, with Claude Opus)
+
+Asked: one PDF with four movements, each movement its own take and edit window - "tell fermata which pages of the PDF that edit and take
+window is referring to". The score belongs to the edit (EditDef::score, 3.51.0), so the pages do too; the take windows tied to the edit get
+the brackets and the bars in the piece from it as before.
+- *What was there.* Project::addScore copies a PDF once (the same file chosen for four edits is one file in PDFs/), so the four edits share one
+  `.bars.json`: the bars are found once and counted through the whole PDF (printed numbers can restart the count; "This bar's number is..."
+  sets it). `Map::editStarts` (3.54.0, per edit id, in the bars file) marks where an edit's music begins; `startOrdinal` found it, else bar 0.
+- *Shared.* `EditDef::scoreFirstPage` / `scoreLastPage` (1-based, 0 = open end). Saved inside the score's keys only when set; read with
+  limits (and swapped if the wrong way round); hashed; view keys (`kEditViewKeys`) and kept from the live edit by an undo (`restorePiece`), as
+  scoreTop / scoreZoom. `addScore` sets them to 0 when the edit's PDF name changes (the same PDF chosen again keeps them). Core test: kept
+  when the same PDF is chosen, cleared by another, saved and read back.
+- *The window* (ScoreWindow.h). `firstPage` / `lastPage` / `pageShown` (0-based, clamped to the PDF). `layoutPages` gives a page outside them an
+  EMPTY rect at the current y (no room); every place that walks `rects` skips empty ones (paint, `topNow`, `wantPictures` and its `add`) or can
+  only meet shown pages (`pageAt` - an empty rect contains nothing; `setTop` / `goToPage` / Home / End clamp to the range). `scaleNow` (fit
+  width) and the width use the shown pages only. `startFrom()`: the marked start (`editStarts`) if there is one, else the first bar whose page is
+  >= firstPage - used by `refreshMarks` / `brackets` and `givePieceBars`; the piece's length is `pieceLength (barsToLastPage(), startFrom())`
+  (bars after the last page cut off). `askPages` (the Pages key; and once, from `opened`, when another edit has this PDF and this one has no
+  pages - suggesting after the highest last page of the others): two text boxes and a tick box (`addCustomComponent`, name cleared - the box
+  writes a custom part's name above it), "Use these pages" / "All the pages" / "Cancel". `setPages`: from <= 1 and to >= n is "all"; a marked
+  start outside the pages is erased; "Bar 1 ..." (`barOneHere`): `Map::setNumber (.., 1)` on the first bar of the first page, at once if that
+  page's bars are known, else when they are found (`barOneOnPage`, checked in `barsFound`). `pagesChanged` (also from the timer when
+  `rangeKey()` differs from what was laid out: Ctrl + Z, another window) lays out, clamps the top, and works the marks and piece length out
+  again. Right-click on a page (`addPageItems`, ids 20 - 23; also before the page's bars are found). The marked PDF: `ExportJob::first / last`,
+  `runExport` writes those pages only (the fills of the others are empty).
+- *A crash found in the trial.* `updateLabel` (called by `say` in `opened` before `layoutPages`) read `rects[page]` with the guard changed to
+  `page + 1 <= lastPage()` - `rects` was still empty. The guard is `page + 1 < rects.size()` again, as well.
+- **Checked** (Linux trial build, Poppler for the pages, `pagestest/Suite.pdf` - four of the generated test scores, 12 pages, given to both
+  trial edits): the question on opening (screenshot), pages 4-6 (only those; End / Page Down stop at 6, Home / Page Up at 4; "the first bar
+  of page 4 is bar 1 (it was counted 39)"; the take window given 38 bars, was 152), the second edit asked with 7-12 suggested, the keys saved
+  (`"scoreFirstPage": 4, "scoreLastPage": 6`) and the window opening on them again, take 1 (bars 2-5) bracketed on page 4, the right-click
+  items, the marked PDF with 3 pages. Run again for the shared change: compat-check
+  (PASSED), sandbox-check (ALL TESTS PASSED, with the new checks), syntax-check-ui (no messages), check-windows-code (OK); fermata:Live's
+  recorder tests were not run again (no recorder code changed). Not checked: Windows.
+
+## 3.65.0: the take window's marks line - all the room, the lengths, a hover box (24 November 2026, with Claude Opus)
+
+Asked with a screenshot: the line "EDIT 002 - Cathedral 01 - W..." cut short with empty space to its right; wanted the take's length and the
+Mark 1 to Mark 2 length (which was there, "(37.12 s)", in the part cut off).
+- *Why it was cut.* `TakeWindowComponent::resized`: `markLabel` runs to the window's edge only when `buttonsBottom <= y - 2` (the buttons beside
+  the readout end above its line), else to `clock.getRight()`. `buttonsBottom` was `r.getY() + flowH`, and `grid::flow` makes each line
+  `max (rowH, h + 8)` tall - 4 px below each 26 px button - so with two lines of buttons the line seemed taken by 2 - 4 px. Now `buttonsBottom` is
+  the lowest `getBottom()` of the visible flowed buttons themselves.
+- *The text* (in the timer that writes it): `(LENGTH long)` after the take's name (`TakeGroup::lengthSeconds`, `formatTimeShort (.., 3)`), and
+  `(1 to 2: MM:SS.mmm)` in place of `(N.NN s)`; the playhead form gets the length too.
+- *The hover box*: `markLabel.setTooltip` (set only when it changes): the take's name, "Take length", the marks, "Mark 1 to Mark 2", and
+  "Selected: NAME - LENGTH long" for up to six other selected takes (`timeline->selectedTakes`, "... and N more").
+- **Checked**: Linux trial build (`placetest/`, the stand-in libXinerama with `FAKEXIN_ONE=1` for one 2880 px screen, the take window at
+  1900 px): the line in full beyond the readout, the hover box with a second selected take; at 1420 px (three lines of buttons) the line still stops
+  at the readout. Not checked: Windows.
+
+## 3.64.0: windows open over the window you clicked in; Move clips asks what happens to the track (24 November 2026, with Claude Opus)
+
+**What was asked** (24 November 2026): a fermata 3.55.0 log sent because "Make a stereo track" seemed to freeze. The log showed no stall (the
+stall watch would have written every thread's stack after 5 s, as it did for the MAD ASIO driver opening at start-up; the main thread was at 2 -
+4 % of a core). The user then found the box on the second screen: the PC's HDMI output is always plugged into a fibre distribution box, so Windows
+sees two screens even when nothing shows the second. Asked: "WITH THE EXCEPTION of the 'Take Display' screen ... all the windows open over the
+window you clicked in"; and the move-clips choice (keep / remove from this take window / delete from the project, the last answer the default).
+
+**(1) Window placement** (`src/ui/WindowPlace.h`, fermata only).
+- *The cause.* `TopLevelWindow::centreAroundComponent (c, w, h)` (JUCE 8.0.9) centres on `c->localPointToGlobal (c->getLocalBounds().getCentre())`
+  and keeps the box within `c->getParentMonitorArea()` - `Displays::getDisplayForRect (c->getScreenBounds())`, the display with most of `c`. The
+  stereo box was given the TakeTimeline: the component inside the viewport, as wide as the whole timeline (`updateSize`: the material and as much
+  again, at least 10 minutes, times pixels per second). Its middle is far right of the window and most of it lies on a screen to the right. Every
+  box given a timeline (or any big inner component) could do the same. Second: `Component::centreWithSize` with no parent uses
+  `getPrimaryDisplay()` - new tool windows, Audio settings and plug-in windows opened in the middle of Windows' main screen.
+- *Tracker* (a singleton started in `initialise` after the main window, stopped in `shutdown` before it goes): a global mouse listener keeps
+  the window last clicked in (`mouseDown`: the event component's top-level component if it is a `TopLevelWindow`; the menu bar - `MenuBarStrip`,
+  marked `place::partOfMain` - stands for the main window; a menu, call-out, tooltip or Take Display screen - marked `place::ownPlace` - changes
+  nothing). `place::anchor (hint)`: the TopLevelWindow `hint` is in, else the last clicked, else `getActiveTopLevelWindow()`, else the main
+  window - each only if showing and not minimised.
+- *At the source.* Every `new juce::AlertWindow`, `showMessageBoxAsync`, `withAssociatedComponent`, `componentToCentreAround` in fermata's own
+  files now passes `place::anchor (x)` (or `place::anchor()` where none was given), so JUCE centres on the window, not the component.
+  `fixtools::launchDialog` (every fix tool's dialog, and the ReTouch window's small dialogs through `openDialogHook`) and `say` likewise; a
+  resizable dialog's remembered place (`uiPrefs` "win.<title>") is used only when `place::sameScreen` with the anchor, else its size centred over
+  it. `showWindow` (Main.cpp: every ToolWindow) uses the project's remembered bounds only on the anchor's screen, else the remembered size (within
+  the screen) and `place::over` (centred on the part of the anchor on its screen, all of it on that screen, room for the native title bar).
+  The meter bridge and recording monitor's first places are the anchor screen's top left (they were 20,20 / 40,60 - the main screen's).
+  Audio settings and plug-in editor windows: `place::over`. The two talkback NativeMessageBoxes are AlertWindows now (native ones are placed by
+  Windows). The shared files (`Uikit.h`'s `showError` / `confirmAsync`, `MarkerStrip.h`, `SpectralWindow.h`) are not changed: their boxes have no
+  component, so JUCE centres them on the active window - and the net below covers them.
+- *The net.* The Tracker's timer (20 Hz) and a focus-change listener (a new box takes the keyboard: looked at at once) look at every desktop
+  component not marked `kSeen` yet: a visible `TopLevelWindow` (boxes, dialogs, document windows - not menus, call-outs, tooltips, the splash,
+  the menu bar or the Take Display screens, which are plain Components) other than the main window and the anchor, not full screen or minimised,
+  whose screen (`getDisplayForRect`) is not the anchor's, is moved over the anchor, with a log line "Window placement: 'X' opened on another
+  screen - moved over 'Y'". One that opened on the anchor's screen is never moved (no jump). The mark is a property on the window itself, so a
+  new window at a freed window's address is still new.
+- *Not changed.* The main window's own placing; the Display Organiser (it places open windows on the main window's screen on purpose); Take
+  Display screens (`TakeDisplayHub::setOpen`, on the display chosen); call-outs (they point at a button); Windows' native file choosers (JUCE
+  owns them with a zero-size window on the primary display; Windows places the dialog).
+
+**(2) Move clips** (TakeWindow.cpp). `ThenTrackChoice` (three radio ToggleButtons in the AlertWindow, `addCustomComponent` - not owned by the
+box: deleted after it). `askMoveClips (from, to)` (the track menu's "Move its N clips onto X..." and the "onto another track" submenu, which
+called `moveClips` at once before): checks `canMoveTakeClips` first, asks, remembers the answer (user settings "moveClipsThen" 0 / 1 / 2), moves
+(`moveClips`, which now hands back its status text), then `applyThen`. `moveAllByName` asks the same in its one box (it asked to delete the
+emptied tracks afterwards). `applyThen`: a track that still has a clip in this window is skipped (removing it would take the clip out);
+erase = `removeEmptyTracks` for those with no audio anywhere (`trackHasAudio`), the others `removeTrackClips` (with no clips it only hides the
+track); remove = `removeTrackClips`. One undo step (the move: hidden tracks are view state). Drags (`moveTakes`) are unchanged.
+- *Ctrl + Z.* `restorePiece` (Project.cpp) already does the right thing: clips whose track was deleted since stay where they are (so after
+  Delete the move cannot be undone - said in the box and on the status line, which no longer says "Ctrl + Z puts them back" then), and a track
+  whose clips come back is unhidden (Remove: Ctrl + Z brings the row back - tried). A first version of this build also brought deleted tracks back
+  after an undo (`AppContext::mendTracksAfterUndo`); the trial showed `restorePiece` never puts clips on a deleted track, so it could not act,
+  and it was taken out. Bringing a deleted track back with Ctrl + Z would be a change to `restorePiece` (shared core): not done.
+
+**Checked** (Linux, JUCE 8.0.9, trial builds only): fermata compiles and links (every `.o.log` clean); fermata:Live unchanged (no shared file
+changed). Two screens: the trial JUCE build had `JUCE_USE_XINERAMA=0` and Xvfb's `+xinerama` puts both screens at 0,0, so a scratch
+`juce_gui_basics` with Xinerama on (a stand-in `Xinerama.h` - libxinerama-dev is not installed - JUCE loads the library itself) and a stand-in
+`libXinerama.so.1` reporting one 2880x900 Xvfb screen as two 1440x900 screens side by side (`placetest/`). `placetest/why.cpp` (JUCE alone): a
+window at 100,100 1100x500 on the left screen with a 9000 px wide timeline in a Viewport - an AlertWindow given the timeline opens at
+2518,252 (the right screen), given the window at 475,275. `placetest/net.cpp`: the Tracker moves the first over the window within a tick (and logs
+it), and leaves a box opened on the window's own screen where it is. fermata itself: the stereo box over the take window (408,261, its middle the
+window's); the take window remembered at 1600,200 1100x500 opened at 170,200 1100x500 over the main window; the move box (screenshots), its
+remembered answer, Move + Delete, Move + Remove + Ctrl + Z. Not checked: Windows (a real second screen, the fibre box, MSVC); plug-in windows
+(no plug-ins on Linux); the shared `showError` / `confirmAsync` boxes on Windows (they rely on the active window, and the net).
+
+## 3.63.0: the tuning line; Import AAF - one Pyramix track, one row (23 November 2026, with Claude Opus; a Fable pass to follow)
+
+**What was asked** (23 November 2026): a tuning line live while a take records, kept for viewing after and while editing; show / hide;
+"Absolute" (A = 440 or any Hz) or "Relative" (to the starting pitch). "Build it all now with Opus, and then we will do a pass with Fable later
+to stabilise it all." And, after an AAF imported edit showed a single, nearly empty row "instead of like 20" (its `.fmedit` had 16 tracks with
+audio in 19 of its 21 pieces but `trackIds` held only one, a track named "Ice Shining 018 20 {01A177F8 FF08 482C A27E 575AA191E6C0}" carrying two
+pieces whose file was take 034's "Ch 1" - a Pyramix render of a pitch correction / CEDAR ReTouch with a name of its own, which the media
+import had taken in as a take on its own track): fix the import.
+
+**(1) The tuning line** (`src/ui/TuningLine.h`, fermata only, header only - no CMakeLists change).
+- *Measurement* (`tuning::measure`): rehar::refPoints step for step (the four loudest channels by energy; Hann ~0.34 s - 2048 points at
+  ~8 kHz - every 0.1 s, padded twice; `rehar::findPeaks` 10 dB proud within 45 dB of the loudest, 60 - 1100 Hz, parabolic peak, cents from
+  A = 440; folded to -50..50) and `rehar::refStats (D, W, 12)` - except that a peak is kept only when there is one within 25 c in each of the
+  TWO frames either side (refPoints: one). On a whole take refPoints' rule let noise through: white noise at -26 and -46 dBFS, and a rumbling
+  room, each gave a reading every 2 s (12 - 36 peaks a window, spread 8 - 11 c - the spread does not tell them apart: vibrato spreads music as
+  much). With two frames: no readings from any of them; a four-part chord with vibrato keeps 56 - 77 peaks a window, a solo voice 33 - 84. It is done again
+  here rather than calling refPoints because refPoints' `decimateAll` uses `parallelFor`, which starts threads (normal priority) on every call:
+  not beside a recording. -60 dBFS (the loudest channel's mean square under 1e-6) gives no reading.
+- *Windows* (`tuning::Meter`): 4 s windows every 2 s (refSeries' windows); a reading's time is the window's middle. Channels are pushed side by
+  side; a window is measured when every channel has reached its end (ring of W + S + 4096 samples each; a channel more than that ahead of the
+  slowest loses the window - `lost`).
+- *Decimator*: to sr / round (sr / 8000) (8 kHz from 48 / 96 / 192k, 7.35 kHz from 44.1k), a Blackman-windowed sinc whose pass band ends at
+  1.5 kHz and whose stop band starts at the new rate - 1.15 kHz (only a fold-back into 60 - 1100 Hz matters), 50 - 200 taps; the history is
+  kept twice over so the last L samples are contiguous.
+- *The line* (`appendPoint`): each reading moved by whole 100 c to sit within 50 c of the one before, so a drift past a quarter-tone stays one
+  line. Shown (`shown`): Relative = cents - the median of the first three readings; Absolute = cents - 1200 log2 (A / 440), the first reading
+  brought within 50 c of A by whole semitones and the rest following. Edit window, Relative: from the edit's first reading (the first piece,
+  in time, with a reading in the part it plays); each piece's take line moved by whole semitones so its median sits nearest that
+  (`EditTimeline::tuningValue`).
+- *Live* (`tuning::Live`): `AppContext::watchTuning`, from the take window's timer while it records, finds the engine's feeds of the take's
+  files (`AudioEngine::liveFeeds`, matched by `LiveFeed::file`; the tracks chosen in Measure from, else all) and starts a job once all of them
+  exist. Its thread (low priority) reads each feed from where it got to every 150 ms; a read that fails (written over: it fell behind the
+  1.5 s ring) pushes silence up to half a ring behind the writer and marks the line not whole. When every feed has `ended` and been read, the
+  line goes to the message thread (`onTakeDone` -> `Store::put`), which keeps a whole line (and writes it) and drops one that is not (the files
+  are then measured). The feeds now run while WaveColour OR the tuning line is shown (`engine.setLiveFeeds (waveColour || tuningShow)`).
+- *Store* (`tuning::Store`): `get (take, source)` from the paints (only takes inside the clip); the key is "loudest" or "tracks" with a hash
+  of the files' paths, so another choice of tracks, or new files, is measured again. Its thread reads `Analysis/<take id>.ftune` (text: a
+  header, the key, whole, then "t cents spread n" lines) or measures the files (16384 samples at a time from each, the first two channels'
+  mean, as the feed) - never while `holdOff` (`engine.isRecording()`, as the waveform colours): the job goes back in the queue. `measureAgain`
+  deletes the `.ftune` files. `generation` goes up with every new line; the take and edit windows' timers repaint their band then.
+- *A bug found in the trial (fixed before delivery)*: the Store's `Job` had `juce::Uuid takeId;` - juce::Uuid's default constructor makes a NEW
+  random id, not a null one - so the idle thread never waited: it "measured" an empty job and wrote an empty `<random id>.ftune` on every turn,
+  and filled the disk in minutes. `takeId = juce::Uuid::null()` (and the Live job's), and a job with nothing to measure is skipped; the test now
+  checks that after one take is measured the thread writes nothing more. Worth the Fable pass looking for the same mistake elsewhere.
+- *Settings*: `tuningShow` in the user settings; mode, A and the tracks in `Analysis/Tuning.settings` (JSON), read in `afterProjectReplaced`.
+- *Windows*: the take window's band under the ruler is now `laneH` (`kBannerH` 50 + `tuning::kLaneH` 60 when shown; 46 at first, too flat to see a 12 c drift) - every former use of
+  `kLaneH` in TakeTimeline is `laneH`, except the In / Out flags and the fade handles, which belong to the banner (`kBannerH`). The lane is
+  drawn in `paintAll` (so the sticky header pass draws it too), its name box with the name column; a click on the name box is the menu;
+  `getTooltip` gives the reading nearest the mouse both ways. The edit window: `bandH()` adds `tuneH()`, the lane under the guide
+  (`tuneTop()`), each piece (`tuningSegs`: its take by `takeId`; a piece imported from an AAF has none, so its take is the one whose file it plays, by
+  path, when the file is the whole take - `fileStart` 0) showing its take's readings within the part it plays; EditTimeline is now a TooltipClient for the lane only.
+
+**(2) Import AAF** (`AafImportDialog::build`, FixTools.cpp). `homeOf`: for each AAF track name, the take window track most of its clips' found
+files are on (ties: the first met). `trackFor` puts a clip on its track's home when the file is that track's own, or has the home track's
+channel count (otherwise as before: its own take's track, else a track of the AAF track's name); `joinedHome` counts those that were not the
+home's own files, and the summary says so. The edit's rows: the AAF tracks' in order as before, then every track a piece plays that is not yet
+a row. `fixtools::giveEditRows (Project&)`, called in `openProject` after the stashed mixers: every edit (and frozen version) with rows of its
+own gets any track a piece or overdub plays that exists in the project (the user's edit: 16 rows come back below the odd one).
+
+**Checked** (Linux, JUCE 8.0.9, trial builds only): fermata compiles and links (every `.o.log` clean - the link script links old objects when a
+compile fails, so the logs were read); fermata:Live builds unchanged (no shared file changed; it does not include `TuningLine.h`). The scratch
+test `tuning/tune.cpp` (ALL TUNING TESTS PASSED): the decimator's pass and stop bands; a 0 -> -12 c drift read within 1.6 c; the Meter fed in
+uneven blocks giving the same line as `measureFiles`; A = 442; an 80 c drift unwrapped; silence, white noise at -26 / -46 dBFS and a rumbling
+room giving no readings; `Live` on fake feeds (kept up: whole; written over: not whole, so measured from the files) run through the message
+loop; `Store` writing exactly one `.ftune` and then nothing (the Uuid bug). On screen (Xvfb, the scratch `aaftrial/mkaaf.cpp` project: take 1
+drifting, take 3 sharp, take 2 a render on the odd track, and `Sonata.aaf`): the take window lane Relative and Absolute (A = 442: -9 -> -22 c,
+as made), tooltip, menu, Set A box; the edit window lane both ways, the AAF pieces finding their take by file; the AAF summary line and the
+render's piece on Vl1's row; an `.fmedit` with Vl1 taken out of `trackIds` getting it back on opening ("1 track row(s) given back"). Core
+tests not re-run (no core file changed). Not checked: a real recording (no audio device on Linux - the live path only in the scratch test),
+MSVC (GitHub builds it).
+
+## 3.62.0: each clip's file name; Import source tracks to project folders (23 November 2026, with Claude Opus)
+
+**What was asked** (23 November 2026): "put, in very small writing, the actual file names of each audio region onto the region, perhaps
+starting from the top left corner. Just so I can identify which physical file each audio clip refers to" (for the next build); then "an
+'import source tracks to project folders' button. Basically if any audio file is being used by fermata that isn't in its own project folder
+system, it will copy a version into them and use that copied files, rather than the original. For example, if a user imports files but
+doesn't copy them over. The user has the option to copy them over at a later time."
+
+**(1) The file names** (`src/ui/ClipName.h`, fermata only): `clipname::draw (g, clip, file, visibleLeft)` - the file's name in 9.5 px type on a
+dark strip (0xb0000000, as the take strip's words) 2 px in from the clip's top-left; x is the larger of the clip's left and the visible
+timeline's left (`viewport.getViewPositionX() + kNameW`), so a clip that starts off screen still shows its name; cut with "..." to the clip's
+width; nothing when the clip is under 22 px high or leaves under 26 px. It returns before measuring when the strip is outside the paint's clip
+(the playhead's narrow repaints measure nothing). Edit window: a pass of its own after the crossfades (which are drawn over the pieces' starts),
+every piece on every track but LTC; overdubs after their frame. Take window: after each take track's frame, above the DUD / Bar strip (its 16 px
+are taken off the clip's height when the take has one).
+
+**(2) Import source tracks to project folders** (`src/core/AudioGather.h`, header only, shared folder but fermata only; the dialog
+`GatherAudioDialog` and `fixtools::gatherAudio` in `FixTools.cpp`; Project menu item 25). `gather::plan (Project&)`: every file played from
+outside `projectFolder()` (`isAChildOf`), once each by full path - take files (`TakeFile::file`, first, so a take's file goes to
+`takeFolder (window)`), then edit pieces, overdubs and visual guides of every edit and its frozen versions (`withVersions`) - into
+`audioFolder()/From elsewhere` when no take plays them (the folder Create copy of entire project uses for such files). A name taken (on disk or
+by an earlier item) gets " (2)" ... Missing files are listed, not planned. Waiting files (Export for Processing) are not touched: they are the
+other program's. `gather::copy (plan, progress)` (any thread): free space checked (the plan's bytes + 200 MB); each file copied into a
+`juce::TemporaryFile` beside its place with a CRC-32 (`projectcopy::detail::crcUpdate`) of what was read, read back and compared, its date set
+to the original's, and only then renamed into place; on a cancel or any failure every copy made so far is deleted ("Nothing was changed").
+`gather::apply (Project&, plan)` (message thread): only for the project the plan was made for; every reference whose path is a planned original
+and whose copy exists is pointed at the copy (take files - `verified` cleared on those takes, so the next open looks at them -, pieces,
+overdubs, guides, frozen versions too); then `structureChanged`, `undoReset`, `keepAllWindows` - as `relinkAudio`, not an undo step and not a
+change the quit box asks about. The dialog: `app.saveNow()` before; the copy on a job (progress, Cancel); at the end, if the project was closed
+(or another opened) or a recording started meanwhile, the copies are deleted and nothing changes; otherwise `stopPlayback`, `apply`, a save
+keeping every window, every copy logged. Closing the dialog while it copies stops the job (`JobDialogBase` releases it) and its `ifGone`
+deletes copies that were finished. The multitrack import's summary (when linking) and Import AAF's summary now name the menu item.
+
+**Checked** (Linux, JUCE 8.0.9, trial builds only): the core tests (ALL TESTS PASSED, with the new 3.62.0 section); fermata compiles and links
+(fermata:Live's build is unchanged: it does not include `AudioGather.h`). On screen (Xvfb, the scratch `gathertrial/mkgather.cpp` project): the
+names in both windows, the off-screen start keeping its name at the left edge, the menu item, the box, the copy, the saved `.fmtake` / `.fmedit`
+paths, the second try. Not checked: MSVC (GitHub builds it), a copy of many gigabytes, a cancel from the window (the core test cancels).
+
+## 3.61.0: the knock weighting; the same box at the end of every export; the listening copy's instructions, names (23 November 2026, with Claude Opus)
+
+**What was asked** (23 November 2026): (1) "some stand knocks and bangs don't register properly as black/dark as they are a little too quiet,
+I want the user to be able to weight the colours so that a quieter level of knock triggers the dark/black colour ... in the same way that the
+waveform button can have a menu about how heavy the waveform display compression is" (and fermata:Live to have the coloured waveforms - see
+LIVE-DEVELOPMENT-NOTES 0.10.11); (2) "ANY bounce out or mastering function where fermata writes new files ... all bouncing out should show a
+dialogue box saying what has been exported, what it's called and where it is. Clicking OK should make the progress bar ... empty and show
+'Export Complete' until a new export is started again"; (3) the listening copy: the "What was said about each version ..." text into "a little
+popup window that opens the first time ... All the instructions of how to use it are there ... an 'Instructions' button"; "a user HAS to insert
+their name ... before they can comment"; "allow the editor in fermata to put their name in ... by their name and then in brackets (Piece
+Editor)". Also asked: could an MBIT+ dither be added (answered, nothing built: MBIT+ is iZotope's own; see the delivery message).
+
+**(1) The knock weighting** (`knockweight` in `src/ui/WaveColor.h`, shared). Black at Normal is unchanged (more than half of a block's energy
+below 100 Hz, decided when the colours are worked out, so the stored colour is black). Each block now also keeps its share below 100 Hz as a
+byte (`WaveColorData::low`, from `BlockAnalyser::colour (..., &lowShare)`, 0 for silence), so a weighting is applied when DRAWING
+(`knockweight::shownAt`), at once and without working anything out again. A weighting (Light / Medium / Strong: 30 / 18 / 8 %) makes a block
+black when (a) its share is above that, (b) its energy below 100 Hz (level squared times the share) is at least 2.5 times the block before's, and
+(c) it is above -60 dBFS. (b) is what keeps a sustained bass note (organ pedals, double basses) in its colour: a share-only threshold blackened
+a 55 Hz note at half the melody's level (16 %) as readily as a knock; only a note's sudden start can turn its first block black. (b) also
+passes a knock that fell across two blocks: when the block before is itself under the weighting's share, the block is black if it is 2.5 times
+the block two before AND the block after has already fallen below half of it (a knock dies away; a bass note fading in, which also rises over
+two blocks, does not - so `shownAt` looks one block ahead there, and while recording the newest block waits for the next).
+
+**Where a knock falls in a block.** The colours' FFT window (Hann, 4096) hears a block's middle fully and its edges hardly at all. On screen
+(the Knock Trial project: knocks of 0.10 / 0.18 / 0.28 / 0.45 under a four-note chord at 4 / 8 / 12 / 16 s) Strong caught only the 12 and 16 s
+knocks: the 8 s one lay three quarters into its block and measured 2 % and 5 % in its two blocks; in the middle of a block the same knock
+measures over 20 %. So `BlockAnalyser::colour` takes `before` (the kBlock / 2 samples before the block) and also measures the share over a
+Hann window centred on the block's START edge (`edgeShare`: the bins below 100 Hz by Goertzel - 8 or 9 of them - and the total from the
+windowed samples by Parseval, so no second FFT), keeping the larger share. The two windows overlap by half, so every moment is heard at half
+strength or more by one of them. The block's colour and Normal's black still come from its own window alone (Normal is exactly as before).
+The callers give the half block before: `WaveColorCache::analyse` (the block before, kept), `LiveWaveColours` (read again from the feed's ring;
+nullptr when the ring no longer holds it - its live colours still match the file's exactly: the 3.59.0 test, shares 0 / 255 apart) and
+fermata:Live's `LiveColours` (each batch is read from half a block earlier). The test (`knock.cpp`, scratch): a knock under the chord at 16
+places across a block is caught at 0.10 by Strong at 12 places (Medium none), at 0.18 by Medium at 14 and Strong at all 16 (Light none), at
+0.28 by Light, Medium and Strong at all 16; Normal at none; never more than two blocks; a 55 Hz organ pedal fading in over half a second
+(starting at four places in a block) is never black at Normal, Light or Medium, and one block at most at Strong (its menu line says so). Where it is drawn: `WaveColorData::colourFor` (every window drawing a file's colours), `LiveWaveColours::colours` (fermata, while
+recording), fermata:Live's `LiveColours::colours`. The colour file (`.fwcol`) gains the shares at its END, one byte a block: an older program
+reads the colours and levels and stops; this one, reading a file without them, returns nothing and the file is worked out again once (so the
+weighting works on old takes too - their colours come back over a moment the first time). `AudioEngine::LiveFeed::low` (shared core) carries the
+shares while recording, handed over with the colours (3.59.0). In fermata: `AppContext::waveKnock` / `setWaveKnock` / `showWaveColourMenu`
+(settings `waveKnock`), `RainbowButton::onMenu` (shared `Uikit.h`) in the take and edit windows, one black dot on the button per step;
+choosing a weighting switches WaveColour on.
+
+**(2) The box at the end of an export** (`src/ui/ExportDone.h`, fermata only): `exportdone::describe` (what, each file's name - 15, then how
+many more - the folder, or each folder when there are several, e.g. stems; notes), `show` (title, Show the files / OK, a callback when it is
+closed whichever way), `barDone` (the value to 0, the bar's text "Export complete", shown) and `barStart` (the percentage again). Used by
+Bounce Out (`BounceComponent::finished`), the Mastering window's masters / DDP / listening copies (`showDoneBox`: the success path now goes
+through `exportdone::show`; a stopped export keeps its own box) and Atmos (`atmosFinished`), Export AAF and Export for video edit (their bars
+now stay shown at the end, at 100 % under the box). The three Mastering exports share one progress value: barDone sets it to 0 for all three
+bars, and only the exported one says Export complete. The Mastering window's own renders give no box (they are not exports and start by
+themselves).
+
+**(3) The listening copy** (`src/core/ReviewPageTemplate.inc`, shared, with `ReviewPage`): the three explanation paragraphs and the hint beside
+Add a comment are gone from the page; a `<dialog id="help">` holds all the instructions (listening, commenting, the conversation so far,
+saving and sending back). It opens at start when `fermata-review-help-seen` is not in the browser's storage (then set), and the Instructions
+button in the header opens it again. `openComposer` (Add, the C key, Reply, Change) needs a name: `needName` marks the name box red, focuses it,
+says why; `nameState` dims Add and writes the hint beside it. The editor's name: `Spec::editor` (from `MasterJobSpec::editorName`, from the
+Listening copy tab's new **Your name** box = the setting `editorName` the edit window's note dialog already used) is written into the page as
+`META.editor`; at start every editor note's `who` becomes "Name (Piece Editor)" (a note written as "Editor" or with no name takes the
+page's name); the "editor" tag is gone; the line names above the picture read "Edit N: Name (Piece Editor)" and the column of line names
+widens to its longest name (104 px to 260 px) - each piece of the template stays under MSVC's 16 kB string limit (largest 7.8 kB).
+
+**Checked** (Linux, JUCE 8.0.9, trial builds only): the core tests (every core object rebuilt: ALL TESTS PASSED); `knock.cpp` (scratch: the
+weighting, the 16-place sweep, the organ pedal fading in, the colour file - all pass); `livecol.cpp` (3.59.0's, now also comparing the
+shares: 0 / 255 apart); both programs compile and link. On screen (Xvfb): the knock trial at each weighting (see CHANGELOG), the menu and
+the dots; Bounce Out's box and the bar after it. The page: `review361/page.cpp` writes a page with a history and an editor's name, and
+Playwright (`shoot.py`) checked the Instructions box (first visit only, the button), the name rule (marked, the status line, Add enabled
+once named) and the editor's name in the history and the gutter (182 px). Not checked: the other exports' boxes on screen, the Listening
+copy tab's name box on screen, MSVC (GitHub builds it).
+
+## 3.60.1: ST L / ST R between the two names (23 November 2026, with Claude Opus)
+
+Asked for on 23 November: "make sure it goes in the middle directly between the user insertable name and the ASIO derived name". `InputRow::
+resized`: the name box has the display's width again; the tag (30 px wide, 9 - 12 px high as the squeeze allows) is centred across the display
+and vertically half way between the bottom of the name's line of text (`alias.getY()` + its font's height) and the top of the driver name's
+text. Checked on the Linux trial build (inputs 1 and 3 linked).
+
+## 3.60.0: automation snap, values and boxes; the meter bridge's used I/O; the input strips' long meter; stereo-linked preamps (23 November 2026, with Claude Opus)
+
+**What was asked** (23 November 2026): in the edit window's automation, (1) the area showing a lane's name to show its current value at the
+playhead; (2) a per-lane snap button, on by default: "click anywhere in the automation lane and the point automatically places itself at the
+value that it was already set at ... keep the mouse clicked and move it or click on it again to move it up and down. It should also snap to the
+value of other set points"; (3) each point's value permanently in a small box beside it, the boxes that would overlap left out (only those).
+Then, in the same build: (4) a tick box in the meter bridge to show only the used I/O - outputs with routing to them, inputs "linked to an actual
+strip in the mixer", following changes by itself; (5) the input strip's meter to run the strip's full length (the user's picture: a strip with
+no preamp controls, a short meter under an empty space); (6) stereo-linked preamps: right-click a strip, "Make left channel of stereo input",
+then click the right channel, which takes the left's settings; "no other effect on the way fermata handles the channels, just the preamp
+controls". And a GitHub question: "Artifact storage quota has been hit" on the build.
+
+**(1) The value at the playhead** (`EditWindow.cpp`, the name column in `paintAll`): `headSeconds` (the moving playhead while this edit
+plays, else the cursor) and `laneValueAt` (the lane's `valueAt`, stepped for a switch; no points: `controlNow`, what the lane plays); the
+text (`shortValueText`, with " dB") is drawn bold gold at the right-hand end of the lane's label box, the label taking what is left. The name
+column is already repainted on every timer tick while the edit plays, so it follows the playhead.
+
+**(2) Snap** (`AutoLane::snap`, shared; saved only when off). The magnet (`snapRect`, `drawSnapButton`) sits between the label and the padlock
+(the label box is 19 px narrower). With snap on, `automationMouseDown` puts a new point at `valueAt (time)` - nothing the lane plays changes -
+and every drag of a point (new or clicked) is relative (`snapDraggedValue`): `autoVirtY` starts at the point's own height and moves by the
+mouse's movement (Alt: a tenth), so a point put on the line by a click far above it does not jump to the mouse. The catch: the value of any
+other point of the lane, or the drag's starting value, within a zone of `clamp (1, 3, cap * px per unit)` pixels (cap 1.5 dB / 5 % pan / 0.02
+of a plug-in's range): at the default row height (52 px: 0.58 px per dB) that is the one pixel row nearest the target, so a value just beside
+another can still be set, and since the virtual height moves in whole pixels from the start, the start value is caught for a wobble of a pixel.
+While caught, a dashed white line runs across the lane at the value and the drag box has a white border. A lane's first point (no points yet)
+goes where its control stands, as in 3.48.0; with snap on the drag then moves it from there (`autoDragHold` only with snap off). Snap off:
+exactly the old code.
+
+**(3) The value boxes** (`paintPointValues`): per point, text from `shortValueText` (no " dB"; a plug-in's own words, else 0.000), a box
+13 px high above-right of the point (below the line when it would leave the row's top; on the left near the window's right-hand edge). A box
+is left out when it meets another box or another point's dot (10 px); the rest stay. The decision for a point only involves points within
+`kReach` (250 px) of it, and every point within that reach of the clip is considered, so a partial redraw (the playhead's strip) draws the
+same boxes as a whole one. The dragged point's box is left out (its big box shows). Rows under 26 px: no boxes.
+
+**(4) The meter bridge** (`MeterBridge.h`, fermata only): `usedInputs` - every channel of every track (`TrackDef::inputOf`); `usedOutputs` -
+for every mixer, each Ext Bus's `outFirst` + its speaker channels and a surround monitor bus's headphone pair (as `Project::outputFedBy`), the
+talkback pairs (an output and the next), the click's and the pitch pipe's outputs, LTC out when on. The cells keep the index they show
+(`inIdx` / `outIdx`) for the peaks and their numbers. A 2 Hz timer compares the used lists with the shown ones (the routing changes without
+a message: `outFirst` is an atomic). The tick is kept in the user settings (`bridgeUsedOnly`).
+
+**(5) The input strip** (`MainWindow.cpp`, `InputRow::resized`): with no preamp controls (`! preampShown`) the meter and its scale fill the
+height the gain caption, knob, readout, keys and meter took, the monitor keys at their usual place at the bottom; no GAIN caption.
+`desk::DeskScale::fine` (shared, off unless set): on a scale 180 px or taller, marks at 0, -3, -6, -9, -12, -20, -30, -40, -50. Strips with
+preamp controls are unchanged (the knob and keys fill them; a longer meter there would need wider strips).
+
+**(6) Stereo-linked preamps** (shared: `Project::preampLinks`, `preampPartner`, `isPreampLeft`, `linkPreamps`, `unlinkPreamps`). `setPreamp`
+applies the settings to the input and, in a pair, to its partner (each keeps what its own hardware can do: `lineOnly`, `steppedPad` ...), and
+sends both to the hardware; so the main window's keys and knob, the Stream Deck (`RemoteDesk`) and the control surface all move both.
+`adoptPreamp` (what the hardware reports by itself) is not copied, so a change made on the device's own page does not bounce. `linkPreamps`
+drops any pair either input was in, adds (left, right) and sets the left's settings again (the right takes them). Saved as `"preampLinks"`;
+on loading, a pair with an input out of range, or one that would share an input with another, is dropped; one whose input the driver no longer
+has does nothing (`preampPartner` checks the range). In the main window: the strip's right-click menu (`InputRow::mouseDown`, listening to its
+children - not the keys, the knob or the readout; the name box's own menu is off), "Make left channel of stereo input" (only on an input with
+preamp controls) or "Unlink stereo input"; `MainComponent::startStereoPick` lays `StereoPickOverlay` over the inputs: L on the left strip,
+R under the mouse, a banner; a click on a strip with preamp controls links (one without is refused and the pick goes on); Esc, a right-click or
+the left strip itself cancels; the wheel still scrolls the strips. A linked strip shows ST L / ST R (with the partner in its tooltip).
+
+**GitHub** (the user's build log): the build compiled; `upload-artifact` failed with "Artifact storage quota has been hit". A free account's
+private repositories have 500 MB of artifact (and package) storage, and downloads are kept 90 days by default. Advised: delete old artifacts or
+runs, set the repository's artifact retention lower, wait for the recount (GitHub says 6-12 hours; reports vary), re-run the job. The workflow
+now keeps each build's downloads 3 days (`retention-days: 3`). The user's log shows `upload-artifact@v4` where this repository's workflow has
+`@v6`: the workflow on GitHub may be older than this copy - this delivery's workflow replaces it.
+
+**Checked here:** the core tests, sections "3.60.0 automation snap" and "3.60.0 stereo-linked preamps" (all pass), and the undo hash's list
+("lane snap off"). On the Linux build with a trial-only `AppContext` (fermata:Live's test signal device, and a pretend preamp driver that
+controls inputs 1 - 8 and logs what it is sent) on a trial project (`mksnap`: four tracks, lanes with points far apart and close together, one
+lane with snap off): the values at the cursor (10 s: PnR -5.6 dB on its slope, pan L43, Solo -6.0, Spots -10.0); a click near the top of
+PnC's lane at 20 s put a point at -3.0; a new pan point at 117 s (R30) dragged 6 px down was caught at C (dashed line, white box); the
+boxes (Solo's four points 1 - 1.5 s apart: none at 12 px per second, all four after zooming in; Spots' points 0.25 - 0.3 s apart: left out at
+both); inputs 9 - 16 with the long meter; inputs 1 and 3 linked (the log: input 3 sent 11.0 dB 48V PAD; then 19.0 dB and LC sent to 1 and 3),
+ST L / ST R, the unlink item; the bridge's tick (4 of 16 inputs, 2 of 2 outputs). In the trial, the meter bridge's window took clicks over
+its area after it was closed (the trial window manager): the lanes were tried outside it. **Not checked:** Windows, real preamps (Hapi, MT48,
+Anubis), the bridge following a routing change while open (its 2 Hz check), the Stream Deck and the S1 moving a linked pair.
+
+## 3.59.0: WaveColour while a take records (23 November 2026, with Claude Opus)
+
+**What was asked** (23 November 2026, after 3.58.0): "the coloured waveform does work in the take window once the recording is finished, but
+I want to see the colours live as they are being recorded". A take that records is drawn from the engine's live waveform (`LivePeaks`), which
+has no colours; WaveColour (`WaveColorCache`) colours finished files from the disk. fermata:Live already colours while it records
+(`LiveColours`, from the recorder's chunks on the drive); fermata's files cannot be read while they record (their header is refreshed every
+10 s), so the sound is taken in memory instead.
+
+**The feed** (`AudioEngine::LiveFeed`, shared): per recorded track, `RecTrack::feed`, made in `startRecording` when `setLiveFeeds (true)`
+(fermata: `AppContext::setWaveColour`). The audio thread adds the mean of the track's first two channels (what `WaveColorCache::analyse`
+takes from a file) wherever the file and the live waveform get audio: `deliverFromRing` (session mode, the pre-roll first), the direct path,
+`fillDeviceGap` (silence), and the direct path's outsize block (`writer->skip`: silence - the live waveform now gets it too, so it stays in
+time with the file). So the feed's sample k is the file's sample k. The ring is about 1.5 s in whole 4096-sample blocks of
+`std::atomic<float>` (relaxed); the writer stores `begun`, a release fence, the samples, then `count` (release); `read` loads `count`
+(acquire), copies, an acquire fence, then checks `begun` - false when the samples were not all there, or the writer had started over them
+(the reader fell behind). At Stop the message thread delivers the rest (the audio thread has left the take) and sets `ended`; a file that
+lost sound to an overrun (`samplesLost`) marks `gap` (its file has silence where the feed has sound). The finisher sets `fileDone` once the
+writer is finished (a failure there marks `gap` too). The feed also holds the colours worked out (`argb`, `level`, `complete`, `gap`, under
+its `lock`). `getLiveFeed (track, take)` and `liveFeeds()` hand out shared pointers (message thread): the session can go while the colours
+are still being worked out.
+
+**The colours** (`src/ui/LiveWaveColours.h`, fermata only; `AppContext::liveColours`): one thread at low priority. The take window's timer
+calls `watch (engine.liveFeeds())` while a take records or is being finished (WaveColour on); each new feed is a job from sample 0. Every
+40 ms (or at once while there is work) each job takes the whole blocks that have come in, up to 32 at a time, and runs
+`WaveColorCache::BlockAnalyser` on them (the files' own analysis); a block the ring no longer holds is left unknown (argb 0, `gap`) and it
+goes on from the oldest block still there. After `ended`, the last part-block is padded with silence (as the files' are) and the feed is
+`complete`. `drawLiveWave` asks `LiveWaveColours::colours` for its pixel columns (the loudest block in each, the plain colour where nothing
+is known yet) and hands them to `fillEnvelope`, once per track for all its lanes. **The hand-over:** `AppContext::takeInFinishedTakes` calls
+`handOver (files)` after `forgetWaveforms` (which drops the files' old entries); a complete feed with no gap whose `fileDone` is set goes to
+`WaveColorCache::put` (kept as the file's colours, saved in the Waveforms folder; a waiting request dropped) at once, or from the thread (via
+the message thread) as soon as it is complete. With a gap it is dropped and the file is coloured from the disk as before (`holdOff` keeps
+that until no take records).
+
+**Checked here:** the core tests - "3.59.0 the live feed for WaveColour while recording" (the ring: stereo mean, mono, `addSilence` short and
+longer than the ring, `read` refusing what has not come or was written over; a take in session mode with a 1 s pre-roll: no feeds while they
+are off, two while on, `ended` at Stop, `fileDone` once finished, the engine letting go at the reap, and the last 8192 samples of each file -
+the stereo one as the mean of its two channels - equal to the feed's within 24-bit steps). `scratchpad/livecol/livecol.cpp` (not in the
+repository: it needs `juce_graphics`, which the core tests do not link): the engine recording a sweep with noise, thumps and silence in real
+time, `LiveWaveColours` watching - 82 of 82 blocks coloured while recording, `colours()` giving changing column colours; after the finish
+and `handOver`, both files' colours identical to `WaveColorCache`'s own analysis of the files (0 blocks different, levels within 1.5e-8); a
+take watched 4 s late: `gap`, its first blocks unknown, not handed over; `setLiveFeeds (false)`: no feeds. **On the Linux build:** a copy of
+fermata built for the trial only with fermata:Live's pretend device (`TestSignalDeviceType` through `GuardedDeviceManager::makeRealTypes`;
+not in the repository) - WaveColour on, 7 tracks armed, Rec: the take's waveforms coloured as it recorded (input 1's 110 Hz red-orange with
+its clicks marked, up to 770 Hz green), and one second after Stop the finished take drawn from its files in the same colours, its `.fwcol`
+files written by the hand-over. **Not checked:** Windows, a real interface, and how much the colouring adds with 64 tracks at 192 kHz
+(about 3000 blocks a second: on a modern PC a few per cent of one core, at low priority).
+
+## 3.58.0: bus solo, Enter in the take window, a moving progress bar, faster WaveColour, the mixer's link, strip order and layout (23 November 2026, with Claude Opus)
+
+**What was asked** (22 November 2026), eight things: (1) soloing an Int Bus left lots else playing - only what feeds INTO the soloed bus should
+be heard (a track sent to the bus and also going to Main: its main output muted, its send kept); (2) Enter for ReTouch did nothing in the take
+window; (3) the denoise has no progress bar and looks hung - show progress "even if it's not real"; (4) coloured waveforms "don't show" in the
+take window; (5) strips selected with Shift, then Shift + Alt held: a change to one strip - the example, its fader output to another Int / Ext
+Bus - changes all of them; (6) move Int Buses, VCAs and non-main Ext Buses sideways (a bus next to the 8 strips that feed it); (7) M / S under
+the fader, a stereo track's two pans on one line ("small and fiddly" is fine, values are typed), the fader and its meter nearer the top and
+bottom of their area; (8) Reset peaks lower, above Phase scope.
+
+**(1) Solo** (`AudioEngine::processMixer`): three flags per node. `soloSelf`: its SOLO or a soloed VCA's. `soloAfter`: soloed, or fed (along a
+live send or output, forwards in the plan's order) by a soloed node. `soloHeard`: feeds a node that is `soloSelf` or `soloHeard` (backwards).
+A track plays (`soloOk`) when any of the three is set. Every send and output (`SendPlan`, outputs included) is open only when the node is
+`soloAfter` or its destination is `soloSelf` / `soloHeard` (`pathOpen`): a node upstream of a soloed one plays only along the paths that lead
+there. A soloed track, and everything after a soloed node, is as before; before 3.58.0 a node feeding a soloed one was opened whole.
+Test: the section "audio tracks, Int Buses and Ext Buses" (the Strings bus soloed: its tracks heard through it only, the Foldback send closed;
+the bus's output off or the send muted: silence; a soloed violin: everything it feeds).
+
+**(2) Enter** (`TakeWindowComponent::keyPressed`): `returnKey` with no modifier and marks 1 / 2 set on a take (or takes selected) clicks the
+ReTouch button, as the edit window's Enter does; otherwise it is passed on. In the hot keys list.
+
+**(3) Progress** (`JobDialogBase`, `src/ui/SpectralWindow.h`, shared): the timer notes when `job.progress()` last moved; after a second
+without, `progressValue` is -1 (JUCE's ProgressBar then runs its moving stripes) and the bar's text says "Working... N s" (seconds since
+`runJob`); real progress shows again as soon as it moves. Every job dialog (ReTouch, Noise mode's denoise / de-click / de-hum, the Fixer's
+ReTouch in fermata:Live) gets it.
+
+**(4) WaveColour** (`WaveColorCache`, `src/ui/WaveColor.h`, shared): not reproduced - the take window colours its takes on the Linux build
+(`TakeWindow.cpp` draws with `app.waveColourOf`, as the edit window). The likely cause is time: one worker, oldest request first, for the
+hundreds of files of an orchestral take window. Now: requests go into a queue (a file asked for again moves to the back), each worker takes
+the newest first (what was drawn last is on the screen), up to `setWorkers` workers (fermata: CPUs - 2, 1 - 4; fermata:Live: 1), each with its
+own `AudioFormatManager`, in a low-priority pool made at the first request; `holdOff` (fermata: `engine.isRecording()`) makes them wait;
+`clear()` empties the queue too.
+
+**(5) The link** (`StripGang`): `forSelectedOthers` (no key check, for a choice in a list that opened with the keys held) and `othersNow`
+(ids, for a menu answered later). `StripOutputRow`: `OpenAwareBox` notes in `showPopup` whether the keys are held (`linkAtOpen`); `choose()`
+and the OUT button give the linked strips the same `outDest` / `outOn` (`linkApply`, set by `ChannelStrip`). `LowCutKey::linkedNow` /
+`linkedRefresh`: LC on / off and polarity to the linked strips; the panel (`LowCutPanel::setLinked`, captured when it opens) sets their low
+cuts too ("+ N linked" in its title). The + menu adds the same send to the linked strips (one that already sends there keeps its level).
+`ColourPickerPanel` takes `also` (more channels): the coloured bar with the keys held (`StripBase::colourAlso`), and "Colour of the N selected
+strips..." in a selected strip's plate menu. `gangRefresh` refreshes LC and the output row too.
+
+**(6) Strip order** (`src/core/StripOrder.h`, shared; `MixerState::stripPlaces`, saved as `"stripPlaces"`): `itemsOf` lists a mixer's strips
+in the usual order - tracks (hidden ones too, so a place after one holds), Int Buses, Ext Buses, VCAs (`shown`, `movable`: not tracks, not an
+Ext Bus ticked as main in this mixer). `order` takes out the strips with a valid place (movable, its anchor here or null) and puts each back
+right after its anchor (several after one anchor in the order of the list; a circle at the end). `moveAfter` keeps the anchors unique: the
+strips that followed the moved one take its old left neighbour, the one that followed the new anchor follows the moved strip - so nothing
+else moves on the screen. `backToUsual` and `forget` (strips going: a place after one takes the nearest strip before it that stays, in the
+order shown) the same way; `Project::forgetStrips` runs it from `removeTrack`, `removeEmptyTracks`, `removeBus`, `removeVca`; the stereo join
+moves places after either mono track onto the stereo track. The window (`MixerComponent::rebuild`) builds the strips in `order`'s order;
+movable strips get `StripBase::onMoveDrag` (a press on the bar or plate arms it; 6 px sideways starts the drag, `beginDragAutoRepeat`; a click
+without a move opens the colour picker on release - a plate's single-click timer waits for the release while the button is held),
+`onMoveCommand` and `isMoved` (the plate menu's two moves). `MixerStripsHolder::moveDrag` draws the gap (`paintOverChildren`), scrolls the
+viewport (`autoScroll`) and, let go, hands `MixerComponent::moveStrip` the strip left of the gap; the rebuild comes from the message loop.
+"Next to the strips that feed it": after the last shown track or Int Bus whose output or an active send goes to it (a VCA: whose `vcaMask`
+has it).
+
+**(7) Layout** (`StripBase::layoutFrame`, `FaderBlock::resized`, `ChannelStrip::resized`): bottom up - OUT, the post-fader slot, M / S, the
+fader, the pans. `StripLayout::panRows` is always 1: a stereo track's two `TypedSlider`s are side by side, each half the width less 4 px, the
+read-outs over them (24 - 34 px) with "PAN" between when 18 px are left. The fader's slider now covers the whole block: the travel runs from
+8 px under the peak read-out to 7 px over the reading (`travelFrom` / `travelTo`), the cap tucking under them at the ends; the meters (on the
+same scale) follow; the peak read-out takes clicks (`setInterceptsMouseClicks`) so a click on it does not move the fader. (The cap is 44 px,
+`MixerLookAndFeel::kCapHalf` 22, in the shared look: not changed.)
+
+**(8)** `MeterSettingsStrip::resized`: Reset peaks right above Phase scope.
+
+**Tried on the Linux build** (a made-up session: 8 string tracks sent to an Int Bus "Strings" and controlled by VCA 1, two winds, a stereo
+Omni, an Int Bus "Reverb", a cue Ext Bus): the layout (M / S under the faders, "L100 PAN R100" over two half-width sliders, +12 just under
+the peak read-out, -inf's cap tucked under the reading, Reset peaks over Phase scope); Strings dragged by its bar to between Cb and Fl (the
+gold line and the veil while dragging; no colour picker after); VCA 1 "Move next to the strips it controls": after Cb, with Strings
+following it; saved (`"stripPlaces"` in the mixer's .fmmix) and the same order after closing and opening; strips 1 - 6 selected, Shift + Alt
+held as strip 2's output list opened, let go, Reverb picked: all six to Reverb, the others not; Shift + Alt + double-click on strip 2's plate:
+the selection kept. Take window: a take selected and Enter: ReTouch opened; its scan showed the stripes and "Working... 3 s" .. "9 s";
+WaveColour on: the takes coloured.
+
+**Checked here:** the core tests - "audio tracks, Int Buses and Ext Buses" (the bus solo) and "3.58.0 buses and VCAs moved sideways" (the
+order, `moveAfter` keeping anchors unique, a track moved or hidden, `backToUsual`, saving, `removeTrack` / `removeEmptyTracks` / `removeBus`
+keeping the spot, an Ext Bus ticked as main, places that cannot count). **Not checked:** Windows (the Alt key held over a drop-down list, and
+the cursor while dragging); the colouring time with a real orchestral session.
+
+## 3.57.0: an import laid out like a take window; a window's takes onto another window's tracks (22 November 2026, with Claude Opus)
+
+**What was asked** (22 November 2026): an orchestral session of just under 50 mono files per take, some made into stereo tracks and renamed
+after the first piece's import. Every later piece's import made another set of about 50 tracks (the names no longer matched: "One set of
+tracks" failed on the renames, "Use the existing audio tracks" by order failed once pairs had become stereo tracks). Wanted: a choice in the
+import to copy a take window's track structure, names and stereo tracks; and (offered, accepted) a way to put a piece already imported on
+tracks of its own onto the first piece's tracks.
+
+**How the mics are known** (`src/core/TrackLayout.h`):
+- `layoutOf (project, window, naming)`: for every track the window has audio on, the names of the mics whose audio is there. From (1) the
+  take files' `sourceName` / `sourceName2` (the original file names, kept by every import and by "Make a stereo track"), read again with
+  `buildImportPlan` (the same reading as the import itself, so the names compare like with like), each name tied to the track and side its
+  file is on now; (2) the track's own name; (3) the mics remembered on the track (`TrackDef::mics`, `micsLeft`, `micsRight`: what was chosen
+  in an earlier list). A source name that appears twice in a take (the channels of one polyphonic file) is not used: it says nothing about
+  which channel.
+- Names are compared canonical (`canon`: words, lower case, single spaces) and reduced (`reducedNames`: words every name of one import starts
+  or ends with taken off - only with 4+ names, while every name keeps a word that is not a number or a side, and only if they stay distinct).
+- `match`: in order, the first that gives exactly ONE place wins (two or more: undecided, the person chooses): the same name; a mono file
+  whose name is a stereo track's with L / R after it (and a stereo file whose name is the two sides' without L / R); the same name without
+  take numbers at the end (two digits or more only - "Mic 1" keeps its 1); the end of the name, longest wins. Compatible places only: mono
+  file -> mono track or a side of a stereo track; stereo file -> stereo track.
+- `build`: the choices applied to the unjoined import plan - parts on a layout track get the key "@<track id>" (`mapTracks` mode 3 puts
+  them there; a key whose track has gone gets a new track of its name), the two sides of a stereo track one part (source + source2, or
+  `ImportPart::kOneSide` with `sourceRight` when a take has only one: silence on the other side, written by `copyImportFiles`). Two files of
+  a take on one place (or on a whole stereo track and one of its sides) are `clashing` and the import waits.
+- After the import the mics' names are remembered on the tracks they went on (`remember`: at most 32 each); every import sets
+  `Project::lastImportWindow`, which the layout choice offers first.
+
+**The import window** (`src/ui/FixTools.cpp`): the two tick boxes became the "Tracks:" choice (`importTrackMode` 1-4; the old settings
+`importOntoExisting` / `importByTrackName` carried over); mode 4 hides the pair list (the layout decides the pairs) and the track order
+button, and shows the window choice and the `PlacementList` (one row per import track: name, a box of places - the layout's tracks first,
+then the project's other tracks - and a note). The window is 780 x 760.
+
+**Moving a window's takes** (`MoveOntoDialog`, `moveTakesOntoWindow`; the Import button's menu and the track-name menu): rows for this
+window's tracks that the other window does not use; matched with the same `match` (a stereo track made from two files: its whole names
+first, then its two sides). A whole place: `Project::moveTakeClips` (as the 2.99.0 moves). A side: `stereojoin::planInto` / `writeJobs` /
+`applyInto` - the two mono tracks' files in THIS window joined into the existing stereo track; the pieces of edits made from these takes
+follow (whole-take files shared, other pieces their own file in Fixes); frozen versions are not touched (decided for moves, 3.47.0); the
+mono tracks stay (deletable once empty: offered afterwards). Refused: audio already on the stereo track in such a take or piece, parts out
+for processing, automation on the mono tracks in an edit with such pieces. An ordinary undo step (the tracks are not removed).
+
+**Found while trying the window here:** `joinBox`, `pairView`, `numBox` and `pieceBox` of the import window were never added as children
+(in every version in this repository's history): `setVisible` and `isVisible()` on a component without a parent change only its own flag,
+so `splitting()` and the pair joining worked with their defaults while nothing was shown. Now `addChildComponent`.
+
+**Tried on the Linux build** (a trial project: piece 1 from Pyramix-style files, renamed, Omni-L / Omni-R made into "Omni"): piece 2
+imported "laid out like" piece 1 - every file on its renamed track, the Omni pair one stereo file (left 0.15 / right 0.16 as written), only
+the new Celesta made a track, the mics remembered, `lastImportWindow` moved on; piece 3 (imported by name, 9 tracks of its own) moved onto
+piece 2's tracks with the move window, the pair joined, and the 9 empty tracks deleted when offered: one set of 18 tracks.
+
+**Checked here:** the core tests' section "3.57.0 an import laid out like a take window": the names, `reducedNames`, the four ways of
+matching, a remembered pick, `build` (joined pair, one-sided pair, clashes, left out), `remember`, the one-sided and different-length stereo
+files from `copyImportFiles`, saving and loading the new keys, and `planInto` / `applyInto` on a window with an edit (refusals, files,
+pieces, the edit's track list, Ctrl + Z). **Not checked:** the two windows on Windows; real orchestral file names (the matching is only as
+good as the names: the list is the safety net).
+
+## 3.56.0: timecode as MIDI - the Hapi's LTC_in and LTC_out through rtpMIDI (20 November 2026, with Claude Opus)
+
+**What was asked** (20 November 2026): the user installed rtpMIDI as Merging describe ("TimeCode Setup with Merging RAVENNA / AES67
+devices", the Windows - RTP-MIDI part) and has one session, "Hapi LTC I/O", with the Hapi's `LTC_in` and `LTC_out` streams as its two
+participants. fermata's LTC IN and LTC OUT only knew audio channels; they are to use those ports. The user plans to have Claude Fable
+go over the timing part afterwards.
+
+**How it works** (`src/core/Mtc.h`, header-only):
+- `MtcReader` (MIDI thread in, any thread out through a seqlock): quarter frames in order build the timecode of each sequence (the time
+  piece 0 was sent); every quarter frame after the first whole sequence publishes a reference - the timecode it stands for
+  (`baseFrames + qf / 4` frames) and when it arrived. Out of order (a gap, running backwards) waits for a whole sequence again. A
+  full-frame SysEx is a locate (`running = false`). 23.976 / 29.97 NDF (sent with the codes of 24 / 30) are told by the frames' real speed
+  measured over 6 s or more of unbroken running (threshold 0.05% below nominal; the two are 0.1% apart).
+- `MtcChase` (audio thread): an `LtcGenerator` jammed with `startExact` to the reader's time at the block's first sample, then left to
+  run on the audio clock (the Hapi and the PC share the Ravenna / PTP clock, so there is no drift to follow). The error against the
+  reader is averaged (one-pole, 0.02 a block) and the generator jammed again only when the average is over one frame; over 0.5 s it is a
+  jump and is followed at once. No timecode for 0.25 s: the generator stops and the block is silence (as a stopped LTC source).
+- The engine: when `ltcInCh == kLtcFromMidi` (input 255) and the port is open, `process()` makes that LTC into `ltcMidiIn` and hands
+  `in` on as a 256-pointer array with it as the last input - so the LTC track (input 255), the pre-roll ring and the lamp's `LtcLive`
+  take it as any input, with nothing else changed. The block's first sample is taken as heard one block before `process()` runs.
+- `MtcOutput`: the audio thread stamps where `ltcGen` is at each block's start (`positionSeconds`) with `mtc::now()`; a 1 ms
+  `HighResolutionTimer` extrapolates and sends each quarter frame as it falls due (sequences start on even frames), and a full frame
+  when starting or after a jump. `ltcGen` now runs for a MIDI port alone (into `ltcScratch`), not only for an output channel.
+- Project: `ltcInPort`, `ltcOutPort` (port names). `AppContext::applyLtc` opens the ports; the main window's lamp update tries a missing
+  port again every 30 updates.
+
+**For the Fable pass (the timing)** (done in 3.67.0 - see "3.67.0", above: the driver's latencies, a steadied clock, the offset and its
+measuring): where MTC arrives against the audio. Known approximations: (1) the block's capture time is taken
+as `now - block length`, without the driver's input latency or the converter's; (2) with the sample-rate converter (`RateBridge`) the
+engine's blocks are not one per device callback, so `now` jitters by up to a device block; (3) MTC out is stamped when the block is
+made, not when it is heard (output latency); (4) the rtpMIDI latency itself (2-5 ms in the user's screenshot) is not allowed for. All
+four are constant or near-constant offsets: an "offset" setting measured against LTC on an audio input would remove them.
+
+**Checked here:** the core tests' section "3.56.0 MIDI timecode": drop-frame numbering both ways; 25 fps quarter frames read back to the
+time they were sent; 30 told from 29.97 NDF by speed; 29.97 DF across a minute; a full-frame locate; LTC made from MTC with 2 ms of
+wobble decodes (with `LtcDecoder`) to within 1.5 frames of the MTC's time, every frame after the first 2 s. **Not checked:** any real
+MIDI port (none here), the Hapi itself, MTC out as a receiver sees it.
+
+## 3.55.0: the score - scans, printed bar numbers, clear paper, moving the marks, the marked PDF (12 November 2026, with Claude Fable)
+
+**What was asked** (11 and 12 November 2026, after 3.54.0's list of what it did not do): "I'd really like to have the scan or
+photographed in feature"; "the program can interpret bar numbers (it should be able to see the numbers and guess that they are
+bars, see the context of the bar lines and deduce that they are the size, font and regularity that means they are the bar
+numbers)"; "I don't mind the markers going over a bit of the text but it needs to be clear of the stave and notes. Ideally away from
+any text though, but maybe not always possible"; "I DO want to be able to print the score to a new PDF AND I want to be able to
+adjust the placement and size of the added markings". Agreed before building: the new PDF's pages are 300-dpi pictures with the
+marks sharp on top; a scan or photograph always arrives inside a PDF (no JPG / PNG scores).
+
+**The three real scores.** The user sent three scores to try it on, asking that they not be made public (copyright). They were
+used from a private folder of the session only and are **not in the repository, the tests or these notes** - do not add them, or
+anything cut from them, ever. What they were: (1) a choir score with a solo instrument, 8 pages, one nine-staff system a page, from
+MuseScore; (2) a four-movement orchestral score, 52 pages, 59 systems of up to 32 staves, from Sibelius; (3) a five-page scan (a
+title page and four of music, four and five staves a system) carrying the user's own pen marks. What they taught is in the
+sections below; the figures quoted are from them. The made-up scores of 3.54.0 (`mkscore.js`, thirteen sets of notes) stayed as
+the check that nothing drawn got worse, and a second script put them through what a scanner does (turned 0.7, 1.8 and 3 degrees,
+blurred, grey and speckled, bent like a book's page, bent and turned, scanned small and blown up, a shadow across the page, black
+and white only): 25 of 27 such pages came out right - the two that did not are the same case, an OPEN note in the top space of a
+SINGLE staff on a page both bent, turned and blurred, whose stem is taken for a barline.
+
+**A drawn page is left exactly as it comes** (`analysePage`: `trackStaves` on the page as it is, `isDrawnPage`). Its staves are
+level, so it is not turned and not flattened and the finder works on the very same dots as in 3.54.0. This matters: the scan code
+must never be able to harm a clean export. (The staff-following first read clean pages as slightly bent - a tie or a beam lying
+along a staff line makes that "line" fatter in a strip and moves its middle by a dot. The staff's middle is now the middle one of
+its five lines' answers, each strip's reading is the median of five strips, and a page where six tenths of the staves are level is
+a drawn page whatever the rest say.)
+
+**A scanned page** is one whose staves are not level:
+- *Ink* is judged against the paper round about (`Ink`: the page in squares, each square's paper its own light grey), so a shadow
+  or grey paper is not ink. On a drawn page that is the one threshold it always was.
+- *Turned upright* (`tiltOf`, `levelled`): by the angle at which its UPRIGHT strokes - barlines, stems - fall most sharply into
+  single columns. Not by its staff lines: a bent page's staff lines climb without its barlines leaning, and turning it by the
+  staff lines' climb made every barline lean (a nine-pixel smear down a system; that was the first version, and it broke bent
+  pages). On the scan sent, four of the five pages needed no turn at all - only their staves bend.
+- *Each staff laid level* (`trackStaves`, `Warp`, `flattened`): the page is read in upright strips; in a strip a staff is five
+  level lines the same distance apart; a staff is followed from strip to strip (`StaffTrack`), and the dots of the page are moved up
+  or down so that each staff lies at its own middle height, the paper between two staves moving with them. Only up and down: the
+  barlines stay where they are across the page. Traps met: a staff lost for a stretch comes back as a new track (joined if it
+  carries on from where the first was going - and only then: five hairpins above one another are a "staff" in a strip, and a
+  hairpin's line one staff-space above a staff makes a second five with the staff's top four lines, which is why the staves already
+  being followed take their five first); beyond a track's two ends the staff goes on as it was going (else the first centimetre of
+  every staff stays crooked and the system's left edge is found late).
+- *After that it is the same finder*, with three allowances on a levelled page (`strokesOf (..., flattened)`): each side of a stroke
+  is looked at from where the five lines really are just there (they still step a row here and there); a blurred stroke's grey edges
+  are not "ink beside it" (its skirt); the line that joins a system's staves is followed down from row to row (`joinedAtLeft`).
+- What is found is put back where it is on the page as it came (`Turn::toPage`, `Warp::dyAt`).
+
+**Stems, again.** The stem test of 3.54.0 (ink beside the stroke on ONE side) now also applies in systems of several staves - only
+strokes with clear paper beside them, or that run on to the next staff, vote for a barline. That is what removes the **4 over 4**:
+on real score (1) the two 4s' uprights, one above the other, made a stroke the whole height of all nine staves at one place, and
+every number after it was one too high. A 4 has ink on BOTH sides in every space (`crossed`) and is fat (`fat`); a tie has ink on
+both sides in one space. A note's head is told from a tie by how much of the space it fills (`heavy`: a tie's end beside a barline
+climbs through half the space - at 55 % real barlines with ties lost their votes; it is 80 %), and an open head on a blurred page
+by its two arcs hard against the lines above and below (`arcs`).
+
+**The printed bar numbers** (`readNumbers`, `ScoreDigits.h`, `Map::bars`).
+- *Seen*: above a system's top staff, every separate shape of a digit's size (0.8 to 3.4 staff-spaces tall); one to four in a
+  row, level, with nothing of a letter's size beside them (a word has letters either side; a boxed number has its box), standing
+  over the start of a bar. Each shape is brought to a 12 x 18 grid and laid over 206 drawn digits (`ScoreDigitShapes.inc`, made by
+  `tools/make_digit_shapes.py` from 92 free fonts - TeX Gyre Schola for Century Schoolbook, Termes for Times, Pagella, Bonum,
+  Heros and others, upright, italic and bold; near-duplicates left out). `Page::reads` keeps what was seen.
+- *Believed* (`Map::bars`): a number seen is a bar number when it is what the count says there anyway, or when another number seen
+  within 80 bars differs from it by exactly the bars between them. Nothing else is. That is the whole defence against a tempo's 88,
+  a tuplet's 3, a page number and a misread digit, and on the real scores it was enough: score (2) gave 54 of its 55 printed
+  numbers right and two stray numbers, both ignored; the scan gave ten of eleven, one misread (31 as 11) and one of the user's own
+  pen marks read as a 9, both ignored.
+- *What a believed number does* where it differs from the count: lower, and counting back reaches 1 at a system's start - a new
+  movement (score (2)'s four movements numbered themselves: a movement's first line prints no number); the same but 1 falls on a
+  system's second bar - a pick-up bar, numbered 0; otherwise the count takes the print from there and the bar is marked
+  (`Bar::jump`, the orange "!" in the Bars view). The user's `NumberFix` wins at its bar; `Map::useReads` switches the reading off.
+- The digit table is DATA, generated: change the script and run it, never the .inc by hand. If a score's bar numbers are in a type
+  the table does not know, the answer is another font in the script's list.
+
+**The paper above a system** (`Band`, `bandAbove`, `placeAbove`). A grid of cells a third of a staff-space wide, from the system's
+top line up to the system above (or 16 spaces): 2 = music - what stands up out of the top staff, followed up each column of dots
+until there is clear paper for 1.25 spaces, and what hangs down from the system above; 1 = other ink (words, numbers); 0 = clear.
+`placeAbove` puts a mark's block as low as it can go where it covers no music and no block already placed, a cell of other ink
+costing as much as six cells of climbing, up to eleven spaces up. Never on music; over words only when clear paper is out of reach.
+The band is kept in the bars file (packed with zlib, then base64: about 1 kB a system).
+
+**The marks are laid out in the page's own measure** (`ScoreComponent::layoutOf` -> `MarkDrawn`; x as a part of the page's width, y
+of its height; text widths from a 100-pixel font, scaled). That is what makes the window at any zoom and the saved PDF agree.
+`laid` holds a page's layout until the brackets, the bars or a look change. The user's changes are `Map::looks` (`MarkLook`: the
+bar's anchor and kind; `moved` with `dx`, `dy` from the top of the bar's barline; `scale`) and `Map::markScale`; moved brackets take
+their places first and the others are placed clear of them. The mouse: a press on a bracket sets
+`pages.setViewportIgnoreDragFlag (true)` so that the drag is the bracket's and not the page's (the viewport looks at that flag on
+every drag event); under four pixels of movement it is still a click.
+
+**The marked PDF** (`saveMarkedPdf` -> `startExport` on the message thread, `runExport` on the worker; `src/core/PdfWrite.h`). The
+shapes are made first, on the message thread, because they need the fonts: each bracket's rectangles, the pale patches, and each
+number as the OUTLINES of its glyphs (`GlyphArrangement::createPath`) - so the PDF needs no font and looks as the window does.
+The worker (the one thread that may use the PDF reader) draws each page at 300 dots to the inch (less for a page so big that the
+picture would pass 4200 dots), and `pdfwrite::Writer` writes it: PDF 1.4, per page a grey picture packed with Deflate, a drawing
+and the page; the file is written beside its place and moved there when whole (`TemporaryFile`). 52 pages: 11 MB, well under a
+minute here. `PdfWrite.h` knows nothing of juce's drawing (the core tests link without it): the window turns paths into its
+`moveTo / lineTo / curveTo`. Checked here with `pdfinfo` and `qpdf --check`, and by drawing the result again.
+
+**Tried in the Linux build under Xvfb**, the three real scores each put on a trial project's edit: (1) 44 bars, the seven printed
+numbers read, 44 given to the take window; the brackets clear of the fermatas, the tempo mark and the running title; a bracket
+dragged, the A key pressed twice, a bracket's menu, "This bracket smaller"; the marked PDF saved (8 pages, 0.9 MB), the dragged
+bracket and the sizes in it as on the screen. (2) 52 pages in about 40 seconds (with the slow stand-in page drawer), 509 bars, 54
+numbers read, the four movements numbered from 1 by themselves, 57 given to the take window; the marked PDF. (3) every page taken
+for a scan, 54 bars, ten numbers read, fermata's brackets beside the user's own pen marks.
+**Not tried here**: Windows' own PDF drawing feeding any of this (a stand-in draws the pages here - its greys and edges differ); a
+photograph; a score that numbers every bar or every fifth; a part with multi-bar rests; sound.
+
+**Known weak places**: a single staff (a part, a solo line) has no other staves to vote, so everything rests on the stem test - the
+open-note case above is in it; a close-up photograph at an angle (staff spaces growing down the page) is found only in part; the
+count cannot know a repeat's bars counted twice or a multi-bar rest (the print, where read, puts it right with a "!").
+
+## 3.54.0: look and listen - the version keys in two halves (11 November 2026, with Claude Fable)
+
+**What was asked** (11 November 2026): each Edit N key in two areas - the left "reverts the edit back to that edit but keeps the current
+mixer settings", the right, "+ Mixer", also "reverts the mixer back to the state of the mixer at that time"; every version's feedback
+in its own lane, all visible whatever edit is in focus, switched by the button at the top of the window. Asked whether "reverts" meant
+A, look and listen with the working edit untouched, or B, really replace the working edit: **the user chose A.** Do not turn a key's
+click into something that changes the working edit; that is "Make the working edit as Edit N was..." on the right-click menu.
+
+**The state** is the application's: `AppContext::versionViews[editId]` = { pieces, mixer, workingMixer }. `pieces` (0 = the working
+edit) and `mixer` (0 = the working mixer) are separate: the left half sets `pieces` only, "+ Mixer" sets both
+(`AppContext::showVersion`). Not saved with the project: a project opens on the working edit.
+
+**Listening** needed almost nothing: `playEditVersion` (3.42.0) already plays a frozen version through the edit's mixer.
+`AppContext::playEdit` now goes there whenever a version is on show, so every play of the edit - the window's, the mixer's transport
+row - plays what the window shows. `showVersion` maps the play position to the same music (`editversions::mapSeconds`) and, if the
+edit was playing, starts it again there.
+
+**Looking**: `EditTimeline::edit()` returns a COPY of the frozen version while `viewing > 0` (`setViewing`, `viewCopy`), so the whole
+window draws it with the code it has. A copy, so that no code path in a 4,900-line window can alter the frozen version itself. And no
+path should be reached: the timeline's mouse handlers go to `viewClick` (playhead only), `EditWindowComponent::keyPressed` lets
+through Home / End / Space / the zoom keys / C / Esc, `applyViewLock` dims every key that changes an edit, and `deskAct`,
+`placeFromTakeWindow` and `filesDropped` refuse. `EditWindowComponent::edit()` is still the LIVE edit (title, comments, import); the
+few things that must follow what is on show use `timeline->edit()` (`goToEnd`). The LIVE edit's `playheadSeconds` is the view's
+playhead meanwhile (it is what the application moves); the copy's is kept equal to it in the timeline's timer.
+`VersionStrip::syncView` (10 Hz and on every click) brings the application's state to the timeline and the keys, and ends the view by
+itself when the version is gone or the working edit's pieces changed (`piecesSignature`: a take put in from a take window, Ctrl+Z).
+The view also ends when the Edit window closes, a project is opened or made, and the program closes (`endVersionViews`).
+
+**The mixer** (`AppContext::setShownMixer`) is the real one - there is no second mixer to play through: the working mixer's snapshot
+(`mixSnapshot (m, true)`) is taken when it is first covered, the version's is applied (`applyMix`, `clearEmptySlots`), and the working
+one is applied again on the way back. **Because a save or a crash in between would leave the older settings as the edit's mixer**, the
+working snapshot is also written to `<project>/Recovery/mixer-<mixer id>.json` (`Project::stashMixer`), removed when the working mixer
+is back, and `AppContext::restoreStashedMixers` applies any that are found when a project opens (with a note for the person). Changes
+made in the mixer while it holds an older version's settings are lost on the way back: the notice says so. Freeze, Remove and the
+menu's "make the working mixer as..." are closed while it does.
+
+**The lanes**: `VersionStrip::lanes()` - every version with comments, when `EditDef::showFeedback` is on, plus the working edit's own
+while a frozen version is on show. `EditVersion::laneShown` is still read and written by the project file and no longer used.
+
+Also: a version frozen (the Freeze key is closed, an import's "Start Edit N+1" is not) while the mixer holds an older version's settings
+is frozen with the WORKING mixer (`freezeLiveVersion`); the insert flag is not drawn over a frozen version.
+
+Tried in the Linux build under Xvfb with the test project (Edit 1 and Edit 2 frozen, working in Edit 3): Edit 1's left half - the
+pieces of Edit 1 on show, the line that says so, the editing keys dim, the lanes of both versions' comments in place; a click moved
+the playhead, Delete did nothing; Edit 1's "+ Mixer" - both halves lit, the file in Recovery written; Edit 3's left half - the working
+edit with Edit 1's mixer still lit; Edit 3's "+ Mixer" - everything as before, the file gone; Esc from a view; the right-click menu;
+the Feedback key hiding and showing every lane; the program killed while Edit 1's mixer was in use and the project opened again - the
+working mixer put back from the file (the log line), the file removed. **No sound here**: playing a version, and the carry-on from the
+same music, were not heard; the "Your mixer is back" box was added after that run and not seen.
+
+## 3.54.0: the takes marked on the score (11 November 2026, with Claude Fable)
+
+**What was asked** (11 November 2026, in four messages and a photograph of the user's own pen marks on a choir score): fermata is to
+"analyse the score and see where the bars are (I will usually have a PDF export from a proper program) and ... both analyse the recorded
+sound AND take note of what bar numbers the operator puts in for each take, and annotate the score". The marks: a bracket with its
+bar going LEFT is the end of takes ("take 6,7,8,9 and 10 finished at the beginning of bar 30"), one with its bar going RIGHT is the
+start ("11,12 and 13. These start at the beginning of bar 30"), both drawn above the system at the barline, the takes' numbers beside
+them. "The markings do not need to be 100% accurate. So long as the takes land within about a bar then it can go where the rest of
+them are (e.g. do not do multiple end or multiple start brackets within the same bar)." The numbers need not pile up leftwards as the
+pen's do: in order. Then: takes imported from another program are to be placed the same way from their sound once the user has typed
+bars (and Dud marks) for some; and the count of the score's bars is to go to the take window as the piece's length, the user's own
+number winning. (The bigger idea of the same day - reading notes, dynamics and tempo, an automatic first edit - was put aside by the
+user: "Let's leave that idea for a while".)
+
+**Where it is.** `src/core/ScoreBars.h` (new, header only, no drawing and no files of its own; tested in `tests/core_test.cpp`) and
+`src/ui/ScoreWindow.h`. fermata:Live does not include the header.
+
+**Finding the bars** (`scorebars::findSystems`, on a grey picture of one page). The score window's one PDF thread draws each page for
+it at about 250 dots to the inch (`analysisSize`; always the same size, whatever the zoom), when no page picture is waiting
+(`barPages`, the pages in view first). Then:
+- *Ink*: anything clearly darker than the paper (the commonest light grey x 0.78), so a thin line that falls between two rows of dots
+  still counts.
+- *Staff lines* (`levelLines`): rows whose long runs of ink add up to a fifth of the page's width. Runs, not one run: a time
+  signature or bar number printed on a patch of white breaks the line. Five of them the same distance apart are a staff (`stavesOf`).
+- *Systems* (`joinedAtLeft`): staves joined by an upright line at their left edge. A single line of music is a system of one staff.
+- *Barlines* (`strokesOf`): an upright stroke the whole height of a staff that stops at the staff's outer lines, or runs on all the
+  way to the next staff of the system. In a system of several staves a barline is a stroke that most of them have at the same place
+  (both, of two; six in ten, of more; one fewer if it runs through to the next staff). **Stems are the trap.** A stem that crosses the
+  whole staff usually sticks out of it, and that test removes it; but a note in the top space with its stem down ends *exactly* on the
+  bottom line, and one in the bottom space with its stem up on the top line. In a single staff nothing but the note's head tells
+  such a stem from a barline: ink right beside the stroke in one of the four spaces, on ONE side (ink on both sides is a tie or slur
+  crossing a real barline, and says nothing). The stroke's exact columns have to be known for that test (the full-height test also
+  passes the column either side): they are the columns with the most ink of their own. Strokes within a staff space of each other
+  are one barline (double bar, final bar, repeat).
+- *Bars*: the system's start, each barline, its end. A line within 2.5 spaces of the start is the system's own edge (or an alto
+  clef). Staff left over after the last barline is a bar carried over the line end - unless it is short (under 8 spaces and under
+  0.4 of the usual bar): that is the room for the next line's time or key signature.
+Everything is kept as fractions of the page. It takes about 10 ms a page here; the drawing of the page is the slow part. Made-up
+scores (`mkscore.js` in the session's scratch folder: a choir with separate barlines, a piano with barlines through, single lines,
+nine small staves in groups; stems crossing staves, open heads that break the lines, a repeat, a double bar, a volta, a stub for the
+next line's time signature) came out right at fifteen picture sizes from 120 to 400 dots to the inch and with thirteen different
+sets of notes. **No real engraved score was to hand** (none on the machine, and no way to fetch one): the first real PDF is the real
+test. The user's photograph finds nothing - a photographed page is tilted and shaded, and that is expected.
+
+**What it did not do in 3.54.0: read the printed bar numbers (3.55.0 does - see that build's notes).** The bars
+are COUNTED (`Map::bars`), and the user puts the count right with `NumberFix`es ("this bar's number is N", the bars after it count
+on): a pick-up bar, a second movement starting at 1 again, a multi-bar rest in a part, a bar carried over a line end (give the second
+piece the same number: `lastPiece` then treats the two as one bar). `joinToBefore` takes off a barline that is not one, `splitAt`
+adds one. Fixes and the per-edit starting bar are anchored by where they are on the paper (`Anchor`: page, system, x), not by a
+bar's index, so they survive a barline being added or taken off. `editStarts[editId]`: when one PDF has several movements with the
+same bar numbers, the edit's takes are looked for from that bar on (`findBar (bars, number, from)`).
+
+**The file**: `<project>/PDFs/<pdf name>.bars.json` (`toVar` / `fromVar`): the pages' systems, the fixes, the edits' starts,
+`piecesGiven`. It is refused, and the bars found again, if it is of another PDF (its size in bytes), another page count or another
+`kAnalysisVersion` - raise that when `findSystems` changes what it finds (the hand corrections are then lost: say so in the history).
+Written when all pages are done, on every correction, and - half done - when the window closes (`Page::done`: the rest is found the
+next time).
+
+**The brackets** (`scorebars::brackets`; drawn by `ScoreComponent::drawTakes`). The takes are those of the take windows tied to the
+edit (`tiedWindows`: `targetEdit`, the edit's `windowId`, its pieces' windows), or of all take windows when none is tied yet
+(`windowsOf`); not the room tone, not a take still recording. A take logged "Bar 12 - 29" starts at bar 12's left edge and ends at
+bar 29's right edge - which is the barline 29|30, "the beginning of bar 30". A take with `barOut` 0 has no known end (it is NOT taken
+to be one bar long). One bracket of each kind per barline; typed bars first, then bars from the sound, which join a bracket of the
+same kind one bar either side if there is one. Numbers ascending. Drawn in red (`0xffd3202f`), Dud takes grey, "?" after a number
+whose bar came from the sound; sized by the staff space but never smaller than on a normal-sized staff (a full score's staves are
+small); many numbers wrap onto rows (the upright grows upward); a bracket whose numbers would land on another's (many short takes of
+the same bars) is moved up above it (`placed`). An end and a start at one barline stand side by side, as in the photograph.
+`hits` (by page, rebuilt as each page is painted) is where each number is, for the mouse: click plays the take
+(`AppContext::playTake`; from 0 at a start bracket, its last 8 s at an end bracket), right-click is its menu ("Set its bars...",
+"Keep these bars for the take"). `marksKey` is everything the brackets were made from; they are made again (twice a second at most)
+only when it changes, so a take that has just been recorded and has its bars appears by itself.
+
+**Bars from the sound** (`scorebars::guessBars`, called from `ScoreComponent::hearBars`). Only for take windows with take matching
+on (the fingerprints are the take matching service's). A take missing a bar is laid over the takes that have both bars typed
+(`TakeMatchService::alignmentFor`), the ones with the most of the piece first: six of them, up to sixteen for a take those do not
+reach; no more than 25 ms of this per half second, on the message thread. The take's first and last second of music are found in the
+reference and read off its bars spread evenly over its music (`takematch::BarMap`) - so "within about a bar", which is what was
+asked for and why the guessed ones join neighbouring brackets. The best guess per take is kept in `heard` and thrown away when the
+set of reference takes changes (a bar typed on another take). Guessed bars are never written to the take by themselves: "Keep these
+bars for the take" (one) and the Takes key's "Write the bars found from the sound onto their takes" (all, only empty bars) do that.
+This is the whole of "imported takes": takes brought in from another program are takes like any other.
+
+**The piece's length to the take window** (`givePieceBars`, `scorebars::pieceLength`, `pieceBarsToGive`). The last bar number of the
+music that begins at the edit's start (it ends where the numbers start again) goes to `TakeWindowDef::pieceBars` of the TIED windows
+(never "all of them") when the window has none and was never given one, or still has exactly what fermata gave it
+(`Map::piecesGiven`) and the score's count has changed. A number typed in the take window, or a box emptied there, stays. It is done
+when the bars have just been found, when they are put right in the score window, and when the score window opens - **never on a
+timer**: it is `Project::changed()` (an undo step, as typing the number is), and a timer would put the number back after every
+undo and wipe the redo list.
+
+**Tried in the Linux build under Xvfb** with a made-up three-page score and sixteen takes of a made-up 38-bar piece (their bars typed
+in the project file, three with a bar or both missing): the bars found and saved, and read from the file the next time; the Bars
+view; the brackets on all three pages - including an end and a start side by side at one barline, a Dud take in grey, a take ending
+at a line's end; the two takes with no bars placed from their sound at the right bars (20 - 30 and 19 - 27) and the one with no end
+given its end (33); a guessed start one bar off joining the bracket beside it; the tooltip; a number's menu, "Keep these bars",
+"Set its bars..."; a click reaching the player ("The audio device has not been started" here); a bar's menu - its number set (the
+bars after counting on, the brackets following), counted from 1 again, a barline taken off and added back; twenty-four more takes at
+one barline wrapping onto three rows and the brackets stepping clear of each other. Then the same project made to look like an
+import - sixteen takes, the bars typed on the one full take only, take matching off, no "bars in the piece": on opening the score the
+log said "has 38 bars - given to the take window" and the number was in the saved take window; the Takes key's menu said "1 with both
+bars typed, 0 placed from their sound, 15 not placed" and offered "Listen to the takes of ..."; a quarter of a minute after choosing
+it fourteen takes were on the score with a ? (the fifteenth, four bars and eight seconds long, was not placed surely: the menu says
+to type such a take's bars); "Write the bars found from the sound onto their takes" wrote them, and the saved file had all fourteen
+takes' bars exactly as the takes had been made. **Not tried here**: sound (no audio device), a real score from a notation program,
+Windows' own PDF drawing feeding the finder (here a stand-in draws the pages), long takes (the layings-over were of takes up to
+80 s), a take window's number typed over fermata's and kept (that rule is in the core tests, `pieceBarsToGive`).
+
+**Left out, said to the user**: printing or saving the marked score as a PDF; dragging a bracket to another barline; reading the
+printed bar numbers; scanned scores.
+
+## 3.46.1: the fourth sweep, areas A, B and C; the list number in "Number the files" (9 November 2026, with Claude Fable)
+
+**The sweep.** `docs/SWEEP-4-FINDINGS.md` is the record: per area the files read line by line, and every finding as FIXED (with its test), HELD
+(the person decides) or NOTED. This build is areas A (the audio engine, playback, threads, starting and closing), B (recording and saving) and C
+(files that leave fermata and come back), with fermata:Live's recorder (`docs/LIVE-DEVELOPMENT-NOTES.md`, 0.7.1). Areas D to I follow. What a
+later change must not undo:
+- **Closing waits for the takes before the safety net starts** (`AppContext::finishTakesBeforeClosing`, called from `shutdown()` before the last
+  save): `AudioEngine::waitForFinishedTakes (60000)`, the second drive's copies (10 s), `takeInFinishedTakes (false)` for a take whose file
+  refused its end, and `StallWatch::touch()` so the wait is not reported as a freeze. The engine's destructor still waits too (a second net).
+- **The pre-roll ring takes every block** (`AudioEngine::process`): a block bigger than `maxBlock` is written in pieces, never skipped - the
+  ring's position and its contents must move together.
+- **`AppContext::newProjectProblem`** refuses a new project whose file (`.fermata`, the old `.takedaw`, or a `.bak` of either) is there. The file
+  chooser cannot ask: it sees `Folder/Name.fermata`, and the project is made at `Folder/Name/Name.fermata`.
+- **`BackupCopier` deletes only what it made** (`Job::mine`): a file already at the destination is moved aside as "(earlier copy)", or the new
+  copy takes another name. `dst == src` (the second drive's folder is where the project is) is reported, not copied.
+- **A window whose file is missing keeps what belongs to it** (`Project::parkedMasterItems` / `parkedDdpClips`, the alignment sets of
+  `missingWindowRefs`, and `planWindowFiles` never hands its file name out). `toVar` writes the parked entries back at their old places; nothing
+  new in the file format.
+- **`OnceSavedBin` (`ui/OnceSavedBin.h`, `AppContext::deleteOnceSaved`)**: files that the project file on the disk may name are deleted only
+  when a save whose snapshot was taken after they left the project is on the disk (`saveNow` numbers each snapshot; `savedInBackground` and
+  the save written there and then report it; `afterProjectReplaced` forgets the list without deleting). Noise mode uses it for the files of a
+  fix taken off again (`NoiseModeDialog::binFiles`): its fixes are in the edit at once and are NOT under `saveHold`, unlike every other try-out
+  window (`PreviewApplied`). Anything new that puts files into the project and may delete them again must use one of the two.
+- **The stereo join converts the frozen versions** (`StereoJoin.h`; first made to refuse, then converted by the person's decision). `plan`
+  walks each edit and then each `EditVersion::edit` (`planEdit`); `PieceUse::version` (0 = the edit itself) says where a piece is, because a
+  frozen copy's pieces keep their ids (`editOfUse`). The edit's own pieces get a file each, as before; a version's piece takes the file of the
+  edit's piece with the same id and the same source files, else any file planned from the same source files, and widens that job's
+  `wantFrom` / `wantTo` - so the same audio is the same `RegionFile` in both and `editversions::compare` sees no difference. `apply` runs
+  `convertLists` (trackIds, fixTracks, guide, lanes) on the edit and on every version, and replaces `EditVersion::mixer` by `joinedMix` (a
+  changed copy of the snapshot: the stereo strip where the left one was, built as a live mixer's new strip starts - compareMix against the
+  live mixer straight after the join is empty; the test checks that). The versions' `EditDef`s are changed in place (they are held by
+  `shared_ptr`, and the undo history is reset by the join anyway). A version frozen between plan and apply fails the "piece the plan does
+  not know" check. Anything new that is kept inside an `EditVersion` and names a track must be added to `convertLists` / `joinedMix`.
+- **Nothing an edit plays lives in Processing Media.** `relinkEdit` copies the corrected files into `Recorded Media/Fixes` on a job
+  (`SimpleJobDialog`; `audioops::checkWrittenLength` on each copy; the piece is looked up again and compared before it is changed), and
+  `RxLink.cpp copyFor` puts "(saved N)" copies there too (it skips a number already used beside the original by an earlier version). The
+  watched file (`RegionFile::rxFrom`) is still the one in Processing Media.
+- **`AppContext::toggleRecord` refuses while `saveHold > 0`** (the same sentence as New / Open / Quit). fermata:Live has no such state.
+- **`RxSaveWatch::missing` / `kMissingLooks`**: a watched file that is not there counts as "being replaced" for 5 looks, no longer for ever.
+- **`Aaf.cpp Cfb::open`** refuses a file over 1 GB before reading it (the reader holds the whole file in memory, on the message thread).
+- `Ravenna.cpp`: `outgoing` is emptied with the connection. `Project::importMixerFile` / `importWindowFile`: ids shorter than 8 characters are
+  not replaced (`String::replace ("", ...)` never ends). `MediaComponent::signature`: only the project's folder is listed to the bottom.
+
+**"Number the files".** `MasterExport.cpp makeFilesSpec` gives each exported piece the number of its row in `MasteringDef::items` (`listNo`:
+1-based, counted over every row, ticked or not, and over rows whose edit is gone or empty), where it used to count the ticked pieces from 1.
+`MasterJobItem::trackNo` is that number, so the "NN - " prefix and the track-number tag both follow it. The tick box has a tooltip saying so
+(`MasteringWindow.cpp`). The CD image and the DDP are not touched (their track numbers are the disc's). Test: core_test, after "an edit left out".
+
+## 3.46.0: a look for bugs through the whole code; Find other versions for imported edits (9 November 2026)
+
+**What was looked at.** The mastering section read line by line (`MasterRender.*`, `MasterExport.cpp`, `MasterDef.cpp`, `Bounce.cpp`, `AdmWriter.*`,
+`Dither.h`, `Resampler.h`, `Loudness.h`, `Ddp.cpp`'s image and file-set writers, `MasteringWindow.cpp` from the settings refresh to the end, the disc
+audition in `AppContext::playRenders`); `XfadeWave.h`; every `.cpp` of both programs (69 files, the font data left out) through Clang's static
+analyser (`clang++ --analyze`, checkers core, cplusplus, unix, deadcode.DeadStores) - about twenty reports, every one a path that cannot happen or
+a value stored and not read; and searches for the shapes behind 3.45.1's freezes (`stopThread` on the message thread: all the remaining ones wait
+for work that looks at its cancel flag every block; `callAsync` and `Thread::launch` holding `this`). Not read by eye this time: the edit, take and
+mixer windows (apart from the above), the fix tools, fermata:Live's own code. Nothing was run on screen.
+
+**The crossfade pictures' retry loop** (`XfadeWaveCache`, 3.45.0). `work()` returns null when a file will not open; the worker then erased the key
+from `pending`, stored nothing in `done`, and still posted `ready` - so the repaint asked for the same mix, which failed again. Now a null mix is
+stored like any other (its entry's mod times are the files' as they were: a missing file's is 0), no repaint is posted for it, and `get()` returns
+the null (drawn as before 3.45.0) until the five-second look sees a file's time change.
+
+**Pieces through one mixer** (`Bouncer::render`). One engine and one set of plug-in instances render every item; nothing emptied the plug-ins
+between items, and with the Mastering window's default Tail of 0 s a reverb was cut mid-ring and went on under the next piece (the delay
+compensation's `skip` throws away only the latency's worth). A re-prepare would clear them but is the message thread's business (a VST3's
+`prepareToPlay` takes the message lock: a deadlock in waiting if the window is closing). So: `mixersRendered` - when an item's mixer has been
+rendered before in this pass (also A, B, A: A's plug-ins stood still while B rendered), the engine is run on silence with the same target, the
+captures thrown away, until their peak is under 1e-5 for half a second, a minute at most. Test: "3.46.0 two pieces through one mixer" (a leaky
+integrator as the reverb).
+
+**The Atmos export without a stereo source.** `makeAtmosSpec` built its list with `makeFilesSpec`, whose `commonChecks` wanted
+`resolveRenderSource` to find a stereo source; and its `MasterRenderBatch` rendered the stereo master of every stale piece on the way. Now
+`makeFilesSpec (..., needSource = false)` goes on without a source (never without a mixer), and the batch is made `stemsOnly`: the master renders
+are not looked at (no fingerprint, no `check`, no entry in renders.json), not rendered and not asked for at the end. Test: a surround-only project.
+
+**`adm::FileWriter::finish`** checks the stream's status after each flush and the file's size on the disk against what it wrote; a file that
+fails is deleted (the destructor only deleted one that was never finished while the stream was still open).
+
+**`MasterExportResult::previousPieces`**: the items the batch says are `isPrevious`, by edit name (`MasterRenderBatch::nameFor`), shown by
+`MasteringComponent::showDoneBox` with the warning icon.
+
+**Find other versions for a piece that names no take window** (`VersionsWindow.h`: `versionsSourceFor`, `VersionsSource`). An AAF import makes
+its pieces with `windowId` null and no `takeId` (`FixTools.cpp`: "from no take window: null, not a made-up id"), and `TakeWindowDef::targetEdit`
+was only ever read by the take window. The resolver's order: the piece's own window / take (as before); the piece's file among the takes' files -
+the same `juce::File`, then the same name and size - in the window whose `targetEdit` is the edit first; that window; the only window. The matched
+take becomes `srcTakeId`, and `takeFrom` / `takeTo` are the marked part in the take's own samples: a take's files start at its sample 0, so the
+place is the piece's `srcIn` less its file's `fileStart` (`shift`). `passageFrom` / `passageTo` stay the piece's own (the fallback read and
+`refineJoin` read the piece's files with their `fileStart`). `showVersions` asks with a menu when nothing says which window.
+
+## 3.45.1: freeze reports of 9 November 2026 - the ReHarmoniSer's job, render copies, the render fingerprint, plug-ins starting (9 November 2026)
+
+What the reports were (`Fermata 3.42.0 freeze 103401`, `3.43.0 freeze 133031 / 151447`, `3.45.0 freeze 153007`, read with the stacks the stall watch
+wrote into fermata-log.txt): 10:34, closing a ReHarmoniSer window - `~ReHarmoniserEditor` destroyed its `Worker`, whose destructor called
+`stopThread (60000)` while the job ran on; 13:30 and 15:30, opening the project - `Project::fromVar` → `busFromVar` → `slotsFromVar` → the
+plug-in factory → `VST3ComponentHolder::initialise` inside Seventh Heaven Professional (`InitDll`, `WinVerifyTrust` on its own file, ~190 threads of
+its own), "set up 18629 ms"; 15:14, Render previews - `checkRenders` → `MasterRenderBatch` → `Bouncer` → `Project::cloneForRender` → the same
+plug-in, 25 s. The same session also had `MasterRenders::check` → `save` → `ReplaceFileW` 5 s (from the window's timer), and
+`masterRenderFingerprint` → `describe` → `String::operator+=` 5-7 s. The closing that day: "finished cleanly in 5.9 s" (5.1 s of it the plug-ins
+letting go). The two 3.30.0 crash reports of 3 November are from that build and match nothing here.
+
+**ReHarmoniSer jobs** (`ReHarmoniserEditor::Worker`, as `AudioJob` since 3.1.x). One `Worker` per job, made with `Worker::launch`; the editor keeps a
+plain pointer to the last one and calls `release()` when it starts the next or closes: cancel, `wanted` = false (its posted `done` is dropped), and
+the job deletes itself on the message thread once `run()` has ended (`endLock` / `released` / `finished`: whichever of `release()` and the end of
+`run()` comes second deletes). Jobs still never overlap: each new job is given the previous one's `ended` event and its thread waits for it before
+it runs its work ("Waiting for the last job to stop") - jobs share the spectrogram (`recombine` changes `spec`'s gains in place). A job let go while
+it waits still waits for the one before it before it signals its own end (the first try broke off the wait, and then the job after it ran beside
+the one before: found by a test harness built from the class itself, under the address and thread checkers). The work lambdas capture
+shared pointers and values only (never the editor), so a job left running after the window has gone is safe. The Cancel button and the progress
+timer check for a null job.
+
+**Render copies start only the mixers they render through** (`Project::cloneForRender (sr, block, onlyMixers)`; `g_renderOnlyMixers`, a thread-local
+read by `fromVar`'s mixer loop, gives the other mixers an empty factory - their slots keep `savedDescription` / `savedState`, as a plug-in that would
+not start). The `Bouncer` works the list out as `render()` picks each item's mixer (its own if it still exists, else the settings' mixer), and
+checks only those with `pluginsMissingFrom` - so the processing mixer, which a master render through each piece's own mixer never runs, is neither
+started nor checked. The offline engine runs only `offlineMixerId` (`renderOffline`), so a mixer left without its plug-ins is never heard.
+
+**The render fingerprint** (`MasterRender.cpp`, `FpHash`). The description used to be one `juce::String` built with `<<`; a JUCE String grows by
+exactly what is added (`makeUniqueWithByteSize`), so each part copied the whole text again - quadratic, seconds with a big plug-in state (and
+`lookAtRenders` runs whenever the project changes while the DDP tab is open). Now each part is fed to the hash as it comes. The hash must not change
+(the renders.json fingerprints of every render made so far): the old loop stepped a `CharPointer_UTF8` - one step per character, hashing the
+character's low 8 bits, not the UTF-8 bytes - and the length was characters; `FpHash::add` does the same. Checked against the old code on a test
+project and with non-ASCII plug-in names and states (identical), and a core test rebuilds the old text from `masterRenderParts` and compares.
+`MasterRenders::check` no longer adds an empty entry for a piece with nothing rendered (it made the first look write the list, with an fsync).
+
+**Plug-ins starting** (`StallWatch.h`: `PluginStarting`, `PluginStartLabel`; `PluginHost::create` and the factory's `setStateInformation`). While a
+plug-in starts, the stall watch counts the time apart: the 5-second stacks and the 15-second freeze report go by Fermata's own time in the stall (or
+60 s / 120 s in all), and the stall's line adds "N s of it waiting for a plug-in to start (the longest: <name>, N s)". A start or a settings load of
+2 s or more is logged ("Plug-in slow to start: ..."). Nothing makes the plug-in itself start faster: a VST3 plug-in is made on the main thread.
+
+Also: `EditTimeline::gainMarkAt`'s helper lambda was called `near` (3.45.0) - a Windows header macro; renamed `closeTo` (found by check-windows-code).
+
+## 3.45.0: volume changes as boxes round their tracks; crossfades drawn as they sound (9 November 2026)
+
+**Volume change boxes** (`EditTimeline::gainUnits`, used by the painting and by `gainMarkAt`). A *unit* is a lone change, or every point of one
+"between the 1/2 marks" change (its `group`, across pieces). Its rows are the tracks whose level the change really moves: for each file, the change's
+`db` against `levelAfter (file, i, at)` (the level just before it), 0.05 dB or more; a run of neighbouring rows is one box. A group runs from its first
+point to the end of its glide back (role 3: `at + ramp`), or, with no glide back, to the end of the last piece it is in - worked out after every point
+has been seen (taking a piece's end before the glide back had been seen made the box, and the range box's title, run to the end of the piece:
+fixed in `RangeVolumePanel` too). A lone change runs to the next change in its piece that moves one of the same tracks, or the piece's end. Triangles
+(15 x 11 px, was 9 x 7) where a group starts and glides back (role 2, a piece the area only carries on into, has none) and where a lone change starts;
+the glides shaded inside the box; a change that moves nothing keeps a thin line. The level a piece starts with keeps its small mark on the lane.
+`gainMarkAt`: the triangle (8 px either side, 13 px down), or within 4 px of a box's left or right edge or a glide, on the box's rows.
+
+**Crossfade waveforms** (`src/ui/XfadeWave.h`, `XfadeWaveCache`; the pass after the pieces in `paintAll`; `drawXfadeMix`). For each join, the zone is
+[min (a.fadeOutBegin, b.fadeInBegin), max (a.fadeOutFinish, b.fadeInFinish)], cut to the two pieces. On each track (not LTC, not a part out for processing)
+the mix is a's file x a's fade gain + b's file x b's (`Fades::gainAt` = `EditRegion::gainAt`, the engine's curves; a side with no file on that track is
+silence), worked out on the cache's own thread (newest request first) from the files themselves and kept as a 16-bit min / max outline - one point per
+sample up to 32768 samples, coarser beyond (30 s at 96 kHz at most) - in a 64 MB LRU; the key is both files, their offsets, both pieces' fade times and
+curves and the zone, so moving a fade asks for a new one; a file rewritten in place is noticed within 5 s (its date). The window repaints once a batch
+is done. Drawn only where the zone is 4 px wide or more: the row's fill again (each side in its piece's selection colour), the outline with
+`fillEnvelope` (WaveColour from whichever piece is louder at that moment), or the sample curve when zoomed in past a pixel a sample; then hatching
+(7 px, theme text at 14 %) and the fades' tints; the selected pieces' second frame line drawn again. Volume changes are not applied, as the rest of
+the waveform is the files as they are.

@@ -1,5 +1,8 @@
 #include "MasteringWindow.h"
+#include "ExportDone.h"
 #include "../core/AudioFormats.h"
+#include "../core/EditVersions.h"
+#include "KeyMap.h"
 
 namespace td
 {
@@ -30,7 +33,13 @@ const int kRowH = 30;
 } // namespace
 
 // ============================================================================= the list of edits (order, tick, name)
-struct MasterListEntry { juce::Uuid id; bool include = true; juce::String name, detail, status; bool bad = false; };
+struct MasterListEntry
+{
+    juce::Uuid id; bool include = true; juce::String name, detail, status; bool bad = false;
+    // 3.52.0: the versions of the piece, for the Listening copy tab's choice - what each is called (the newest first: the edit as it is now) and
+    // which is chosen (0 = the newest)
+    juce::StringArray versionNames; std::vector<int> versionNumbers; int version = 0;
+};
 
 class MasterListPanel : public juce::Component
 {
@@ -39,6 +48,12 @@ public:
     std::function<void (const juce::Uuid&, bool)> onInclude;
     std::function<void (const juce::Uuid&, const juce::String&)> onRename;
     std::function<void (int, int)> onMove;
+    /** 3.52.0 (asked for on 10 November 2026: "each track in the listening copy window should have an option where the user selects the edit
+        version for listening - it will default to the last one"): on the Listening copy tab every row has a key that says which version its
+        copy will be of ("Edit 3"); a click lists the piece's versions. 0 = the newest. */
+    std::function<void (const juce::Uuid&, int version)> onVersion;
+    void setShowVersions (bool on) { if (showVersions != on) { showVersions = on; for (auto* r : rows) { r->resized(); r->repaint(); } } }
+    bool showVersions = false;
 
     explicit MasterListPanel (bool namesEditable) : editable (namesEditable)
     {
@@ -56,7 +71,7 @@ public:
     }
     void setSelected (const juce::Uuid& id) { selected = id; for (auto* r : rows) r->repaint(); }
     void resized() override { viewport.setBounds (getLocalBounds()); layoutRows(); }
-    void paint (juce::Graphics& g) override { g.setColour (theme::wave); g.fillRect (getLocalBounds()); g.setColour (theme::border); g.drawRect (getLocalBounds(), 1); }
+    void paint (juce::Graphics& g) override { g.setColour (theme::wave); theme::fillBox (g, getLocalBounds()); g.setColour (theme::border); theme::drawBox (g, getLocalBounds()); }
     void layoutRows()
     {
         const int w = juce::jmax (100, viewport.getMaximumVisibleWidth());
@@ -90,6 +105,24 @@ private:
                 nameLabel.setInterceptsMouseClicks (false, false);
                 addAndMakeVisible (nameLabel);
             }
+            addChildComponent (versionKey);
+            versionKey.setWantsKeyboardFocus (false);
+            versionKey.setTooltip ("The version of this piece the listening copy is made of. The newest - the edit as its window has it now - unless you choose an older, frozen one: "
+                                   "that one is made from its own pieces, fades, levels and automation, through its mixer as it was when it was frozen.");
+            versionKey.onClick = [this]
+            {
+                juce::PopupMenu m;
+                for (int k = 0; k < entry.versionNames.size(); ++k)
+                    m.addItem (k + 1, entry.versionNames[k], true, (k == 0 && entry.version == 0) || (k > 0 && entry.versionNumbers[(size_t) k] == entry.version));
+                juce::Component::SafePointer<Row> safe (this);
+                m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&versionKey), [safe] (int r)
+                {
+                    if (safe == nullptr || r <= 0 || r > safe->entry.versionNames.size()) return;
+                    const int v = r == 1 ? 0 : safe->entry.versionNumbers[(size_t) (r - 1)];
+                    auto fn = safe->owner.onVersion; const auto id = safe->entry.id;
+                    if (fn) fn (id, v);                                                          // (the list is made again: this row may be gone when it returns)
+                });
+            };
         }
         void resized() override
         {
@@ -99,6 +132,14 @@ private:
             r.removeFromLeft (28);                                                       // the number
             detailWidth = 84;
             r.removeFromRight (detailWidth + 6 + statusWidth + 4);
+            const bool keyShown = owner.showVersions && ! entry.versionNames.isEmpty();
+            versionKey.setVisible (keyShown);
+            if (keyShown)
+            {
+                int k = 0; for (size_t q = 1; q < entry.versionNumbers.size(); ++q) if (entry.versionNumbers[q] == entry.version) k = (int) q;
+                versionKey.setButtonText ("Edit " + juce::String (entry.versionNumbers[(size_t) k]));
+                versionKey.setBounds (r.removeFromRight (64).reduced (0, 4)); r.removeFromRight (6);
+            }
             nameEd.setBounds (r.reduced (0, 3)); nameLabel.setBounds (r);
         }
         void paint (juce::Graphics& g) override
@@ -149,6 +190,7 @@ private:
         juce::ToggleButton box;
         juce::TextEditor nameEd;
         juce::Label nameLabel;
+        juce::TextButton versionKey;
     };
 
     bool editable;
@@ -258,8 +300,8 @@ public:
             if (b.start > pos)                                                                  // the pause before the track
             {
                 auto gr = juce::Rectangle<float> (xOfSector (pos), (float) top, xOfSector (b.start) - xOfSector (pos), (float) h);
-                g.setColour (theme::window.withAlpha (0.8f)); g.fillRect (gr);
-                g.setColour (theme::dimText.withAlpha (0.5f)); g.drawRect (gr, 1.0f);
+                g.setColour (theme::window.withAlpha (0.8f)); theme::fillBox (g, gr);          // (3.73.0: rounded)
+                g.setColour (theme::dimText.withAlpha (0.5f)); theme::drawBox (g, gr);
                 if (gr.getWidth() > 44) { g.setFont (juce::FontOptions (11.0f)); g.setColour (theme::dimText); g.drawText (b.number == 1 ? "lead-in " + secondsText (b.gap) : secondsText (b.gap), gr, juce::Justification::centred); }
             }
             auto r = juce::Rectangle<float> (xOfSector (b.start), (float) top, xOfSector (b.end) - xOfSector (b.start), (float) h);
@@ -268,8 +310,8 @@ public:
                 const auto& pal = chan::palette();
                 juce::Colour c (pal.empty() ? 0xff3b82c4u : pal[(size_t) (b.number - 1) % pal.size()]);
                 const bool sel = selected == b.id;
-                g.setColour (chan::clipFill (c, sel)); g.fillRect (r);
-                g.setColour (sel ? juce::Colours::white : c.brighter (0.3f)); g.drawRect (r, sel ? 2.0f : 1.0f);
+                g.setColour (chan::clipFill (c, sel)); theme::fillBox (g, r);
+                g.setColour (sel ? juce::Colours::white : c.brighter (0.3f)); theme::drawBox (g, r, sel ? 2.0f : 1.0f);
                 auto inside = r.withLeft (juce::jmax (r.getX(), 0.0f)).withRight (juce::jmin (r.getRight(), (float) W));       // the text stays visible while the clip runs off the screen
                 g.setColour (chan::textOn (chan::clipFill (c, sel)));
                 if (envelopes != nullptr && h > 70)                                                  // the audio of the edit, as an outline in the box
@@ -528,11 +570,16 @@ MasteringComponent::MasteringComponent (AppContext& a)
     : app (a), levelBox ([this]() -> MasterExportSettings& { return def().vm; }, false, [this] { touched(); refreshFormatControls(); }),
       formLevelBox ([this]() -> MasterExportSettings& { return def().vm; }, true, [this] { touched(); refreshFormatControls(); }), vmProgress (progressValue), formProgress (progressValue), ddpProgress (progressValue), renderProgress (renderProgressValue)
 {
+    keymap::KeyMap::setSection (*this, "Mastering");      // 3.69.0: its keys are the "Mastering" list's (HotKeysLines.h, KeyMap.h)
     auto cap = [this] (juce::Label& l, const juce::String& t, bool bold = false) { styleCaption (l, t, bold); addChildComponent (l); };
-    for (auto* b : { &vmTab, &ddpTab, &formTab }) { b->setClickingTogglesState (false); b->setColour (juce::TextButton::buttonOnColourId, theme::accent); addAndMakeVisible (b); }
+    for (auto* b : { &vmTab, &ddpTab, &formTab, &atmosTab }) { b->setClickingTogglesState (false); b->setColour (juce::TextButton::buttonOnColourId, theme::accent); addAndMakeVisible (b); }
     vmTab.onClick = [this] { setView (0); };
     ddpTab.onClick = [this] { setView (1); };
     formTab.onClick = [this] { setView (2); };
+    atmosTab.onClick = [this] { setView (3); };
+    atmosTab.setTooltip ("Dolby Atmos master files (ADM BWF) of the same pieces, written by Fermata itself: every ticked surround bus goes in as its own bed and objects. "
+                         "Open them in the Fiedler Mastering Console for the binaural settings, the loudness and the delivery files.");
+    buildAtmosTab();
     formTab.setTooltip ("Listening copies for reviewers: one .html page per piece with the recording inside, a waveform, play controls and a comment form. Made on their own: no audio files are exported.");
     vmTab.setTooltip ("Export the edits as audio files: WAV, AIFF, FLAC, Ogg Vorbis or MP3, with levels, names and tags");
     ddpTab.setTooltip ("Lay the edits out as a CD: pauses, automatic PQ points, CD-Text, and a DDP master for the factory");
@@ -544,11 +591,21 @@ MasteringComponent::MasteringComponent (AppContext& a)
     tailBox.setTooltip ("Silence added after the last audio, run through the mixer so reverb tails and effects can ring out.");
     for (int s = 0; s <= 10; ++s) tailBox.addItem (juce::String (s) + " s", s + 1);
     tailBox.onChange = [this] { if (updating) return; def().tailSeconds = tailBox.getSelectedId() - 1; touched(); refreshDdp(); scheduleRecheck(); };
+    // 3.83.0 (asked for on 29 November 2026): time for the plug-ins of a render's copy before anything is rendered through them
+    addAndMakeVisible (prepareToggle); addAndMakeVisible (prepareBox);
+    const juce::String prepareTip = "A render goes through a copy of the mixer with freshly started plug-ins, and some (a reverb loading its rooms) are not themselves for a moment. "
+                                    "Ticked: every render of this project waits until its plug-ins have been running this long, playing them the opening of the piece meanwhile. "
+                                    "Either way each render is checked afterwards, and rendered again if a plug-in was not ready.";
+    prepareToggle.setTooltip (prepareTip); prepareBox.setTooltip (prepareTip);
+    for (int s = 5; s <= 20; s += 5) prepareBox.addItem (juce::String (s) + " s", s);
+    prepareToggle.onClick = [this] { if (updating) return; def().prepareOn = prepareToggle.getToggleState(); prepareBox.setEnabled (def().prepareOn && prepareToggle.isEnabled()); touched(); };
+    prepareBox.onChange = [this] { if (updating) return; def().prepareSeconds = prepareBox.getSelectedId(); touched(); };
     mixerBox.onChange = [this] { if (updating) return; const int i = mixerBox.getSelectedId() - 1; if (juce::isPositiveAndBelow (i, (int) mixerIds.size())) { def().mixerId = mixerIds[(size_t) i]; touched(); scheduleRecheck(); } };
     sourceBox.onChange = [this] { if (updating) return; const int i = sourceBox.getSelectedId() - 1; if (juce::isPositiveAndBelow (i, (int) sourceIds.size())) { def().sourceId = sourceIds[(size_t) i]; touched(); scheduleRecheck(); refreshStemsButton(); } };
 
     // the renders: one line under the tabs, always visible
     renderStatus.setFont (juce::FontOptions (13.0f)); addAndMakeVisible (renderStatus);
+    fit::markMayShrink (renderStatus);                                          // (3.71.0: a status line, as wide as the row leaves it: FitLayout.h)
     addAndMakeVisible (renderProgress);
     prevRenderBtn.setTooltip ("Every piece keeps its two latest renders. This switches the selected piece to the one before the newest (Play and Export then use it), and back again. "
                               "Use it when a change to the edit or its mixer turned out worse.");
@@ -565,6 +622,7 @@ MasteringComponent::MasteringComponent (AppContext& a)
     renderAgainBtn.onClick = [this] { checkRenders (true); };
     renderNowBtn.setTooltip ("Makes the preview renders that are missing or out of date, once. Nothing is rendered unless you press this (or Export).");
     renderNowBtn.onClick = [this] { checkRenders(); };
+    // (3.77.0, asked for on 28 November 2026: the key that opened the Mastering window from here is gone - that window is the top row's Mastering)
     addAndMakeVisible (prevRenderBtn); addAndMakeVisible (renderAgainBtn); addAndMakeVisible (renderNowBtn); addAndMakeVisible (renderLight);
     prevRenderBtn.setEnabled (false);
 
@@ -575,6 +633,12 @@ MasteringComponent::MasteringComponent (AppContext& a)
     vmList->onInclude = [this] (const juce::Uuid& id, bool on) { if (auto* it = def().findItem (id)) { it->include = on; touched(); scheduleRecheck(); } };
     vmList->onRename = [this] (const juce::Uuid& id, const juce::String& t) { if (auto* it = def().findItem (id)) { it->fileName = t; touched(); } };
     vmList->onMove = [this] (int from, int to) { moveItem (from, to, false); };
+    vmList->onVersion = [this] (const juce::Uuid& id, int version)        // 3.52.0: the version this piece's listening copy is made of
+    {
+        if (auto* it = def().findItem (id)) { it->formVersion = version; touched(); }
+        juce::Component::SafePointer<MasteringComponent> safe (this);
+        juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->refreshVm(); });      // (the row that called this is made again)
+    };
     for (auto* b : { &vmAll, &vmNone, &vmUp, &vmDown }) addChildComponent (*b);
     vmAll.onClick  = [this] { for (auto& it : def().items) if (auto* e = editOf (it.editId)) it.include = ! e->isEmpty(); touched(); refreshVm(); scheduleRecheck(); };
     vmNone.onClick = [this] { for (auto& it : def().items) it.include = false; touched(); refreshVm(); };
@@ -649,6 +713,15 @@ MasteringComponent::MasteringComponent (AppContext& a)
     formExport.onClick = [this] { startFormExport(); };
     formShow.onClick = [this] { if (lastOutput.exists()) lastOutput.revealToUser(); };
     for (juce::Component* c : std::initializer_list<juce::Component*> { &formSingleBox, &formRateBox, &formBitsBox, &formFolderEditor, &formChoose, &formExport, &formShow, &formProgress }) addChildComponent (c);
+    // 3.61.0 (asked for on 23 November 2026): the editor's name in the listening copies - their replies are shown as "Name (Piece Editor)", not "Editor".
+    // The same name as the editor's notes are written with in the edit window (kept on this computer, "editorName").
+    formEditorCaption.setText ("Your name", juce::dontSendNotification);
+    formEditorCaption.setColour (juce::Label::textColourId, theme::dimText);
+    formEditorName.setTextToShowWhenEmpty ("the piece editor's name, shown with your replies (e.g. David Jones)", juce::Colours::grey);
+    if (auto* st = app.props.getUserSettings()) formEditorName.setText (st->getValue ("editorName"), false);
+    formEditorName.setTooltip ("Shown in the listening copies with your replies to the listeners' comments: \"Your name (Piece Editor)\". The same name as your notes in the edit window.");
+    formEditorName.onTextChange = [this] { if (auto* st = app.props.getUserSettings()) { st->setValue ("editorName", formEditorName.getText().trim()); app.props.saveIfNeeded(); } };
+    addChildComponent (formEditorCaption); addChildComponent (formEditorName);
     formAudioBox.addItem ("WAV (no loss)", 1); formAudioBox.addItem ("FLAC (lossless, about half the size)", 2); formAudioBox.addItem ("MP3 (small, needs LAME)", 3);
     feedbackToggle.setTooltip ("Besides the audio file, Fermata makes ONE .html file per track with the recording inside it. Send it to a listener: they double-click it, "
                                "see the waveform, play it, and press a button to add comments (with an optional bar) at the time they hear something. They save a small file and send it back; "
@@ -671,6 +744,8 @@ MasteringComponent::MasteringComponent (AppContext& a)
     stemsButton.onClick = [this] { chooseStems(); };
     vmHolder.addChildComponent (folderEditor); vmHolder.addChildComponent (chooseButton);
     numberToggle.onClick = [this] { def().vm.numberFiles = numberToggle.getToggleState(); touched(); };
+    numberToggle.setTooltip ("Each file's name begins with its piece's number in the list on the left: the 11th piece is \"11 - name\", whichever pieces are ticked. "
+                             "The same number is the file's track number in its tags.");     // (3.46.1: the list's number, not a count of the ticked pieces)
     folderEditor.onTextChange = [this] { def().vm.folder = folderEditor.getText(); touched(); };
     chooseButton.onClick = [this] { chooseFolder (false); };
     auto album = [this] (const char* c, std::function<juce::String*()> r) { addField (vmHolder, albumFields, c, std::move (r)); };
@@ -814,6 +889,7 @@ MasteringComponent::~MasteringComponent()
     app.project.removeChangeListener (this);
     job.reset();
     renderJob.reset();
+    busyHold.reset();
 }
 
 MasterField* MasteringComponent::addField (juce::Component& parent, juce::OwnedArray<MasterField>& list, const juce::String& caption, std::function<juce::String*()> ref, int maxChars)
@@ -916,7 +992,7 @@ juce::String MasteringComponent::signature() const
 {
     juce::String s;
     for (auto& e : app.project.edits) if (e != nullptr) s << e->id.toString() << "|" << e->name << "|" << e->lengthSamples() << "|" << e->firstSample() << "|" << e->sampleRate << ";";
-    for (auto& b : app.project.buses) s << b.id.toString() << b.name << (b.external ? "E" : "I") << ";";
+    for (auto& b : app.project.buses) s << b.id.toString() << b.name << (b.external ? "E" : "I") << (int) b.format << ";";
     for (auto& t : app.project.tracks) s << t.id.toString() << t.name << ";";
     for (auto& m : app.project.mixers) s << m->id.toString() << m->name << ";";
     return s;
@@ -925,6 +1001,7 @@ juce::String MasteringComponent::signature() const
 void MasteringComponent::changeListenerCallback (juce::ChangeBroadcaster*) { projectDirty = true; refreshAll (false); }
 void MasteringComponent::timerCallback()
 {
+    syncBusy();                                              // (3.74.0: MasterBusy.h)
     pollPlayback();
     // The renders are looked at when the window opens, shortly after the choice of pieces changes, and when something that the sound of a ticked piece depends on has
     // really changed (an edit, a file, its mixer) while this window is open. Coming to the front, or a render finishing, does not start another look.
@@ -943,6 +1020,7 @@ void MasteringComponent::timerCallback()
         }
     }
     if (renderJob != nullptr) renderProgressValue = renderJob->getProgress();
+    if (atmosJob != nullptr) { atmosProgressValue = atmosJob->getProgress(); atmosStatus.setText (atmosJob->getStatus(), juce::dontSendNotification); }
     if (job != nullptr)
     {
         progressValue = job->getProgress();
@@ -960,6 +1038,7 @@ void MasteringComponent::refreshAll (bool force)
     refreshSource();
     refreshVm();
     refreshDdp();
+    if (view == 3) refreshAtmosControls();                                // (3.40.0: the buses' names and formats, the notes)
 }
 
 void MasteringComponent::refreshSource()
@@ -980,11 +1059,15 @@ void MasteringComponent::refreshSource()
     mixerBox.setSelectedId (sel, juce::dontSendNotification);
     sourceBox.clear (juce::dontSendNotification); sourceIds.clear();
     int ssel = 0, k = 0, firstExt = 0;
-    for (auto& b : p.buses) if (b.external) { sourceBox.addItem (b.name + "  (Ext bus)", ++k); sourceIds.push_back (b.id); if (firstExt == 0) firstExt = k; if (b.id == def().sourceId) ssel = k; }
-    for (auto& b : p.buses) if (! b.external) { sourceBox.addItem (b.name + "  (Int bus)", ++k); sourceIds.push_back (b.id); if (b.id == def().sourceId) ssel = k; }
+    // (3.39.0: a surround bus is left out - the Mastering window makes stereo masters; a Dolby Atmos master is the Composer's file)
+    for (auto& b : p.buses) if (b.external && ! surround::isSurround (b.format)) { sourceBox.addItem (b.name + "  (Ext bus)", ++k); sourceIds.push_back (b.id); if (firstExt == 0) firstExt = k; if (b.id == def().sourceId) ssel = k; }
+    for (auto& b : p.buses) if (! b.external && ! surround::isSurround (b.format)) { sourceBox.addItem (b.name + "  (Int bus)", ++k); sourceIds.push_back (b.id); if (b.id == def().sourceId) ssel = k; }
     for (auto& t : p.tracks) { sourceBox.addItem (t.name + "  (track)", ++k); sourceIds.push_back (t.id); if (t.id == def().sourceId) ssel = k; }
     sourceBox.setSelectedId (ssel > 0 ? ssel : firstExt, juce::dontSendNotification);
     tailBox.setSelectedId (juce::jlimit (0, 10, (int) std::lround (def().tailSeconds)) + 1, juce::dontSendNotification);
+    prepareToggle.setToggleState (def().prepareOn, juce::dontSendNotification);
+    prepareBox.setSelectedId (juce::jlimit (1, 4, (def().prepareSeconds + 2) / 5) * 5, juce::dontSendNotification);
+    prepareBox.setEnabled (def().prepareOn && prepareToggle.isEnabled());
     updating = false;
     refreshStemsButton();
 }
@@ -999,6 +1082,16 @@ void MasteringComponent::refreshVm()
         en.name = it.fileName.isNotEmpty() ? it.fileName : (e != nullptr ? e->name : juce::String ("(deleted)"));
         en.detail = e != nullptr ? lengthText (masterLengthSamples (*e, def().tailSeconds), e->sampleRate) : juce::String();
         if (auto r = renders.find (it.editId.toString()); r != renders.end() && en.include) { en.status = r->second.text; en.bad = r->second.bad; }
+        if (e != nullptr)
+        {   // 3.52.0: the versions its listening copy can be made of - the newest first (a choice that is not there any more is the newest again)
+            const int now = e->versionNumber();
+            if (it.formVersion >= now || (it.formVersion > 0 && e->versionEdit (it.formVersion) == nullptr)) it.formVersion = 0;
+            en.version = it.formVersion;
+            en.versionNames.add (e->versionTitle (now) + "   -   the newest: the edit as it is now"); en.versionNumbers.push_back (now);
+            for (int n = now - 1; n >= 1; --n)
+                if (auto* v = e->version (n); v != nullptr && v->edit != nullptr)
+                { en.versionNames.add (e->versionTitle (n) + "   -   frozen " + v->frozenAt.toString (true, true, false)); en.versionNumbers.push_back (n); }
+        }
         es.push_back (en);
     }
     vmList->setEntries (es, def().selectedItem);
@@ -1084,7 +1177,23 @@ void MasteringComponent::refreshFormatControls()
             if (minutes > 0.0) t += " All the pieces together: about " + (bytesPerMin * 1.34 * minutes >= 1.0e9 ? juce::String (bytesPerMin * 1.34 * minutes / 1.0e9, 1) + " GB." : juce::String (juce::roundToInt (bytesPerMin * 1.34 * minutes / 1.0e6)) + " MB.");
         }
         if (vm.formAudio == 0 && bytesPerMin * 1.34 / 1.0e6 > 60.0) t += " Phones and tablets may struggle with files over about 150 MB; FLAC is half the size with no loss.";
-        formInfo.setText (t, juce::dontSendNotification);
+        {   // 3.51.0 (asked on 10 November 2026: "how do I make sure that the edit version I am exporting is edit 3?"): the tab says which version each
+            // copy will be of. It is always the piece as its Edit window has it now - its newest version; the name is in the file's name, on the
+            // page and in the notes that come back.
+            // 3.52.0: ... unless an older, frozen version is chosen with the key beside the piece in the list.
+            juce::StringArray names; int more = 0;
+            for (auto& it : def().items)
+                if (it.include)
+                    if (auto* e = app.project.findEdit (it.editId))
+                    {
+                        const int now = e->versionNumber(), v = it.formVersion > 0 && it.formVersion < now && e->versionEdit (it.formVersion) != nullptr ? it.formVersion : now;
+                        if (names.size() < 4) names.add (e->versionTitle (v) + (v != now ? " (frozen)" : "")); else ++more;
+                    }
+            if (! names.isEmpty())
+                t = "Each copy is of the version on the key beside its piece - the newest, the edit as it is now, unless you choose an older one. Its name is in the file's name and on the page:  "
+                  + names.joinIntoString (";  ") + (more > 0 ? ";  and " + juce::String (more) + " more" : juce::String()) + ".\n" + t;
+        }
+        if (formInfo.getText() != t) { formInfo.setText (t, juce::dontSendNotification); resized(); }
     }
     if (vm.folder.trim().isEmpty()) vm.folder = app.project.masteredFolder().getFullPathName();           // the default place: the project's Bounced Media / Mastered Audio folder
     folderEditor.setText (vm.folder, false);
@@ -1351,13 +1460,17 @@ void LevelBox::resized()
 void MasteringComponent::setBusy (bool busy)
 {
     for (juce::Component* c : std::initializer_list<juce::Component*> { &formatBox, &rateBox, &bitsBox, &ditherBox, &qualityBox, &levelBox, &formLevelBox, &numberToggle, &formSingleBox, &formAudioBox, &formRateBox, &formBitsBox, &formFolderEditor, &formChoose, &alsoCaption, &alsoToggle[0], &alsoToggle[1], &alsoToggle[2], &alsoToggle[3], &alsoToggle[4],
-                                                                         &folderEditor, &chooseButton, &stemsButton, &mixerBox, &sourceBox, &tailBox, &vmAll, &vmNone, &vmUp, &vmDown, &autoPq, &allGapsBox, &ddpChoose,
+                                                                         &folderEditor, &chooseButton, &stemsButton, &mixerBox, &sourceBox, &tailBox, &prepareToggle, &vmAll, &vmNone, &vmUp, &vmDown, &autoPq, &allGapsBox, &ddpChoose,
                                                                          &ddpFolderEditor, &zipToggle, &cueToggle, &ddpNorm, &ddpTogether, &ddpPeakEditor, &ddpUp, &ddpDown, &gapEditor, &ddpCheck })
         c->setEnabled (! busy);
+    prepareBox.setEnabled (! busy && def().prepareOn);
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &atmosBusesButton, &atmosLfeToggle, &atmosLfeSlider, &atmosDitherToggle, &atmosFolderEditor, &atmosChoose }) c->setEnabled (! busy);
+    atmosExport.setButtonText (busy && atmosJob != nullptr ? "Cancel" : "Export Atmos files");
+    atmosExport.setEnabled (! busy || atmosJob != nullptr);
     exportButton.setButtonText (busy && lastJobKind == 0 ? "Cancel" : "Export");
     ddpExport.setButtonText (busy && lastJobKind == 1 ? "Cancel" : "Make DDP");
     formExport.setButtonText (busy && lastJobKind == 2 ? "Cancel" : "Make listening copies");
-    exportButton.setEnabled (! busy || lastJobKind == 0); ddpExport.setEnabled (! busy || lastJobKind == 1); formExport.setEnabled (! busy || lastJobKind == 2);
+    exportButton.setEnabled ((! busy || lastJobKind == 0) && atmosJob == nullptr); ddpExport.setEnabled ((! busy || lastJobKind == 1) && atmosJob == nullptr); formExport.setEnabled ((! busy || lastJobKind == 2) && atmosJob == nullptr);
     if (! busy) refreshFormatControls();
 }
 
@@ -1365,7 +1478,7 @@ void MasteringComponent::startVmExport()
 {
     if (job != nullptr) { job->cancel(); vmStatus.setText ("Cancelling...", juce::dontSendNotification); return; }
     if (renderJob != nullptr) { vmStatus.setColour (juce::Label::textColourId, theme::warn); vmStatus.setText ("The pieces are being rendered: try again when the line at the top says the renders are up to date.", juce::dontSendNotification); return; }
-    if (app.engine.isRecording()) { showError ("Mastering", "Stop recording first."); return; }
+    if (app.engine.isRecording()) { showError ("Exports", "Stop recording first."); return; }
     MasterJobSpec spec;
     const auto err = makeFilesSpec (app.project, def(), spec);
     if (err.isNotEmpty()) { vmStatus.setColour (juce::Label::textColourId, theme::warn); vmStatus.setText (err, juce::dontSendNotification); return; }
@@ -1378,10 +1491,11 @@ void MasteringComponent::startFormExport()
 {
     if (job != nullptr) { job->cancel(); formStatus.setText ("Cancelling...", juce::dontSendNotification); return; }
     if (renderJob != nullptr) { formStatus.setColour (juce::Label::textColourId, theme::warn); formStatus.setText ("The pieces are being rendered: try again when the line at the top says the renders are up to date.", juce::dontSendNotification); return; }
-    if (app.engine.isRecording()) { showError ("Mastering", "Stop recording first."); return; }
+    if (app.engine.isRecording()) { showError ("Exports", "Stop recording first."); return; }
     MasterJobSpec spec;
     const auto err = makeFormsSpec (app.project, def(), spec);
     if (err.isNotEmpty()) { formStatus.setColour (juce::Label::textColourId, theme::warn); formStatus.setText (err, juce::dontSendNotification); return; }
+    spec.editorName = formEditorName.getText().trim();                     // (3.61.0)
     startJob (spec, 2);
 }
 
@@ -1390,7 +1504,7 @@ void MasteringComponent::startDdpExport()
     if (job != nullptr) { job->cancel(); ddpStatus.setText ("Cancelling...", juce::dontSendNotification); return; }
     if (renderJob != nullptr) { ddpStatus.setColour (juce::Label::textColourId, theme::warn); ddpStatus.setText ("The pieces are being rendered: try again when the line at the top says the renders are up to date.", juce::dontSendNotification); return; }
     stopPlay();
-    if (app.engine.isRecording()) { showError ("Mastering", "Stop recording first."); return; }
+    if (app.engine.isRecording()) { showError ("Exports", "Stop recording first."); return; }
     MasterJobSpec spec;
     auto err = makeDiscSpec (app.project, def(), spec);
     if (err.isEmpty())
@@ -1411,16 +1525,24 @@ void MasteringComponent::startJob (const MasterJobSpec& spec, int kind)
         juce::Component::SafePointer<MasteringComponent> safe (this);
         if (app.recModeHolds (kind == 1 ? "Making the DDP" : "The export", [safe, spec, kind] { if (safe != nullptr) safe->startJob (spec, kind); })) return;
     }
-    lastJobKind = kind; lastWasDisc = kind == 1;
     auto& status = kind == 1 ? ddpStatus : kind == 2 ? formStatus : vmStatus;
+    if (othersRendering())                                   // 3.74.0: the Spectrogram Editing window is rendering a piece (the export renders too: one at a time)
+    {
+        status.setColour (juce::Label::textColourId, theme::warn);
+        status.setText ("The Mastering window is rendering a piece: try again when it has finished (a few moments).", juce::dontSendNotification);
+        return;
+    }
+    lastJobKind = kind; lastWasDisc = kind == 1;
     status.setColour (juce::Label::textColourId, theme::text);
     status.setText ("Starting...", juce::dontSendNotification);
     (kind == 1 ? ddpShow : kind == 2 ? formShow : showButton).setVisible (false);
     progressValue = 0.0;
+    for (auto* b : { &vmProgress, &ddpProgress, &formProgress }) exportdone::barStart (*b);      // (3.61.0)
     setBusy (true);
     juce::Component::SafePointer<MasteringComponent> safe (this);
     job = std::make_unique<MasterExportJob> (app.project, spec, [safe, kind] (MasterExportResult r) { if (safe != nullptr) safe->jobFinished (r, kind); }, false);
     job->onLoudnessCheck = [safe] (const LoudnessCheck& c) { if (safe != nullptr) safe->askLoudness (c); };
+    syncBusy();
     job->start();
 }
 
@@ -1428,7 +1550,7 @@ void MasteringComponent::askLoudness (const LoudnessCheck& c)
 {
     if (job == nullptr || ! job->isWaitingForDecision()) return;
     // the window: which pieces cannot reach the target under the ceiling, and by how much; Retain peak / Ignore / Cancel
-    auto* aw = new juce::AlertWindow ("Loudness target", juce::String(), juce::MessageBoxIconType::WarningIcon);
+    auto* aw = new juce::AlertWindow ("Loudness target", juce::String(), juce::MessageBoxIconType::WarningIcon, place::anchor());
     juce::String text;
     text << (c.problems() == 1 ? "One piece cannot" : juce::String (c.problems()) + " pieces cannot") << " reach " << juce::String (c.targetLufs, 1) << " LUFS without the true peak going over "
          << juce::String (c.ceilingDbTp, 1) << " dBTP" << (c.perAlbum ? " (one gain for the album: it is held back by the worst of them)" : "") << ".\n"
@@ -1463,7 +1585,7 @@ void MasteringComponent::showReport()
     o.content.setOwned (ed);
     o.dialogBackgroundColour = theme::window;
     o.escapeKeyTriggersCloseButton = true; o.useNativeTitleBar = true; o.resizable = true;
-    o.launchAsync();
+    td::fit::launchAsync (o);
 }
 
 void MasteringComponent::jobFinished (const MasterExportResult& r, int kind)
@@ -1515,16 +1637,38 @@ void MasteringComponent::showDoneBox (const MasterExportResult& r, int kind)
             if (r.clippedStems.size() > 8) text << "\n   ... and " << (r.clippedStems.size() - 8) << " more";
         }
     }
-    const bool warn = stopped || r.clipped || ! r.clippedStems.isEmpty();
-    auto* aw = new juce::AlertWindow (stopped ? "Export stopped" : "Export complete", text, warn ? juce::MessageBoxIconType::WarningIcon : juce::MessageBoxIconType::InfoIcon, this);
-    const auto out = lastOutput;
-    if (! stopped && out.exists()) aw->addButton ("Show the files", 1);
-    aw->addButton ("OK", 0, juce::KeyPress (juce::KeyPress::returnKey), juce::KeyPress (juce::KeyPress::escapeKey));
-    aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw, out] (int res)
+    // 3.46.0: pieces written from their previous render ("Use previous render" on the DDP builder tab stays on until it is switched off or the piece
+    // is rendered again): the files do not hold what was changed in those pieces since, and nothing said so
+    if (! stopped && ! r.previousPieces.isEmpty())
     {
-        if (res == 1 && out.exists()) out.revealToUser();
-        delete aw;
-    }));
+        text << "\n\nNOTE: " << (r.previousPieces.size() == 1 ? "one piece was" : juce::String (r.previousPieces.size()) + " pieces were")
+             << " written from the PREVIOUS render, not the newest (\"Use previous render\" is on, on the DDP tab):";
+        for (int i = 0; i < juce::jmin (8, r.previousPieces.size()); ++i) text << "\n   " << r.previousPieces[i];
+        if (r.previousPieces.size() > 8) text << "\n   ... and " << (r.previousPieces.size() - 8) << " more";
+        text << "\nAnything changed in " << (r.previousPieces.size() == 1 ? "it" : "them") << " since that render is not in the files.";
+    }
+    if (! stopped && ! r.versionNotes.isEmpty())                           // 3.52.0: a frozen version that could not go through its own frozen mixer
+    {
+        text << "\n\nNOTE:";
+        for (auto& n : r.versionNotes) text << "\n   " << n;
+    }
+    // (3.42.0 - 3.51.0 offered here to freeze the versions the listening copies were of. Gone in 3.52.0, the user's workflow: an export freezes nothing;
+    // the next edit is started when the comments on this one are imported - EditWindowComponent::importFeedbackFiles.)
+    const bool warn = stopped || r.clipped || ! r.clippedStems.isEmpty() || ! r.previousPieces.isEmpty();
+    if (! stopped)
+    {   // 3.61.0 (asked for on 23 November 2026): the same box as every export - what, each file's name, where - then its bar says Export complete
+        const auto firstLine = text.upToFirstOccurrenceOf ("\n", false, false);
+        auto rest = text.fromFirstOccurrenceOf ("\n", false, false).trim();
+        if (rest.startsWith ("Folder:")) rest = rest.fromFirstOccurrenceOf ("\n", false, false).trim();      // (the folders are in the list now)
+        juce::Component::SafePointer<MasteringComponent> safe (this);
+        auto* bar = kind == 1 ? &ddpProgress : kind == 2 ? &formProgress : &vmProgress;
+        exportdone::show (this, kind == 1 ? "DDP complete" : kind == 2 ? "Listening copies complete" : "Export complete", firstLine, r.files, rest, warn,
+                          [safe, bar] { if (safe != nullptr) exportdone::barDone (*bar, safe->progressValue); });
+        return;
+    }
+    auto* aw = new juce::AlertWindow ("Export stopped", text, juce::MessageBoxIconType::WarningIcon, place::anchor (this));
+    aw->addButton ("OK", 0, juce::KeyPress (juce::KeyPress::returnKey), juce::KeyPress (juce::KeyPress::escapeKey));
+    aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw] (int) { delete aw; }));
 }
 
 namespace
@@ -1534,17 +1678,24 @@ class StemsPanel : public juce::Component
 {
 public:
     struct Entry { juce::Uuid id; juce::String name; bool on = false; };
-    StemsPanel (std::vector<Entry> entries, std::function<void (const juce::Uuid&, bool)> setOne) : list (std::move (entries)), set (std::move (setOne))
+    struct Texts { juce::String title, note, empty; };
+    static Texts stemsTexts()
     {
-        title.setText ("Export these buses as stems too:", juce::dontSendNotification);
+        return { "Export these buses as stems too:",
+                 "Each ticked bus becomes its own stereo file for every piece, at the master's level (so the stems keep its balance), in the master's format, "
+                 "in a Stems folder next to the masters. A bus that goes to no outputs works too.",
+                 "There is no other Int or Ext bus in this project. Add one in a mixer (+ Strip...), send what you want to it, and it is listed here." };
+    }
+    StemsPanel (std::vector<Entry> entries, std::function<void (const juce::Uuid&, bool)> setOne, Texts texts = stemsTexts()) : list (std::move (entries)), set (std::move (setOne))
+    {
+        title.setText (texts.title, juce::dontSendNotification);
         title.setFont (juce::FontOptions (13.0f, juce::Font::bold)); title.setColour (juce::Label::textColourId, theme::text);
         addAndMakeVisible (title);
-        note.setText ("Each ticked bus becomes its own stereo file for every piece, at the master's level (so the stems keep its balance), in the master's format, "
-                      "in a Stems folder next to the masters. A bus that goes to no outputs works too.", juce::dontSendNotification);
+        note.setText (texts.note, juce::dontSendNotification);
         note.setFont (juce::FontOptions (11.5f)); note.setColour (juce::Label::textColourId, theme::dimText);
         note.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (note);
-        empty.setText ("There is no other Int or Ext bus in this project. Add one in a mixer (+ Strip...), send what you want to it, and it is listed here.", juce::dontSendNotification);
+        empty.setText (texts.empty, juce::dontSendNotification);
         empty.setFont (juce::FontOptions (12.0f)); empty.setColour (juce::Label::textColourId, theme::text); empty.setJustificationType (juce::Justification::topLeft);
         addChildComponent (empty); empty.setVisible (list.empty());
         for (auto& e : list)
@@ -1604,7 +1755,7 @@ void MasteringComponent::chooseStems()
     std::vector<StemsPanel::Entry> es;
     for (int pass = 0; pass < 2; ++pass)                                  // the Ext buses, then the Int buses (as in the Render from list)
         for (auto& b : app.project.buses)
-            if (b.external == (pass == 0) && b.id != master)
+            if (b.external == (pass == 0) && b.id != master && ! surround::isSurround (b.format))      // (3.39.0: stems are stereo files)
                 es.push_back ({ b.id, b.name + (b.external ? "  (Ext bus)" : "  (Int bus)"), std::find (def().stemIds.begin(), def().stemIds.end(), b.id) != def().stemIds.end() });
     juce::Component::SafePointer<MasteringComponent> safe (this);
     auto panel = std::make_unique<StemsPanel> (std::move (es), [safe] (const juce::Uuid& id, bool on)
@@ -1636,18 +1787,25 @@ void MasteringComponent::setView (int v)
 {
     if (v != 1) stopPlay();
     view = v; def().view = v;
-    vmTab.setToggleState (v == 0, juce::dontSendNotification); ddpTab.setToggleState (v == 1, juce::dontSendNotification); formTab.setToggleState (v == 2, juce::dontSendNotification);
+    vmTab.setToggleState (v == 0, juce::dontSendNotification); ddpTab.setToggleState (v == 1, juce::dontSendNotification); formTab.setToggleState (v == 2, juce::dontSendNotification); atmosTab.setToggleState (v == 3, juce::dontSendNotification);
     vmTab.setColour (juce::TextButton::buttonColourId, v == 0 ? theme::accent : theme::button);
     ddpTab.setColour (juce::TextButton::buttonColourId, v == 1 ? theme::accent : theme::button);
     formTab.setColour (juce::TextButton::buttonColourId, v == 2 ? theme::accent : theme::button);
-    const bool vm = v == 0, dd = v == 1, fm = v == 2;
-    for (juce::Component* c : std::initializer_list<juce::Component*> { vmList.get(), &vmAll, &vmNone, &vmUp, &vmDown })      // the list of pieces: shared by the Virtual Master and the listening copies
-        c->setVisible (vm || fm);
+    atmosTab.setColour (juce::TextButton::buttonColourId, v == 3 ? theme::accent : theme::button);
+    const bool vm = v == 0, dd = v == 1, fm = v == 2, at = v == 3;
+    for (juce::Component* c : std::initializer_list<juce::Component*> { vmList.get(), &vmAll, &vmNone, &vmUp, &vmDown })      // the list of pieces: shared by the Virtual Master, the listening copies and the Atmos files
+        c->setVisible (vm || fm || at);
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &atmosCaption, &atmosIntro, &atmosBusesCaption, &atmosBusesButton, &atmosLfeToggle, &atmosLfeSlider, &atmosLfeUnit, &atmosDitherToggle,
+                                                                         &atmosNotes, &atmosFolderCaption, &atmosFolderEditor, &atmosChoose, &atmosStatus, &atmosProgress, &atmosExport })
+        c->setVisible (at);
+    atmosShow.setVisible (at && atmosShow.isVisible());
+    if (at) refreshAtmosControls();
     for (juce::Component* c : std::initializer_list<juce::Component*> { &vmSettings, &vmProgress, &vmStatus, &exportButton })
         c->setVisible (vm);
     showButton.setVisible (vm && showButton.isVisible());
     for (juce::Component* c : std::initializer_list<juce::Component*> { &formCaption, &formIntro, &formSingleCaption, &formSingleBox, &formAudioCaption, &formAudioBox, &formRateCaption, &formRateBox, &formBitsCaption, &formBitsBox,
-                                                                         &formLevelNote, &formLevelBox, &formInfo, &formFolderCaption, &formFolderEditor, &formChoose, &formStatus, &formProgress, &formExport })
+                                                                         &formLevelNote, &formLevelBox, &formInfo, &formFolderCaption, &formFolderEditor, &formChoose, &formStatus, &formProgress, &formExport,
+                                                                         &formEditorCaption, &formEditorName })
         c->setVisible (fm);
     formShow.setVisible (fm && formShow.isVisible());
     formReportButton.setVisible (fm && lastReport.isNotEmpty());
@@ -1686,15 +1844,22 @@ void MasteringComponent::resized()
     auto all = getLocalBounds();
     {
         auto bar = all.removeFromTop (46).reduced (8, 0);
-        vmTab.setBounds (bar.removeFromLeft (150).withSizeKeepingCentre (146, grid::btnH + 4));
-        ddpTab.setBounds (bar.removeFromLeft (150).withSizeKeepingCentre (146, grid::btnH + 4));
+        // 3.76.0 (asked for on 28 November 2026): the pages in this order - Listening copy, Virtual Master, DDP, Atmos (the views keep their numbers)
         formTab.setBounds (bar.removeFromLeft (150).withSizeKeepingCentre (146, grid::btnH + 4));
-        (void) bar;                                                                // (the top bar holds only the tabs, so the pin and moon buttons have the corner to themselves)
+        vmTab.setBounds (bar.removeFromLeft (150).withSizeKeepingCentre (146, grid::btnH + 4));
+        ddpTab.setBounds (bar.removeFromLeft (110).withSizeKeepingCentre (106, grid::btnH + 4));
+        atmosTab.setBounds (bar.removeFromLeft (110).withSizeKeepingCentre (106, grid::btnH + 4));
+        // 3.83.0: "Give plug-ins time to prepare" beside the tabs - it is for every page's renders, and the row below has no room on the DDP
+        // page (there it made the window scroll across at 1360 wide). The corner stays the pin and moon buttons' own: this ends 400 px short of it.
+        bar.removeFromLeft (26);
+        prepareToggle.setBounds (bar.removeFromLeft (208).withSizeKeepingCentre (208, grid::btnH)); bar.removeFromLeft (4);
+        prepareBox.setBounds (bar.removeFromLeft (66).withSizeKeepingCentre (66, grid::btnH));
+        (void) bar;                                                                // (the top bar holds the tabs and that, so the pin and moon buttons have the corner to themselves)
     }
     {
         auto strip = all.removeFromTop (34).reduced (8, 3);                        // the row below: what is rendered (from / source / tail), then the renders
         renderCaption.setBounds (strip.removeFromLeft (86));
-        mixerBox.setBounds (strip.removeFromLeft (200).withSizeKeepingCentre (200, grid::btnH)); strip.removeFromLeft (6);
+        mixerBox.setBounds (strip.removeFromLeft (230).withSizeKeepingCentre (230, grid::btnH)); strip.removeFromLeft (6);     // (3.71.0: 230 - "Each piece through its own mixer" was squeezed)
         sourceBox.setBounds (strip.removeFromLeft (210).withSizeKeepingCentre (210, grid::btnH)); strip.removeFromLeft (8);
         tailCaption.setBounds (strip.removeFromLeft (42));
         tailBox.setBounds (strip.removeFromLeft (70).withSizeKeepingCentre (70, grid::btnH)); strip.removeFromLeft (14);
@@ -1706,7 +1871,201 @@ void MasteringComponent::resized()
         renderStatus.setBounds (strip);
     }
     all.reduce (10, 10);
-    if (view == 0) layoutVm (all); else if (view == 2) layoutForms (all); else layoutDdp (all);
+    if (view == 0) layoutVm (all); else if (view == 2) layoutForms (all); else if (view == 3) layoutAtmos (all); else layoutDdp (all);
+}
+
+// ----------------------------------------------------------------------------- 3.40.0: the Atmos tab
+void MasteringComponent::buildAtmosTab()
+{
+    auto cap = [this] (juce::Label& l, const juce::String& t, bool bold = false) { styleCaption (l, t, bold); addChildComponent (l); };
+    cap (atmosCaption, "Dolby Atmos master files (ADM BWF)", true);
+    cap (atmosIntro, "The same pieces as the Virtual Master, each written as one Dolby Atmos master file (ADM BWF, 24-bit, named \"... (Atmos).wav\"), covering exactly the "
+                     "stretch the Virtual Master's stereo file covers, so the two line up to the sample. Every ticked surround bus goes into the file as its own bed and "
+                     "objects (a 9.1.6 bus: a 7.1.2 bed plus the wides and the front and rear tops as fixed objects), as it leaves its own fader - so a reverb bus and the dry "
+                     "sound can be given different binaural settings afterwards. Fermata writes the audio and the ADM description; open the files in the Fiedler Mastering "
+                     "Console to set the binaural render modes, the downmix and trims, measure the loudness (-18 LKFS, -1 dBTP) and write the delivery files.");
+    atmosIntro.setJustificationType (juce::Justification::topLeft); atmosIntro.setMinimumHorizontalScale (1.0f);
+    cap (atmosBusesCaption, "Buses in the file"); cap (atmosFolderCaption, "Folder"); cap (atmosStatus, ""); cap (atmosNotes, ""); cap (atmosLfeUnit, "Hz");
+    atmosStatus.setJustificationType (juce::Justification::topLeft); atmosNotes.setJustificationType (juce::Justification::topLeft); atmosNotes.setMinimumHorizontalScale (1.0f);
+    atmosNotes.setColour (juce::Label::textColourId, theme::warn);
+    atmosBusesButton.setTooltip ("Which surround buses are written into every file, each as its own bed and objects. The file's channels follow the order of the buses in the project.");
+    atmosBusesButton.onClick = [this] { chooseAtmosBuses(); };
+    atmosLfeToggle.setButtonText ("Low-pass the LFE at");
+    atmosLfeToggle.setTooltip ("The delivery spec: audio in the LFE channel should be low-passed between 100 and 150 Hz. A 4th-order filter (24 dB per octave) on every LFE channel of the file; the buses themselves are not changed.");
+    atmosLfeToggle.onClick = [this] { def().atmos.lfeLowPass = atmosLfeToggle.getToggleState(); touched(); refreshAtmosControls(); };
+    atmosLfeSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    atmosLfeSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, grid::btnH);
+    atmosLfeSlider.setRange (AtmosExportSettings::kMinLfeHz, AtmosExportSettings::kMaxLfeHz, 1.0);
+    atmosLfeSlider.setTooltip ("Anywhere from 100 to 150 Hz (the delivery spec's range)");
+    atmosLfeSlider.onValueChange = [this] { if (updating) return; def().atmos.lfeHz = (float) atmosLfeSlider.getValue(); touched(); };
+    atmosDitherToggle.setButtonText ("Dither (TPDF) when cutting the render to 24 bits");
+    atmosDitherToggle.onClick = [this] { def().atmos.dither = atmosDitherToggle.getToggleState(); touched(); };
+    atmosFolderEditor.onTextChange = [this] { def().atmos.folder = atmosFolderEditor.getText(); touched(); };
+    atmosFolderEditor.setTooltip ("Empty: the project's Bounced Media / Mastered Audio / Atmos folder");
+    atmosChoose.onClick = [this] { chooseAtmosFolder(); };
+    atmosExport.setColour (juce::TextButton::buttonColourId, theme::accent);
+    atmosExport.onClick = [this] { startAtmosExport(); };
+    atmosShow.onClick = [this] { if (lastAtmosOutput.exists()) lastAtmosOutput.revealToUser(); };
+    for (juce::Component* c : std::initializer_list<juce::Component*> { &atmosCaption, &atmosIntro, &atmosBusesCaption, &atmosBusesButton, &atmosLfeToggle, &atmosLfeSlider, &atmosLfeUnit, &atmosDitherToggle,
+                                                                         &atmosNotes, &atmosFolderCaption, &atmosFolderEditor, &atmosChoose, &atmosStatus, &atmosProgress, &atmosExport, &atmosShow })
+        addChildComponent (c);
+    refreshAtmosControls();
+}
+
+void MasteringComponent::refreshAtmosControls()
+{
+    updating = true;
+    const auto& a = def().atmos;
+    juce::StringArray names; int channels = 0;
+    for (auto& b : app.project.buses)
+        if (surround::isSurround (b.format) && std::find (a.busIds.begin(), a.busIds.end(), b.id) != a.busIds.end()) { names.add (b.name + " (" + surround::name (b.format) + ")"); channels += surround::channels (surround::speakersOf (b.format)); }
+    atmosBusesButton.setButtonText (names.isEmpty() ? juce::String ("None - choose the surround buses to write...")
+                                                    : juce::String (names.size()) + (names.size() == 1 ? " bus: " : " buses: ") + names.joinIntoString (", ") + "   (" + juce::String (channels) + " channels)");
+    atmosLfeToggle.setToggleState (a.lfeLowPass, juce::dontSendNotification);
+    atmosLfeSlider.setValue (a.lfeHz, juce::dontSendNotification); atmosLfeSlider.setEnabled (a.lfeLowPass);
+    atmosDitherToggle.setToggleState (a.dither, juce::dontSendNotification);
+    if (atmosFolderEditor.getText() != a.folder) atmosFolderEditor.setText (a.folder, false);
+    const auto notes = atmosExportNotes (app.project, def());
+    atmosNotes.setText (notes.joinIntoString ("\n"), juce::dontSendNotification);
+    updating = false;
+}
+
+void MasteringComponent::chooseAtmosBuses()
+{
+    std::vector<StemsPanel::Entry> es;
+    for (int pass = 0; pass < 2; ++pass)                                  // the Int buses (the usual ones: a reverb, a bed), then the Ext buses
+        for (auto& b : app.project.buses)
+            if (b.external == (pass == 1) && surround::isSurround (b.format))
+                es.push_back ({ b.id, b.name + "  (" + (b.external ? "Ext bus, " : "Int bus, ") + surround::name (b.format) + ")", std::find (def().atmos.busIds.begin(), def().atmos.busIds.end(), b.id) != def().atmos.busIds.end() });
+    StemsPanel::Texts t;
+    t.title = "Write these surround buses into every Atmos file:";
+    t.note = "Each ticked bus goes in as its own bed and objects, named after the bus, as it leaves its own fader (what it is sent on to - the bus your speakers hear - is not in the file). "
+             "The Mastering Console sums them, and can give each a binaural setting of its own. At most 128 channels in all (eight 9.1.6 buses).";
+    t.empty = "There is no surround bus in this project. Add one in a mixer (+ Strip > Int Bus > 9.1.6 ...), send the tracks to it, and it is listed here.";
+    juce::Component::SafePointer<MasteringComponent> safe (this);
+    auto panel = std::make_unique<StemsPanel> (std::move (es), [safe] (const juce::Uuid& id, bool on)
+    {
+        if (safe == nullptr) return;
+        auto& v = safe->def().atmos.busIds;
+        const auto it = std::find (v.begin(), v.end(), id);
+        if (on && it == v.end()) v.push_back (id);
+        if (! on && it != v.end()) v.erase (it);
+        safe->touched();
+        safe->refreshAtmosControls();
+    }, t);
+    juce::CallOutBox::launchAsynchronously (std::move (panel), atmosBusesButton.getScreenBounds(), nullptr);
+}
+
+void MasteringComponent::chooseAtmosFolder()
+{
+    const auto start = juce::File (def().atmos.folder);
+    chooser = std::make_unique<juce::FileChooser> ("Choose the folder for the Atmos files", start.exists() ? start : app.project.masteredFolder());
+    juce::Component::SafePointer<MasteringComponent> safe (this);
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [safe] (const juce::FileChooser& fc)
+    {
+        if (safe == nullptr || fc.getResult() == juce::File()) return;
+        safe->def().atmos.folder = fc.getResult().getFullPathName(); safe->atmosFolderEditor.setText (safe->def().atmos.folder, false);
+        safe->touched();
+    });
+}
+
+void MasteringComponent::startAtmosExport()
+{
+    if (atmosJob != nullptr) { atmosJob->cancel(); atmosStatus.setText ("Cancelling...", juce::dontSendNotification); return; }
+    if (job != nullptr || renderJob != nullptr || othersRendering()) { atmosStatus.setColour (juce::Label::textColourId, theme::warn); atmosStatus.setText ("Another export or the renders are running: try again when they have finished.", juce::dontSendNotification); return; }
+    if (app.engine.isRecording()) { showError ("Exports", "Stop recording first."); return; }
+    AtmosJobSpec spec;
+    const auto err = makeAtmosSpec (app.project, def(), spec);
+    if (err.isNotEmpty()) { atmosStatus.setColour (juce::Label::textColourId, theme::warn); atmosStatus.setText (err, juce::dontSendNotification); return; }
+    {   // 3.18.0: asks first while Rec is on
+        juce::Component::SafePointer<MasteringComponent> safe (this);
+        if (app.recModeHolds ("The Atmos export", [safe] { if (safe != nullptr) safe->startAtmosExport(); })) return;
+    }
+    atmosStatus.setColour (juce::Label::textColourId, theme::text);
+    atmosStatus.setText ("Starting...", juce::dontSendNotification);
+    atmosShow.setVisible (false);
+    atmosProgressValue = 0.0;
+    exportdone::barStart (atmosProgress);                                  // (3.61.0)
+    setBusy (true);
+    juce::Component::SafePointer<MasteringComponent> safe (this);
+    atmosJob = std::make_unique<AtmosExportJob> (app.project, spec, [safe] (AtmosExportResult r) { if (safe != nullptr) safe->atmosFinished (r); }, false);
+    syncBusy();
+    atmosJob->start();
+}
+
+void MasteringComponent::atmosFinished (const AtmosExportResult& r)
+{
+    atmosJob.reset();
+    setBusy (false);
+    atmosProgressValue = r.error.isEmpty() && ! r.cancelled ? 1.0 : 0.0;
+    if (r.cancelled) { atmosStatus.setColour (juce::Label::textColourId, theme::text); atmosStatus.setText ("Cancelled.", juce::dontSendNotification); return; }
+    juce::String text;
+    if (r.error.isNotEmpty())
+    {
+        atmosStatus.setColour (juce::Label::textColourId, theme::warn); atmosStatus.setText (r.error, juce::dontSendNotification);
+        text = "The Atmos export did not finish:\n\n" + r.error;
+    }
+    else
+    {
+        atmosStatus.setColour (juce::Label::textColourId, r.clipped ? theme::warn : theme::text);
+        atmosStatus.setText ("Done: " + juce::String (r.files.size()) + " Atmos file" + (r.files.size() == 1 ? "" : "s") + " of " + juce::String (r.channels) + " channels, loudest sample " + juce::String (r.peakDb, 1) + " dBFS"
+                             + (r.clipped ? "   -  THIS CLIPPED: a bus went over 0 dB (lower its fader and export again)." : "") + "\n" + juce::File (r.files[0]).getFileName() + (r.files.size() > 1 ? "  ..." : ""), juce::dontSendNotification);
+        lastAtmosOutput = juce::File (r.files[0]); atmosShow.setVisible (true);
+        text << juce::String (r.files.size()) << (r.files.size() == 1 ? " Atmos master file" : " Atmos master files") << " written (" << r.channels << " channels, "
+             << juce::String (r.sampleRate / 1000.0, r.sampleRate == 48000.0 ? 0 : 1) << " kHz, 24-bit), each exactly as long as its Virtual Master file.\n\nFolder: " << lastAtmosOutput.getParentDirectory().getFullPathName()
+             << "\nLoudest sample: " << juce::String (r.peakDb, 1) << " dBFS" << (r.clipped ? "  -  THIS CLIPPED" : "") << "."
+             << (r.peakDb < -60.0f ? "\n\nThe ticked buses carried next to nothing: are the sends to them turned up, and the pieces' tracks going to them?" : "")
+             << "\n\nNext: open the files in the Fiedler Mastering Console - set the binaural render mode of each bed and object, the downmix (Direct Render; Lo/Ro), "
+                "measure the loudness (-18 LKFS integrated, -1 dBTP) and let it write the delivery files.";
+    }
+    resized();
+    if (r.error.isEmpty())
+    {   // 3.61.0: the same box as every export - what, each file's name, where - then the bar says Export complete
+        auto firstLine = text.upToFirstOccurrenceOf ("\n", false, false);
+        auto rest = text.fromFirstOccurrenceOf ("\n", false, false).trim();
+        if (rest.startsWith ("Folder:")) rest = rest.fromFirstOccurrenceOf ("\n", false, false).trim();
+        juce::Component::SafePointer<MasteringComponent> safe (this);
+        exportdone::show (this, "Atmos export complete", firstLine, r.files, rest, r.clipped,
+                          [safe] { if (safe != nullptr) exportdone::barDone (safe->atmosProgress, safe->atmosProgressValue); });
+        return;
+    }
+    auto* aw = new juce::AlertWindow ("Atmos export stopped", text, juce::MessageBoxIconType::WarningIcon, place::anchor (this));
+    aw->addButton ("OK", 0, juce::KeyPress (juce::KeyPress::returnKey), juce::KeyPress (juce::KeyPress::escapeKey));
+    aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw] (int) { delete aw; }));
+}
+
+void MasteringComponent::layoutAtmos (juce::Rectangle<int> area)
+{
+    auto left = area.removeFromLeft (juce::jmax (380, area.getWidth() * 48 / 100));
+    area.removeFromLeft (12);
+    auto btns = left.removeFromBottom (32);
+    left.removeFromBottom (6);
+    vmList->setBounds (left);
+    vmList->setShowVersions (false);                                       // (3.52.0: the version keys are the Listening copy tab's)
+    for (auto* b : { &vmAll, &vmNone, &vmUp, &vmDown }) b->setBounds (btns.removeFromLeft (grid::btnW).withSizeKeepingCentre (grid::btnW - 4, grid::btnH + 2));
+    auto bottom = area.removeFromBottom (74);
+    area.removeFromBottom (6);
+    atmosStatus.setBounds (bottom.removeFromTop (38));
+    {
+        auto buttons = bottom.removeFromBottom (32);
+        atmosExport.setBounds (buttons.removeFromRight (190).reduced (2));
+        atmosShow.setBounds (buttons.removeFromRight (150).reduced (2));
+        buttons.removeFromRight (8);
+        atmosProgress.setBounds (buttons.withSizeKeepingCentre (buttons.getWidth(), 18));
+    }
+    // 3.71.0: a stack whose gaps close up on a short screen (FitLayout.h), as the Listening copy page
+    const auto page = area.reduced (6, 4);
+    const int lines = juce::jmax (1, (int) std::ceil (fit::textWidth (atmosIntro.getFont(), atmosIntro.getText()) / ((float) juce::jmax (100, page.getWidth() - 10) * 0.9f)));
+    fit::stack (page, 6, 2, [&] (fit::Rows& row)
+    {
+        atmosCaption.setBounds (row (20));
+        atmosIntro.setBounds (row (juce::jmax (48, juce::roundToInt (atmosIntro.getFont().getHeight() * 1.2f) * lines + 4)));
+        { auto x = row (grid::btnH + 2); atmosBusesCaption.setBounds (x.removeFromLeft (110)); atmosBusesButton.setBounds (x); }
+        { auto x = row (grid::btnH + 2); atmosLfeToggle.setBounds (x.removeFromLeft (170)); atmosLfeUnit.setBounds (x.removeFromRight (30)); atmosLfeSlider.setBounds (x.removeFromLeft (juce::jmin (x.getWidth(), 260))); }
+        atmosDitherToggle.setBounds (row (grid::btnH + 2));
+        { auto x = row (grid::btnH + 2); atmosFolderCaption.setBounds (x.removeFromLeft (60)); atmosChoose.setBounds (x.removeFromRight (136)); x.removeFromRight (4); atmosFolderEditor.setBounds (x); }
+        atmosNotes.setBounds (row (70));
+    });
 }
 
 void MasteringComponent::layoutForms (juce::Rectangle<int> area)
@@ -1717,6 +2076,7 @@ void MasteringComponent::layoutForms (juce::Rectangle<int> area)
     auto btns = left.removeFromBottom (32);
     left.removeFromBottom (6);
     vmList->setBounds (left);
+    vmList->setShowVersions (true);                                        // 3.52.0: each piece's version key (only on this tab)
     for (auto* b : { &vmAll, &vmNone, &vmUp, &vmDown }) b->setBounds (btns.removeFromLeft (grid::btnW).withSizeKeepingCentre (grid::btnW - 4, grid::btnH + 2));
 
     auto bottom = area.removeFromBottom (74);
@@ -1730,19 +2090,34 @@ void MasteringComponent::layoutForms (juce::Rectangle<int> area)
         buttons.removeFromRight (8);
         formProgress.setBounds (buttons.withSizeKeepingCentre (buttons.getWidth(), 18));
     }
-    auto r = area.reduced (6, 4);
-    auto row = [&] (int h) { auto x = r.removeFromTop (h); r.removeFromTop (6); return x; };
-    formCaption.setBounds (row (20));
-    formIntro.setBounds (row (juce::jmax (64, juce::roundToInt (formIntro.getFont().getHeight() * 1.25f) * (1 + juce::roundToInt ((float) juce::GlyphArrangement::getStringWidthInt (formIntro.getFont(), formIntro.getText()) / (float) juce::jmax (100, r.getWidth() - 10))))));
-    auto labelled = [&] (juce::Label& l, juce::ComboBox& c) { auto x = row (grid::btnH + 2); l.setBounds (x.removeFromLeft (110)); c.setBounds (x.removeFromLeft (juce::jmin (x.getWidth(), 340))); };
-    labelled (formSingleCaption, formSingleBox);
-    labelled (formAudioCaption, formAudioBox);
-    labelled (formRateCaption, formRateBox);
-    labelled (formBitsCaption, formBitsBox);
-    formInfo.setBounds (row (34));
-    formLevelNote.setBounds (row (20));
-    formLevelBox.setBounds (row (LevelBox::kHeight));
-    { auto x = row (grid::btnH + 2); formFolderCaption.setBounds (x.removeFromLeft (60)); formChoose.setBounds (x.removeFromRight (136)); x.removeFromRight (4); formFolderEditor.setBounds (x); }
+    // 3.71.0: the rows as a stack whose gaps close up on a short screen (FitLayout.h); if that is still not enough, the window scrolls. (They were
+    // taken one by one from the top, and on a smaller screen the last row - "Your name" - got what was left: a sliver.)
+    const auto page = area.reduced (6, 4);
+    const int textW = juce::jmax (100, page.getWidth() - 10);
+    auto linesFor = [textW] (const juce::Label& l, const juce::String& text)        // (rounded up, with a tenth for the ends of lines that wrap early)
+    {
+        return juce::jmax (1, (int) std::ceil (fit::textWidth (l.getFont(), text) / ((float) textW * 0.9f)));
+    };
+    fit::stack (page, 6, 2, [&] (fit::Rows& row)
+    {
+        formCaption.setBounds (row (20));
+        formIntro.setBounds (row (juce::jmax (48, juce::roundToInt (formIntro.getFont().getHeight() * 1.2f) * linesFor (formIntro, formIntro.getText()) + 4)));
+        auto labelled = [&] (juce::Label& l, juce::ComboBox& c) { auto x = row (grid::btnH + 2); l.setBounds (x.removeFromLeft (110)); c.setBounds (x.removeFromLeft (juce::jmin (x.getWidth(), 340))); };
+        labelled (formSingleCaption, formSingleBox);
+        labelled (formAudioCaption, formAudioBox);
+        labelled (formRateCaption, formRateBox);
+        labelled (formBitsCaption, formBitsBox);
+        {   // (3.51.0: as many lines as its text needs - it now begins with the versions the copies will be of)
+            const int lineH = juce::roundToInt (formInfo.getFont().getHeight() * 1.2f);
+            int lines = 0;
+            for (auto& ln : juce::StringArray::fromLines (formInfo.getText())) lines += linesFor (formInfo, ln);
+            formInfo.setBounds (row (juce::jmax (34, lineH * juce::jmax (1, lines) + 4)));
+        }
+        formLevelNote.setBounds (row (20));
+        formLevelBox.setBounds (row (LevelBox::kHeight));
+        { auto x = row (grid::btnH + 2); formFolderCaption.setBounds (x.removeFromLeft (60)); formChoose.setBounds (x.removeFromRight (136)); x.removeFromRight (4); formFolderEditor.setBounds (x); }
+        { auto x = row (grid::btnH + 2); formEditorCaption.setBounds (x.removeFromLeft (110)); formEditorName.setBounds (x.removeFromLeft (juce::jmin (x.getWidth(), 340))); }   // (3.61.0)
+    });
 }
 
 static void layoutFieldGrid (juce::OwnedArray<MasterField>& fields, juce::Rectangle<int> area, int cols, int captionW, int& usedHeight)
@@ -1765,6 +2140,7 @@ void MasteringComponent::layoutVm (juce::Rectangle<int> area)
     auto btns = left.removeFromBottom (32);
     left.removeFromBottom (6);
     vmList->setBounds (left);
+    vmList->setShowVersions (false);                                       // (3.52.0: the version keys are the Listening copy tab's)
     for (auto* b : { &vmAll, &vmNone, &vmUp, &vmDown }) b->setBounds (btns.removeFromLeft (grid::btnW).withSizeKeepingCentre (grid::btnW - 4, grid::btnH + 2));
 
     // the export controls at the bottom: the progress bar and the buttons share one row
@@ -1868,7 +2244,7 @@ void MasteringComponent::layoutDdp (juce::Rectangle<int> area)
         auto r1 = bottom.removeFromTop (grid::btnH + 6);
         ddpNorm.setBounds (r1.removeFromLeft (170)); ddpPeakEditor.setBounds (r1.removeFromLeft (64)); ddpPeakUnit.setBounds (r1.removeFromLeft (54).withTrimmedLeft (6));
         r1.removeFromLeft (10); ddpTogether.setBounds (r1.removeFromLeft (210));
-        zipToggle.setBounds (r1.removeFromLeft (130)); cueToggle.setBounds (r1.removeFromLeft (150));
+        zipToggle.setBounds (r1.removeFromLeft (146)); cueToggle.setBounds (r1.removeFromLeft (240));         // (3.71.0: wide enough for their words)
         r1.removeFromLeft (10);
         ddpFolderCaption.setBounds (r1.removeFromLeft (60)); ddpChoose.setBounds (r1.removeFromRight (136)); r1.removeFromRight (4); ddpFolderEditor.setBounds (r1.reduced (0, 1));
         bottom.removeFromTop (4);
@@ -1944,7 +2320,7 @@ void MasteringComponent::updateTimeLabel()
 
 void MasteringComponent::startPlay (double fromSec, double toSec)
 {
-    if (app.engine.isRecording()) { showError ("Mastering", "Stop recording first."); return; }
+    if (app.engine.isRecording()) { showError ("Exports", "Stop recording first."); return; }
     const bool continuing = discPlaying;                                        // (clicking in the timeline while it plays: the renders were checked when it started)
     if (discPlaying) { app.stopPlayback(); discPlaying = false; }
     if (job != nullptr) { ddpStatus.setColour (juce::Label::textColourId, theme::warn); ddpStatus.setText ("Wait for the export to finish before playing.", juce::dontSendNotification); return; }
@@ -2054,7 +2430,7 @@ void MasteringComponent::openIsrcTool()
     else { yy = juce::String (juce::Time::getCurrentTime().getYear() % 100).paddedLeft ('0', 2); }
     auto* aw = new juce::AlertWindow ("ISRCs for the tracks",
                                       "An ISRC looks like GB-XXX-YY-NNNNN: country, label (registrant), year, then the track's own number. Type the first track's number and the other " + juce::String ((int) order.size() - 1) + " track(s) follow in disc order.",
-                                      juce::MessageBoxIconType::NoIcon, this);
+                                      juce::MessageBoxIconType::NoIcon, place::anchor (this));
     aw->addTextEditor ("cc", cc, "Country code (2 letters, e.g. GB)");
     aw->addTextEditor ("reg", reg, "Registrant / label code (3 letters or numbers)");
     aw->addTextEditor ("yy", yy, "Year code (2 digits)");
@@ -2206,7 +2582,7 @@ void MasteringComponent::lookAtRenders()
 
 bool MasteringComponent::checkRenders (bool force)
 {
-    if (job != nullptr || renderJob != nullptr) { scheduleRecheck (500); return false; }
+    if (job != nullptr || renderJob != nullptr || othersRendering()) { scheduleRecheck (500); return false; }      // (3.74.0: or the Spectrogram Editing window is rendering a piece)
     if (app.engine.isRecording()) return false;
     RenderParams rp;
     const auto perr = makeRenderParams (app.project, def(), rp);
@@ -2249,7 +2625,8 @@ bool MasteringComponent::checkRenders (bool force)
     }
     renderProgressValue = 0.0;
     renderStatus.setColour (juce::Label::textColourId, theme::text);
-    renderStatus.setText ("Rendering " + juce::String (batch->toRender()) + " of " + juce::String (batch->total()) + " pieces through their mixers...", juce::dontSendNotification);
+    renderStatus.setText ("Rendering " + juce::String (batch->toRender()) + " of " + juce::String (batch->total()) + " pieces through their mixers..."
+                          + (def().prepareOn ? " (plug-ins get " + juce::String (def().prepareSeconds) + " s to prepare first)" : juce::String()), juce::dontSendNotification);
     renderLight.set (juce::Colour (0xff3b8fe0)); renderNowNeeded = false;
     updateRenderButtons(); refreshVm(); refreshDdp (false);
     juce::Component::SafePointer<MasteringComponent> safe (this);
@@ -2261,6 +2638,7 @@ bool MasteringComponent::checkRenders (bool force)
             if (auto* e = editOf (batch->editAt (i))) renderingParts[e->id.toString()] = masterRenderParts (app.project, *e, rp);   // (what the render is made from: see renderFinished)
         }
     renderJob = std::make_unique<MasterRenderJob> (std::move (batch), [safe] (juce::String err) { if (safe != nullptr) safe->renderFinished (err); });
+    syncBusy();
     return false;
 }
 

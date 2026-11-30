@@ -54,7 +54,20 @@ struct RegionFile
     int          numChannels = 1;
     juce::int64  fileStart = 0;        // the take's sample that sits at sample 0 of this file (0 for a whole take; a repaired / pitch-corrected piece is a short file that starts later)
     juce::File   rxFrom {};            // 3.22.0: this file is a copy of a file saved in a linked program (RX, Melodyne ...); each later save of that file is brought in again (empty = not)
+    /** 3.76.0: what this track of the piece played before each offline change swapped a new file in - a ReTouch / Noise-mode fix, a pitch
+        correction, a gain box of the Spectrogram Editing window, audio that came back from another program - the oldest first. So the first is
+        the ORIGINAL recording ("Revert to the original audio") and the last is what the newest change replaced (taking one change off again).
+        Empty: nothing has been swapped in since 3.76.0 (an fx clip made before that has no memory: the take is asked - Project::originalFileOf).
+        Saved as "before" (only when there is any); the pieces a piece is cut into each keep the list. */
+    struct Before { juce::File file; juce::int64 fileStart = 0; juce::String name; };       // (name: what the piece was called then - "012", or "012 (pitch)")
+    std::vector<Before> before;
+    /** A new file takes this track's place; what played until now is remembered ('pieceName': the piece's name as it is, before the change renames it). */
+    void swapIn (const juce::File& f, juce::int64 start, const juce::String& pieceName) { before.push_back ({ file, fileStart, pieceName }); file = f; fileStart = start; }
 };
+
+/** 3.43.0: the most a volume change raises a track - the right-click "Change volume" boxes and the trim window's Level go up to this (was +12 dB in the
+    boxes, +24 dB for a piece's level). A project file keeps up to +60 dB (Project.cpp: dbFromVar), so older programs read these levels unchanged. */
+inline constexpr float kVolumeChangeMaxDb = 36.0f;
 
 /** A volume change inside a piece of an edit: from 'at' (samples after the piece's start) each file moves to its own level 'db[i]'
     (aligned with the piece's files), instantly if 'ramp' is 0, otherwise gliding over 'ramp' seconds. */
@@ -168,7 +181,7 @@ struct EditRegion
         for (auto& g : gains)
             if (! g.autoNorm && g.at <= tol && ! g.db.empty()) { for (size_t k = 0; k < db.size() && k < g.db.size(); ++k) db[k] = g.db[k]; ramp = g.ramp; break; }
         bool allZero = true;
-        for (auto& x : db) { if (x > -99.0f) x = juce::jlimit (-99.0f, 24.0f, x + d); allZero = allZero && std::abs (x) < 0.0005f; }
+        for (auto& x : db) { if (x > -99.0f) x = juce::jlimit (-99.0f, kVolumeChangeMaxDb, x + d); allZero = allZero && std::abs (x) < 0.0005f; }
         if (allZero) { for (size_t i = 0; i < gains.size(); ++i) if (! gains[i].autoNorm && gains[i].at <= tol) { gains.erase (gains.begin() + (long) i); break; } return; }
         setGainChange (0, ramp, db);
     }
@@ -258,11 +271,148 @@ struct EditGuide
     juce::int64 end() const noexcept       { return start + length(); }
 };
 
+/** 3.68.0 (asked for on 24 and 25 November 2026: "having the video in the project playing alongside, synced up with the audio may help steer
+    the mix ... I'd just need one video playing at a time (so 1 video track, as it were)"; the videographer sends .mp4 H.264 files): a video
+    clip in the edit's video lane. The lane holds any number of clips along the edit's timeline (a camera splits a long concert into several
+    files), one picture at a time - where clips overlap, the one that starts later is shown. The picture is decoded by the computer's own
+    video system (fermata ships no codecs: src/ui/VideoSource.h). fermata only shows it; fermata:Live reads and writes it with the edit.
+
+    When a clip is added it is lined up by itself (src/core/VideoSync.h): by the timecode in the video file or on the camera's sound, compared
+    with the timecode recorded with the takes the edit's pieces came from; else by the camera's sound, compared with the edit's own sound; else
+    it goes at 0:00:00. It is then LOCKED: it cannot be dragged until it is unlocked ("Unlock the sync"). Part of undo, except whether the
+    camera's sound is heard and its level (a listening choice, like a mixer's solo: kept in "videoSound", a view key). */
+struct EditVideo
+{
+    juce::Uuid   id;                                    // (a new random id for each clip)
+    juce::File   file;                                  // the video file, where it is (never copied into the project)
+    double       start = 0.0;                           // seconds on the edit's timeline where its first frame is shown (may be below 0)
+    double       length = 0.0;                          // seconds, as the file said when it was added
+    double       fps = 0.0;                             // frames a second (0: not known)
+    int          width = 0, height = 0;                 // pixels (0: not known)
+    bool         locked = true;                         // the sync: locked, the clip cannot be dragged or nudged
+    enum Synced : int { byHand = 0, byFileTimecode = 1, bySoundTimecode = 2, bySound = 3, atZero = 4, afterPrevious = 5 };
+    int          synced = atZero;                       // how it was placed (said in its menu); byHand once it has been moved by hand
+    juce::File   sound;                                 // the camera's own sound, read out of the video file into the project (none: it has none)
+    int          soundChannels = 0;
+    double       soundRate = 0.0;
+    int          soundLtc = -1;                         // the channel (0-based) of that sound that carries timecode (LTC), -1: none. It is never heard and never compared
+    bool         soundOn = false;                       // heard while the edit plays (a listening choice: not undone)
+    float        soundDb = 0.0f;                        // its level when heard
+    double end() const noexcept    { return start + length; }
+    bool active() const noexcept   { return file != juce::File() && length > 0.0 && std::isfinite (start); }
+    bool hasSound() const noexcept { return sound != juce::File() && soundChannels > 0 && soundRate > 0.0; }
+    /** One frame's length in seconds (1/25 when the rate is not known). */
+    double frameSeconds() const noexcept { return fps > 1.0 ? 1.0 / fps : 0.04; }
+};
+
 /** The edit: regions placed on a timeline. Normally butted end to end; slipping can open gaps / overlaps. */
+struct EditDef;
+
+/** 3.50.0: what one volume area gives one track along the timeline, ready for a player (no ids to look up on the audio thread): 1 outside
+    [from, to), 'gain' inside, a straight line in gain over each fade (as a volume change's glide is). */
+struct AreaGain
+{
+    juce::int64 from = 0, to = 0, in = 0, out = 0;      // timeline samples; 'in' and 'out' are the lengths of the fades
+    float gain = 1.0f;
+    float at (juce::int64 t) const noexcept
+    {
+        if (t < from || t >= to) return 1.0f;
+        if (in > 0 && t < from + in)  return 1.0f + (gain - 1.0f) * (float) (t - from) / (float) in;
+        if (out > 0 && t >= to - out) return 1.0f + (gain - 1.0f) * (float) (to - t) / (float) out;
+        return gain;
+    }
+};
+
+/** 3.50.0 (asked for on 10 November 2026): a volume change of an edit, as an AREA of the edit's timeline - so many dB for each track it is on, from
+    'from' to 'to', gliding in over 'fadeIn' and back over 'fadeOut'. It belongs to the edit, not to a piece: it crosses joins by itself, and it is
+    ADDED ON TOP of whatever level each piece has of its own (EditRegion::gains: the Trim window's level and its "normalise" glide, and the volume
+    changes made before 3.50.0, which stay as they are). The two never overwrite each other: what plays is the piece's level times the areas over it
+    (segmentsForEdit, Playback.cpp). Until 3.50.0 every change was a level written into a piece, absolute, for every file - a raise, the Trim
+    window's level and the normalise glide overwrote one another, and a change ended at the join unless a copy of it was put into the next piece.
+    Part of undo; saved with the edit ("volumeAreas": an older fermata does not read it, plays without it, and drops it when it saves).
+    Like the markers, an area keeps its place over the music when the music moves along (EditDef::rippleAfter, editversions::Riders). */
+struct VolumeArea
+{
+    juce::Uuid id;
+    juce::int64 from = 0, to = 0;                       // samples on the edit's timeline: the fade in begins at 'from', the fade out ends at 'to'
+    double fadeIn = 0.0, fadeOut = 0.0;                 // seconds
+    std::vector<std::pair<juce::Uuid, float>> db;       // track -> dB (kOff and below: silent). A track that is not listed is left alone.
+    static constexpr float kOff = -100.0f;
+
+    float dbOf (const juce::Uuid& track) const noexcept { for (auto& d : db) if (d.first == track) return d.second; return 0.0f; }
+    bool touches (const juce::Uuid& track) const noexcept { return std::abs (dbOf (track)) >= 0.005f; }
+    /** Sets a track's amount; 0 takes the track off the list. */
+    void setDb (const juce::Uuid& track, float v)
+    {
+        v = v <= kOff ? kOff : juce::jlimit (kOff, kVolumeChangeMaxDb, v);
+        for (size_t i = 0; i < db.size(); ++i)
+            if (db[i].first == track) { if (std::abs (v) < 0.005f) db.erase (db.begin() + (long) i); else db[i].second = v; return; }
+        if (std::abs (v) >= 0.005f) db.push_back ({ track, v });
+    }
+    bool isEmpty() const noexcept { return to <= from || db.empty(); }
+    /** The two fades in samples. When they are longer than the area between them they share it in proportion. */
+    void fades (double rate, juce::int64& in, juce::int64& out) const noexcept
+    {
+        const juce::int64 len = juce::jmax ((juce::int64) 0, to - from);
+        in  = juce::jmax ((juce::int64) 0, (juce::int64) std::llround (fadeIn * rate));
+        out = juce::jmax ((juce::int64) 0, (juce::int64) std::llround (fadeOut * rate));
+        if (in + out > len)
+        {
+            in = in + out > 0 ? (juce::int64) ((double) len * (double) in / (double) (in + out)) : 0;
+            out = len - in;
+        }
+    }
+    /** What it gives 'track' along the timeline; false when it does not touch the track. */
+    bool gainFor (const juce::Uuid& track, double rate, AreaGain& g) const noexcept
+    {
+        if (to <= from || ! touches (track)) return false;
+        g.from = from; g.to = to; fades (rate, g.in, g.out); g.gain = dbToLinear (dbOf (track));
+        return true;
+    }
+};
+
+/** 3.42.0: an earlier version of an edit - "Edit 1", "Edit 2" ... - frozen when its listening copy went out (Mastering asks) or with the Freeze
+    button in the edit window. It holds the whole edit as it was then (pieces, overdubs, fades, levels, automation, markers and the listeners'
+    comments on THAT version) and its mixer's settings (Project::mixSnapshot with the plug-ins' states). The live edit is always the newest
+    version: with two frozen ones it is Edit 3. Frozen versions are never changed by editing; only their comments move (imported, ticked, deleted).
+    Not part of undo (like the comments): an undo never takes a freeze away, and nothing frozen is put back by one. */
+struct EditVersion
+{
+    int          number = 1;            // Edit N
+    juce::String subheading;            // "More reverb" in "The Lion - Edit 2 - More reverb" (may be empty)
+    juce::Time   frozenAt;
+    std::shared_ptr<EditDef> edit;      // the edit as it was (its own 'versions' list is empty; its 'subheading' is 'subheading' above)
+    juce::var    mixer;                 // its mixer's settings at the freeze (void when the edit had no mixer of its own)
+    bool         laneShown = true;      // its comments' lane is open above the live edit's timeline (a view; saved)
+};
+
 struct EditDef
 {
     juce::Uuid   id;
     juce::String name { "Edit" };
+    // ---- 3.42.0: versions ----
+    std::vector<EditVersion> versions;  // the frozen earlier versions, Edit 1 first; this edit is Edit versions.size() + 1
+    juce::String subheading;            // this version's subheading (goes with it when it is frozen)
+    int          compareWith = 0;       // the frozen version the changes lane compares this edit with (0 = the lane is closed); a view, saved
+    int versionNumber() const noexcept { return (int) versions.size() + 1; }
+    /** "The Lion - Edit 2 - More reverb": the name of version n (n = versionNumber() for the live edit; any n without a subheading says just "- Edit n"). */
+    juce::String versionTitle (int n) const { return name + versionTail (n); }
+    /** " - Edit 2 - More reverb": what versionTitle adds to the name. */
+    juce::String versionTail (int n) const
+    {
+        juce::String sub = n == versionNumber() ? subheading : juce::String();
+        for (auto& v : versions) if (v.number == n) sub = v.subheading;
+        auto t = " - Edit " + juce::String (n);
+        if (sub.trim().isNotEmpty()) t += " - " + sub.trim();
+        return t;
+    }
+    const EditVersion* version (int n) const { for (auto& v : versions) if (v.number == n) return &v; return nullptr; }
+    EditVersion* version (int n) { for (auto& v : versions) if (v.number == n) return &v; return nullptr; }
+    /** The edit as version n reads: the frozen one, or this edit itself for the live number. Null for a number that is not there. */
+    const EditDef* versionEdit (int n) const { if (n == versionNumber()) return this; auto* v = version (n); return v != nullptr ? v->edit.get() : nullptr; }
+    EditDef* versionEdit (int n) { if (n == versionNumber()) return this; auto* v = version (n); return v != nullptr ? v->edit.get() : nullptr; }
+    /** Does something to this edit and to every frozen version's edit (for anything that walks an edit's files: relinks, renames, missing-file checks). */
+    template <typename F> friend void withVersions (EditDef& e, F&& f) { f (e); for (auto& v : e.versions) if (v.edit != nullptr) f (*v.edit); }
     juce::Uuid   windowId;                 // the take window this edit was first made from (informational)
     double       sampleRate = 0.0;         // set by the first region
     std::vector<EditRegion> regions;
@@ -272,12 +422,66 @@ struct EditDef
     int          insertIndex = -1;         // where the next region goes: -1 = at the end, else before regions[insertIndex]
     double       fixIn = -1.0, fixOut = -1.0;     // keys 1 / 2: the part to pitch-correct or repair (seconds on the edit timeline, -1 = not set)
     std::vector<juce::Uuid> fixTracks;            // Alt + drag: only these tracks are marked (empty = every track)
+
+    // ---- 3.76.0: the gain boxes made in the Spectrogram Editing window, oldest first: its list of changes. Each is a ReTouch-style fix - new piece
+    //      files in this edit - and this is the note of it: what was asked for, and which files it made (so it can be found again in the
+    //      pieces, taken off on its own, or made again differently). One whose files no piece plays any more (undone some other way) is dead.
+    struct SpecGain
+    {
+        juce::Uuid id;
+        juce::int64 when = 0;                      // made (ms since 1970)
+        double gainDb = 0.0;
+        struct Box { double t0 = 0.0, t1 = 0.0, f0 = 0.0, f1 = 0.0; };
+        std::vector<Box> boxes;                    // seconds on this edit's timeline as it was then, and Hz
+        juce::int64 at = 0;                        // where its first piece began then (timeline samples): the pieces may have moved since, with the edit
+        bool shaped = false;                       // brushed, or feathered: 'boxes' is only its outline
+        std::vector<juce::Uuid> tracks;            // the tracks it went into (empty: every track)
+        std::vector<juce::File> files;             // the piece files it made
+        bool made (const juce::File& f) const noexcept { return std::find (files.begin(), files.end(), f) != files.end(); }
+    };
+    std::vector<SpecGain> specGains;
+    /** The pieces (of the main track) that still play one of this change's files; 'firstStart': where the first of them begins now. */
+    int piecesOf (const SpecGain& g, juce::int64* firstStart = nullptr) const
+    {
+        int n = 0;
+        for (auto& r : regions)
+        {
+            bool plays = false;
+            for (auto& f : r.files) plays = plays || g.made (f.file);
+            if (! plays) continue;
+            if (n == 0 && firstStart != nullptr) *firstStart = r.startSample;
+            ++n;
+        }
+        return n;
+    }
+
+    // ---- 3.50.0: volume areas (see VolumeArea) ----
+    std::vector<VolumeArea> areas;
+    VolumeArea* findArea (const juce::Uuid& areaId) noexcept { for (auto& a : areas) if (a.id == areaId) return &a; return nullptr; }
+    const VolumeArea* findArea (const juce::Uuid& areaId) const noexcept { for (auto& a : areas) if (a.id == areaId) return &a; return nullptr; }
+    /** What the areas give 'track' between 'begin' and 'end' of the timeline, for a player (empty: nothing touches it there). */
+    std::vector<AreaGain> areaGainsFor (const juce::Uuid& track, juce::int64 begin, juce::int64 end) const
+    {
+        std::vector<AreaGain> v;
+        for (auto& a : areas)
+            if (a.to > begin && a.from < end) { AreaGain g; if (a.gainFor (track, sampleRate, g)) v.push_back (g); }
+        return v;
+    }
+    /** All the areas together for 'track' at timeline sample t (1: none there). */
+    float areaGainAt (const juce::Uuid& track, juce::int64 t) const noexcept
+    {
+        float g = 1.0f;
+        for (auto& a : areas)
+            if (t >= a.from && t < a.to) { AreaGain x; if (a.gainFor (track, sampleRate, x)) g *= x.at (t); }
+        return g;
+    }
     bool fixUses (const juce::Uuid& track) const { return fixTracks.empty() || std::find (fixTracks.begin(), fixTracks.end(), track) != fixTracks.end(); }
 
     // ---- where the edit begins (3.16.0) ----
     /** The edit's sound always begins at 0:00 - the opening fade's first sample - or, with 'leadIn' ticked ("Leave space before the first edit"), that many
         seconds later (to a hundredth of a second). anchorStart() moves the whole edit there whenever it has drifted (an opening fade dragged earlier,
-        the first piece slid, deleted or replaced): every piece, the overdubs, markers, flags, automation, the guide, the marks and the playhead together.
+        the first piece slid, deleted or replaced): every piece, the overdubs, markers, flags, automation, the marks and the playhead together (not the
+        visual guide: 3.41.0, it only moves when it is moved).
         Saved with the edit; part of undo. */
     bool   leadIn = false;
     double leadInSeconds = 0.0;
@@ -293,9 +497,36 @@ struct EditDef
     std::vector<Marker>  markers;               // quick markers along the top of this edit window (not part of undo)
     std::vector<FeedbackNote> feedback;         // listeners' comments (Include Feedback Form / imported marker lists), drawn as flags on this edit window (not part of undo)
     bool                 showFeedback = true;
+    /** 3.51.0 (asked for on 10 November 2026: "attach scores to each Edit window. It just needs to be one"): the score that goes with this edit -
+        the NAME of a PDF in the project's PDFs folder (Project::pdfsFolder; the file is copied there when it is chosen, so it travels with the
+        project), and where its window was last looking. A view, like the markers: saved, not part of undo, the same for every version. */
+    juce::String         score;
+    double               scoreTop = 0.0;        // the page at the top of the score window, and how far down it (2.25 = a quarter of the way down the third page)
+    double               scoreZoom = 0.0;       // 0 = the page fits the window's width; otherwise the width of a page in pixels for each point (1/72 inch) of it
+    /** 3.66.0 (asked for on 24 November 2026: "the PDF I have contains four movements in one single document but the four movements are split over
+        4 separate take and edit windows ... tell fermata which pages of the PDF that edit and take window is referring to"): this edit's pages of
+        its score, counted from 1, both included (0 = from the first page / to the last). The score window shows only these, and the edit's bars
+        are counted from the first bar of scoreFirstPage (unless a bar is marked "This edit's music begins at this bar"). A view, like the two above. */
+    int                  scoreFirstPage = 0, scoreLastPage = 0;
     bool                 showMarkers = true;          // the Markers tick box in the edit window
+    /** 3.84.0 (asked for on 29 November 2026: "a show/hide fx crossfades ... we end up with lots of fx crossfades. That tick box will make the
+        vertical line disappear and the fx box at the top be hidden from view so it looks like just one clip of audio. The actual take
+        crossfades etc would always be visible"): the "fx" key of the edit window. Off: the joins an offline fix made (isHiddenJoin) are
+        not drawn and cannot be clicked - the pieces either side look like one clip. Snips and the numbered edits always show. A view, like
+        the one above: saved with the edit ("showFxJoins", only when off), never part of undo; nothing of the sound or of the edit changes. */
+    bool                 showFxJoins = true;
     EditGuide            guide;                       // the visual guide above the tracks (see EditGuide); part of undo
     bool                 showGuide = true;            // the Guide button at the top of the edit window: the guide's lane is shown (a view: not part of undo)
+    std::vector<EditVideo> videos;                    // 3.68.0: the clips of the video lane (see EditVideo), in the order they were added; part of undo
+    bool                 showVideo = true;            // 3.68.0: the video lane is shown (a view: not part of undo)
+    /** 3.68.0: the video clip whose picture is shown at 't' seconds on the timeline (of the clips there, the one that starts latest), or nullptr. */
+    const EditVideo* videoAt (double t) const noexcept
+    {
+        const EditVideo* best = nullptr;
+        for (auto& v : videos) if (v.active() && t >= v.start && t < v.end() && (best == nullptr || v.start >= best->start)) best = &v;
+        return best;
+    }
+    EditVideo* findVideo (const juce::Uuid& id) noexcept { for (auto& v : videos) if (v.id == id) return &v; return nullptr; }
     bool                 automationOn = false;       // the lane view: the automation rows are shown (the buses and VCAs are listed under the tracks). The automation itself plays whether they are shown or not.
     std::vector<AutoLane> lanes;
 
@@ -631,9 +862,13 @@ struct EditDef
     void removeRegion (int i, bool ripple = true)
     {
         if (! juce::isPositiveAndBelow (i, (int) regions.size())) return;
-        const auto len = regions[(size_t) i].length();
+        const auto len = regions[(size_t) i].length(), end = regions[(size_t) i].endSample();
         regions.erase (regions.begin() + i);
         if (ripple) for (int j = i; j < (int) regions.size(); ++j) regions[(size_t) j].startSample -= len;
+        // 3.47.0 (decided on 9 November 2026: "it all needs to stay with the content, rather than the timeline"): what lies over the music after the
+        // piece moves up with it - the overdubs, markers, comment flags, marks 1 / 2, the playhead, automation points fixed in time (rippleAfter), as
+        // when a piece is put in. They used to stay where they were, so each was the piece's length late against its music afterwards.
+        if (ripple) rippleAfter (end, -len);
         if (isEmpty()) sampleRate = 0.0;
         setDefaultJoinFades (i);
         hardenEnds();
@@ -669,6 +904,8 @@ struct EditDef
     bool isSnipJoin (int k) const noexcept { return k > 0 && k < (int) regions.size() && regions[(size_t) k].snipIn && regions[(size_t) k - 1].snipOut; }
     /** Joins that are not edit points: no number, not counted, skipped by next / previous in the Trim window (offline fixes' joins and snips). */
     bool isUnnumberedJoin (int k) const noexcept { return isFixJoin (k) || isSnipJoin (k); }
+    /** 3.84.0: a join the edit window does not show while showFxJoins is off - an offline fix's join that is not also a snip. */
+    bool isHiddenJoin (int k) const noexcept { return ! showFxJoins && isFixJoin (k) && ! isSnipJoin (k); }
     EditRegion* find (const juce::Uuid& rid) { for (auto& r : regions) if (r.id == rid) return &r; return nullptr; }
     /** A piece of the main track OR an overdub. */
     EditRegion* findAny (const juce::Uuid& rid) { if (auto* r = find (rid)) return r; for (auto& o : overdubs) if (o.id == rid) return &o; return nullptr; }
@@ -738,6 +975,147 @@ struct EditDef
         a.setOutCurve (FadeCurve::EqualPower); b.setInCurve (FadeCurve::EqualPower);       // a normal fade (the joins of offline fixes are linear)
         clampAll();
         return k;
+    }
+
+    /** 3.35.0, GLUE (the edit window's glue tool, or "Remove snip"): the snip at join k is taken away as though it had never been made. Its two pieces become one
+        again, playing the take straight on from the first one's start: a moment rolled out at the snip in the Trim window comes back (and one played twice
+        goes). The piece keeps the first one's start, fade-in and volume changes, and the second one's end, fade-out and volume changes (from where the second
+        one began in the take); every piece after it moves with the second one's end, so the next join stays exactly as it is. Automation points pinned to the
+        second piece's audio go with it. Returns the index of the glued piece, or -1 with 'why' when join k is not a snip, its two sides no longer play the same
+        files (an offline fix or Export for Processing changed one of them), or a piece waits for corrected audio. */
+    int glueSnip (int k, juce::String& why)
+    {
+        if (! isSnipJoin (k)) { why = "That is not a snip: only an \"sn\" join (made with F1) can be glued."; return -1; }
+        const auto& a = regions[(size_t) k - 1]; const auto& b = regions[(size_t) k];
+        if (a.waiting.active() || b.waiting.active()) { why = "A piece of this snip is waiting for corrected audio (Export for Processing): re-link it first, then glue it."; return -1; }
+        bool same = a.files.size() == b.files.size() && std::abs (a.sampleRate - b.sampleRate) < 0.5 && a.sourceLength == b.sourceLength;
+        for (size_t i = 0; same && i < a.files.size(); ++i)
+            same = a.files[i].file == b.files[i].file && a.files[i].trackId == b.files[i].trackId && a.files[i].fileStart == b.files[i].fileStart;
+        if (! same) { why = "The two sides of this snip no longer play the same audio (an offline fix was made on one of them), so they cannot be glued: undo that fix first."; return -1; }
+        if (b.srcOut <= a.srcIn + (juce::int64) (0.01 * a.sampleRate)) { why = "The two sides of this snip overlap too far in the take to be glued."; return -1; }
+        return mergePieces (k);
+    }
+
+    /** The pieces k - 1 and k become one, playing the take straight on from the first one's start to the second one's end (the body of glueSnip; 3.76.0:
+        also how a fix join is healed - healFixJoin). The caller has made sure they play the same files. Returns the index of the merged piece. */
+    int mergePieces (int k)
+    {
+        const auto& a = regions[(size_t) k - 1]; const auto& b = regions[(size_t) k];
+        EditRegion m = a;                                                                   // the glued piece: the first one's id, start and fade-in
+        const auto cut = juce::jlimit ((juce::int64) 0, b.srcOut - a.srcIn, b.srcIn - a.srcIn);    // where the second one's audio began, in the glued piece
+        m.srcOut = b.srcOut;
+        m.outStart = b.outStart; m.outEnd = b.outEnd; m.setOutCurve (b.outCurveValue());
+        m.snipOut = b.snipOut; m.fixOut = b.fixOut; m.barOut = b.barOut;
+        // the volume changes: the first one's up to 'cut', then the second one's; the step to the same level that the snip itself put at the second one's start goes
+        m.gains.clear();
+        for (auto& g : a.gains) if (! g.autoNorm && g.at < cut) m.gains.push_back (g);
+        for (size_t i = 0; i < b.gains.size(); ++i)
+        {
+            const auto& g = b.gains[i];
+            if (g.autoNorm) continue;
+            if (i == 0 && g.at == 0 && g.ramp <= 0.0 && g.group.isEmpty())
+            {
+                bool flat = true;
+                for (size_t f = 0; f < m.files.size() && f < g.db.size(); ++f) flat = flat && std::abs (m.levelDbAt (f, cut) - g.db[f]) < 0.01f;
+                if (flat) continue;
+            }
+            auto c = g; c.at += cut; m.gains.push_back (c);
+        }
+        std::stable_sort (m.gains.begin(), m.gains.end(), [] (const GainChange& x, const GainChange& y) { return x.at < y.at; });
+
+        const juce::int64 shift = m.endSample() - b.endSample();                            // (not 0 when a moment had been rolled out, or in)
+        const auto bid = b.id, mid = m.id; const auto oldEnd = b.endSample();
+        regions[(size_t) k - 1] = std::move (m);
+        regions.erase (regions.begin() + k);
+        for (size_t j = (size_t) k; j < regions.size(); ++j) regions[j].startSample += shift;
+        rippleAfter (oldEnd, shift);                                                         // (3.47.0: and what lies over them - see removeRegion)
+        if (insertIndex > k) --insertIndex; else if (insertIndex == k) insertIndex = k + 1 <= (int) regions.size() ? k : -1;   // (the next take's place: at the glued piece's end)
+        for (auto& lane : lanes) for (auto& p : lane.pts) if (p.region == bid) p.region = mid;   // (they find their audio in the glued piece: resolveAutomation)
+        clampAll();
+        return k - 1;
+    }
+
+    /** 3.76.0: the fix join k (an offline fix's cut: "fx") is healed - its two pieces become one again - when they play the same files and the second
+        carries straight on where the first stops, in the take and on the timeline: that is, when nothing is left of the fix but its cut. Returns the
+        index of the healed piece, or -1 when join k is not such a join (nothing is changed). */
+    int healFixJoin (int k)
+    {
+        if (k <= 0 || k >= (int) regions.size() || ! isFixJoin (k) || isSnipJoin (k)) return -1;
+        const auto& a = regions[(size_t) k - 1]; const auto& b = regions[(size_t) k];
+        if (a.waiting.active() || b.waiting.active()) return -1;
+        if (a.takeId != b.takeId || a.windowId != b.windowId || a.files.size() != b.files.size() || std::abs (a.sampleRate - b.sampleRate) >= 0.5 || a.sourceLength != b.sourceLength) return -1;
+        if (b.srcIn != a.srcOut || b.startSample != a.endSample()) return -1;
+        for (size_t i = 0; i < a.files.size(); ++i)
+            if (a.files[i].file != b.files[i].file || a.files[i].trackId != b.files[i].trackId || a.files[i].fileStart != b.files[i].fileStart || a.files[i].rxFrom != b.files[i].rxFrom
+                || a.files[i].before.size() != b.files[i].before.size()) return -1;          // (each side remembers the same number of changes: nothing remembered is lost by the merge)
+        const auto name = b.takeName.length() < a.takeName.length() ? b.takeName : a.takeName;       // (the plainer of the two: one may still say "(pitch)" of a track that is whole again)
+        const bool fixInWas = a.fixIn;
+        const int m = mergePieces (k);
+        regions[(size_t) m].takeName = name; regions[(size_t) m].fixIn = fixInWas;
+        return m;
+    }
+    /** Heals the fix joins at both ends of piece i where that can be done (see healFixJoin). Returns the piece's index afterwards. */
+    int healAround (int i)
+    {
+        if (! juce::isPositiveAndBelow (i, (int) regions.size())) return i;
+        healFixJoin (i + 1);                                                                // (the one after it first: i stays i)
+        if (const int m = healFixJoin (i); m >= 0) i = m;
+        return i;
+    }
+    /** Has an offline change swapped a file into this piece that is remembered (RegionFile::before)? */
+    static bool hasSwapped (const EditRegion& r) noexcept { for (auto& f : r.files) if (! f.before.empty()) return true; return false; }
+    using OriginalLookup = std::function<bool (const EditRegion&, const RegionFile&, RegionFile::Before&)>;
+    /** 3.76.0, "Revert to the original audio": every track of the piece 'rid' (of the main track or an overdub) plays the original recording again -
+        the first file it remembers, or, for a track that remembers none (an fx clip from before 3.76.0), what 'lookup' finds (false: that track is
+        left). Its name loses the fix's word, and its fix joins are healed where its neighbours are whole too. Returns how many tracks were put back
+        (0: nothing was changed). The fix's own files stay on the disk. */
+    int revertToOriginal (const juce::Uuid& rid, const OriginalLookup& lookup = {})
+    {
+        auto* r = findAny (rid);
+        if (r == nullptr || r->waiting.active()) return 0;
+        int n = 0; juce::String was;
+        for (auto& f : r->files)
+        {
+            RegionFile::Before o;
+            if (! f.before.empty()) { o = f.before.front(); if (was.isEmpty()) was = o.name; }
+            else if (! lookup || ! lookup (*r, f, o) || (o.file == f.file && o.fileStart == f.fileStart)) continue;
+            f.file = o.file; f.fileStart = o.fileStart; f.rxFrom = juce::File(); f.before.clear();
+            ++n;
+        }
+        if (n == 0) return 0;
+        r->takeName = was.isNotEmpty() ? was.upToFirstOccurrenceOf (" (", false, false) : r->takeName.upToFirstOccurrenceOf (" (", false, false);
+        if (const int i = indexOf (rid); i >= 0) { healAround (i); clampAll(); }
+        return n;
+    }
+    /** 3.76.0, one change taken off again: every track of every piece that plays one of 'files' goes back to what it played before that file was
+        swapped in (the last it remembers; 'lookup' for one that remembers nothing). Returns how many tracks were put back. A piece none of whose
+        tracks is changed any more loses the fix's word from its name, and joins are healed where they can be. */
+    int takeOffFiles (const std::vector<juce::File>& files, const OriginalLookup& lookup = {})
+    {
+        auto isOne = [&files] (const juce::File& f) { return std::find (files.begin(), files.end(), f) != files.end(); };
+        int n = 0; std::vector<juce::Uuid> touched;
+        for (auto* list : { &regions, &overdubs })
+            for (auto& r : *list)
+            {
+                if (r.waiting.active()) continue;
+                bool any = false; juce::String was;
+                for (auto& f : r.files)
+                {
+                    if (! isOne (f.file)) continue;
+                    RegionFile::Before o;
+                    if (! f.before.empty()) { o = f.before.back(); f.before.pop_back(); if (was.isEmpty()) was = o.name; }
+                    else if (! lookup || ! lookup (r, f, o)) continue;
+                    f.file = o.file; f.fileStart = o.fileStart; f.rxFrom = juce::File();
+                    ++n; any = true;
+                }
+                if (! any) continue;
+                if (! hasSwapped (r)) r.takeName = r.takeName.upToFirstOccurrenceOf (" (", false, false);     // (whole again: its plain name)
+                else if (was.isNotEmpty()) r.takeName = was;                                                 // (an earlier change is still in it: the name it had under that)
+                touched.push_back (r.id);
+            }
+        for (auto& id : touched) if (const int i = indexOf (id); i >= 0) healAround (i);       // (a piece healed into its neighbour is no longer found: nothing to do)
+        if (n > 0) clampAll();
+        return n;
     }
 
     /** The audio of piece i exists only for the take range [from,to) (a corrected file from an offline fix or an external program). A crossfade at one of its FIX joins must not
@@ -821,7 +1199,7 @@ struct EditDef
         const auto f0 = w.filesFrom(), f1 = f0 + w.filesLength();
         if (r.srcIn < f0 || r.srcOut > f1) return false;
         if (w.tracks.empty()) for (auto& f : r.files) w.tracks.push_back (f.trackId);            // (from now on the tracks are named: some have come back, some have not)
-        r.files[fi].file = copy; r.files[fi].fileStart = f0; r.files[fi].rxFrom = from;
+        r.files[fi].swapIn (copy, f0, r.takeName); r.files[fi].rxFrom = from;                               // (3.76.0: what it played is remembered - Revert to the original audio)
         w.files.erase (w.files.begin() + (long) k); w.tracks.erase (w.tracks.begin() + (long) k);
         const auto label = " (" + w.name + ")";
         if (! r.takeName.endsWith (label)) r.takeName = r.takeName.upToFirstOccurrenceOf (" (", false, false) + label;
@@ -843,8 +1221,10 @@ struct EditDef
     }
 
     /** Everything on the timeline from sample 'from' onwards moves by 'delta' samples (later for a positive delta): the overdubs, the markers, the listeners'
-        flags, the visual guide, the marks 1 / 2 and the playhead, and automation points fixed in time (points pinned to audio follow their audio when the
-        project settles). The main track's pieces are moved by the caller. (3.5.0: before, only the pieces moved, so markers and overdubs drifted.) */
+        flags, the marks 1 / 2 and the playhead, and automation points fixed in time (points pinned to audio follow their audio when the project settles).
+        The main track's pieces are moved by the caller. (3.5.0: before, only the pieces moved, so markers and overdubs drifted.)
+        Not the visual guide (3.41.0): it stays where it was put until it is dragged (or set to the start / the playhead from its menu). It rippled
+        before, and a guide at the end of the edit - where every added piece goes - was pushed along by each piece added. */
     void rippleAfter (juce::int64 from, juce::int64 delta)
     {
         if (delta == 0 || sampleRate <= 0.0) return;
@@ -852,7 +1232,6 @@ struct EditDef
         for (auto& o : overdubs) if (o.startSample >= from) o.startSample = juce::jmax ((juce::int64) 0, o.startSample + delta);
         for (auto& m : markers) if (m.seconds >= fsec) m.seconds = juce::jmax (0.0, m.seconds + dsec);
         for (auto& f : feedback) if (f.seconds >= fsec) f.seconds = juce::jmax (0.0, f.seconds + dsec);
-        if (guide.active() && guide.start >= from) guide.start += delta;
         if (fixIn >= fsec) fixIn = juce::jmax (0.0, fixIn + dsec);
         if (fixOut >= fsec) fixOut = juce::jmax (0.0, fixOut + dsec);
         if (playheadSeconds >= fsec) playheadSeconds = juce::jmax (0.0, playheadSeconds + dsec);
@@ -861,6 +1240,13 @@ struct EditDef
             for (auto& p : lane.pts) if (p.region.isNull() && p.time >= from) p.time = juce::jmax ((juce::int64) 0, p.time + delta);
             lane.sortPoints();
         }
+        if (fixIn >= 0.0 && fixOut >= 0.0 && fixOut <= fixIn) fixIn = fixOut = -1.0;     // (3.47.0: music taken out from between the marks, mark 1 over it: nothing is marked any more)
+        // 3.50.0: the volume areas go with the music too. An end of an area that lay over music taken out (delta < 0: the stretch from + delta .. from
+        // is gone) comes to where that music was; an area left with nothing under it is gone with it.
+        const juce::int64 gone = delta < 0 ? from + delta : from;
+        auto moved = [&] (juce::int64 t) { return t >= from ? t + delta : (t > gone ? gone : t); };
+        for (auto& a : areas) { a.from = juce::jmax ((juce::int64) 0, moved (a.from)); a.to = juce::jmax ((juce::int64) 0, moved (a.to)); }
+        areas.erase (std::remove_if (areas.begin(), areas.end(), [] (const VolumeArea& a) { return a.to <= a.from; }), areas.end());
     }
 
     /** Takes the audio between 'from' and 'to' off the main track and puts 'r' in its place, moving everything after 'to' by the difference in length
@@ -1054,9 +1440,10 @@ struct EditDef
             if (b.waiting.active()) return 0;
             if (const auto ext = juce::jmin (b.startSample - b.fadeInBegin(), b.startSample, b.srcIn); ext > 0)       // the fade-in was dragged EARLIER than the piece: the piece grows to cover it
             {
-                const auto ib = b.fadeInBegin(), ie = b.fadeInFinish();
+                const auto ib = b.fadeInBegin(), ie = b.fadeInFinish(); const auto old = b;
                 b.srcIn -= ext; b.startSample -= ext;
-                for (auto& g : b.gains) g.at += ext;
+                b.rebaseGains (old, -ext);                 // (3.47.0: the volume changes stay on their music; the level the piece starts with stays at its start - it
+                                                           //  was moved with the others, so the piece no longer had a level of its own and the Trim window's fader read 0)
                 b.inStart = (double) (ib - b.startSample) / juce::jmax (1.0, b.sampleRate); b.inEnd = (double) (ie - b.startSample) / juce::jmax (1.0, b.sampleRate);
                 clampFades (0);
                 return ext;
@@ -1184,7 +1571,9 @@ struct EditDef
         if (k < 1 || k >= (int) regions.size()) return 0;
         const juce::int64 d = regions[(size_t) k - 1].endSample() - regions[(size_t) k].startSample;
         if (d == 0) return 0;
+        const auto from = regions[(size_t) k].startSample;
         for (size_t j = (size_t) k; j < regions.size(); ++j) regions[j].startSample += d;
+        rippleAfter (from, d);                                      // (3.47.0: what lies over those pieces goes with them - see removeRegion)
         setDefaultJoinFades (k);
         return d;
     }
@@ -1208,7 +1597,10 @@ inline bool EditDef::anchorStart()
             const juce::int64 d = juce::jlimit ((juce::int64) 0, juce::jmax ((juce::int64) 0, r.srcIn - floor), want);
             if (d > 0)
             {
+                const auto old = r;
                 r.srcIn -= d; r.startSample -= d;
+                r.rebaseGains (old, -d);                   // 3.47.0: its volume changes are counted from its start, which has just moved d earlier: they stay on their
+                                                           // music (they were left as they were, so each one happened d earlier in the music than it had been set)
                 const double ds = (double) d / r.sampleRate;
                 r.inStart += ds; r.inEnd += ds;
                 if (std::abs (r.inStart) < 0.5 / r.sampleRate) r.inStart = 0.0;

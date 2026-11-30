@@ -6,6 +6,1989 @@ Version numbers are MAJOR.MINOR.PATCH (for example 2.1.3). The number is set in 
 - **MINOR** (2.1.0, 2.2.0 ...): a new feature or a visible change.
 - **MAJOR** (3.0.0 ...): a large change in how the program works.
 
+## 3.86.0
+Built 30 November 2026 (the conversation for both programs), with Claude Opus. Asked for that afternoon: "In the project designer I'd
+like to be able to delete multiple audio files at once by shift clicking them or ctrl clicking them in the usual way to select
+multiple files and then press the delete button and it confirms to delete however many tracks are selected".
+- **Project Designer, Audio tracks: several tracks at once.** Click a row to select it; **Ctrl+click** adds a row or takes it away;
+  **Shift+click** selects every row from the last one clicked to this one. **Delete selected** (or the Delete key, or the right-click
+  menu's "Delete the N selected tracks") then asks once - "Delete these 5 tracks?" with their names (the first twelve, then how many
+  more) - and **Delete 5 tracks** removes them all. As before, files already recorded stay on the disk.
+- The Delete button on a row still deletes that row alone, whatever else is selected. A right-click on one of the selected rows keeps
+  the selection, so its menu acts on all of them.
+- Only the Audio tracks page selects several rows; the other pages of the designer are as they were.
+- Checked here: fermata built; the designer in the fit check at two screen sizes, with a new picture of the tracks page with rows
+  selected at once; the six pre-delivery checks (they include the take list import of 3.85.0). Not checked: the clicks themselves
+  (no mouse here).
+
+## 3.85.0
+Built 30 November 2026 (the conversation for both programs), with Claude Fable. Asked for that day, with a two-day session's take list
+(a spreadsheet saved as a PDF: eight pages, 284 takes of nine pieces): "It contains all the pieces we recorded ... with the names on,
+what range of bars were recorded in each take. I'd like fermata to be able to import this PDF and intelligently understand which takes
+contain which bars based on this list and which piece (take window) it all belongs to, so I don't have to go in an manually insert all
+the data", and "this is a decisive list and I'd want it to overright what I already have in (or give me the option to overright or not)".
+- **Import a take list** - in the Take Windows menu: "Import a take list (PDF): the takes' bars and notes...". Choose the PDF, and a
+  window shows what the list would do before anything is done:
+  - the list in its **parts** - a part is a run of takes that counts up from a low number, with the name written beside its first
+    take - each with a box for **the take window it belongs to**. fermata sets the box where the names are alike ("Night Ferry - 2
+    Crossing" is "Night Ferry 2 Crossing"); you set it where it could not (a part with no name in the list, or a piece recorded in two
+    sittings: fermata gives a take window to one part only, the one it fits best);
+  - under each part a row for every take: what the list says, **the bars the take has now, the bars it would get**, and the list's
+    note. A take whose bars the list would replace shows both, in amber; a take of the list that the take window does not have is
+    said so;
+  - **Replace bars that are already entered** (ticked: the list is the truth; not ticked: only takes with no bars get them) and
+    **Add the list's notes to the takes' notes**;
+  - **Import** (on the left) does it all as **one step of undo**; **Cancel** does nothing.
+- **The rules**, as given: the list's take 7 is that take window's take 7. FROM is a number, or "Top" (bar 1). TO is a number; "End"
+  is the piece's last bar - the take window's "bars in the piece" when that is entered, else the highest bar the list names for the
+  piece. **An empty TO cell: the bar the take already ends in, when one was entered - else the FROM bar.** A number in the list always
+  wins. "fs" (a false start) is a note, never a dud. Notes are added to what a take already has, never instead of it, and never
+  twice: importing the same list again changes nothing.
+- The pieces of the edits that came from those takes get the bars too (the score's marks and the take chart read them there), as
+  when bars are typed in the take window.
+- **How it reads the PDF.** fermata now reads a PDF's text together with where each piece of it stands on the page
+  (`src/ui/PdfText.h`: the file's objects, fonts and their letter tables, and the pages' drawing commands - nothing but what JUCE
+  already has). A table can only be read back that way: a row with an empty cell has nothing where the cell is, and only where the
+  rest stands says which cell it was. The row of titles is found by its words ("Take", "From", "To"; whatever is above it - the
+  session's details - is left alone), and where one column ends and the next begins is taken from the takes' rows themselves.
+- **What it cannot read:** a scan or a photograph of a list (there is no text in those, only a picture) and a PDF locked with a
+  password - each is said in words. A list whose table has no "Take" and "From"/"To" titles is said so too.
+- **Checked here** with the list this was built for (it stays out of the repository: it is a person's own): all 284 rows, their
+  take numbers, FROM and TO cells came out the same as from an independent reader of the same file (pdftotext), including the 19
+  rows with an empty TO. Working on the columns' edges also showed 8 notes on the later pages that a first version had filed under
+  "Master" - they are written from the left edge of the notes column there, and are now notes.
+- Tests (`tests/takelist_test.cpp`, run by the core test script): two made-up lists - one built like a spreadsheet's PDF
+  (`tools/take-list/make_sample.py`), one printed from a browser, which draws letter by letter - the rules above one by one, and
+  files that are not what they should be: cut short at 65 lengths, 400 with bytes changed at random, a locked one, an empty page,
+  objects that point at each other for ever. Run as well under the address and undefined-behaviour checks, and 4,500 damaged
+  copies of three PDFs put through the reader there: no fault, nothing that does not come back.
+- Also checked: fermata built here; the new window in the fit check at two screen sizes; the check for names that Windows' headers
+  break. Not checked: the file chooser and the clicks (no mouse here), and a take list from another program than these two.
+- fermata:Live is not changed by this build (nothing shared changed).
+
+## 3.84.0
+Built 30 November 2026 (the conversation for both programs), with Claude Fable. Asked for on 29 November: "Maybe we could get a
+show/hide fx crossfades. Just because of the sheer amount of little audio edits we make at the final stages of noise reduction etc...
+we end up with lots of fx crossfades. That tick box will make the vertical line dissappear and th fx box at the top be hidden from
+view so it looks like just one clip of audio. The actual take crossfades etc would always be visible", then: keep the "sn" joins
+visible like the take changes; one setting for the whole edit window, not join by join.
+- **"fx joins" - a tick box in the edit window, beside the LANES key** (at the left, level with the time ruler). Ticked, as it
+  always was: every join shows. Not ticked: the joins that ReTouch, Noise mode, a pitch correction, a gain box of the Mastering
+  window or an Export for Processing left in the edit are hidden, and the pieces either side of each look like **one clip**:
+  - no vertical line and no grey "fx" tag;
+  - one banner over the run of pieces at the top (the name of the take the fixes were made in, and its times when the run begins
+    and ends in the same take), one file name on each track;
+  - no frame ends or rounded corners where the pieces meet, no fade tints, no hatching - the wave runs straight through, and it is
+    still each piece's own sound, so what you see is what plays;
+  - no line there in the tuning lane either;
+  - a hidden join cannot be clicked.
+- **Always shown, whatever the box says:** your edits (the numbered flags), snips ("sn"), and the two ends of the edit.
+- **A piece you click still shows as itself**: its own orange frame on every track and its own stretch of the banner in orange. What
+  you take hold of is the real piece, so you can see what a move, a trim or Delete will act on.
+- The box belongs to the edit: it is saved with it, each edit keeps its own, and it is not an undo step. Nothing of the sound or of
+  the edit changes - T on a selected piece still trims its join, the fixes still treat their own joins as they did.
+- **Shared:** the setting is in the edit (`EditDef::showFxJoins`, saved as `"showFxJoins": false` only when off) -
+  fermata:Live needs a rebuild.
+- It was first built as a key ("fx") in the row of keys at the top; the fit check showed that row going onto a third line in a
+  1280-wide window, so it became a tick box in the names column, where it takes no room from anything.
+- Checked here: the shared core's tests with the new ones; both programs built; the edit window's fit check at four screen sizes,
+  with two new pictures (the same edit with its fx joins shown and hidden). Not checked: clicking it - there is no mouse here - and
+  an edit with hundreds of fx joins. The other five checks were last run on 3.83.0, one build ago.
+
+## 3.83.0
+Built 29 November 2026 (the conversation for both programs), with Claude Fable. The export of 10:35 that morning (3.82.0) had its
+reverb again, and its log showed why it had been missing: sound reached the reverb 0.10 s into the piece and nothing came out of
+it until 3.75 s; the check found it, and the piece was rendered a second time. Asked for then: "a tickbox option 'Give plugins time
+to prepare', default 5 seconds in 5 seconds increments up to 20 seconds".
+- **Give plug-ins time to prepare** - a tick box and a time (5, 10, 15 or 20 s; 5 unless changed) at the top of the Exports window,
+  beside the tabs. Ticked: no render goes through a mixer's plug-ins until they have been running for that long. While it waits,
+  fermata plays them the opening of the piece over and over and throws the result away - so a plug-in that needs time gets time,
+  and one that only gets going once it is given sound gets sound - and lets the mixer ring out before the real render starts. The
+  time is counted from when the render's plug-ins were started, so when several pieces are rendered only the first one waits.
+  It is for every render of the project that goes through plug-ins (the Exports window's, Bounce out), is saved with the project,
+  and is off until ticked. A render with no plug-ins never waits. The progress bar stands still while it waits (the DDP page's render line says why).
+- **Shared:** the wait itself is in the shared render (`src/core/Bounce.cpp`), the setting in the project's mastering settings
+  (`"prepare"` and `"prepareSeconds"`, written only when set).
+- **The check of 3.81.1 stays, ticked or not**: after each piece its opening is run again, and if a plug-in did something else the
+  piece is rendered again. So a time that is too short costs a second render, not a wrong file. With the box ticked and enough time,
+  the first render is right and nothing is rendered twice.
+- **Shared: the opening second by second in the log.** Asked that morning, after the fixed export: "Is it possible that I am still
+  missing some reverb at the very start? It 'just' sounds a little dry for the first sort of 3 seconds." The log of that export could
+  not say: it shows the reverb's first sound at 0.32 s and that two runs of the opening agreed, but both runs start with the reverb
+  cold, so a reverb that comes up to strength slowly every time it starts would pass. Each render now writes, for each plug-in, the
+  level of what went in and of what came out for each of the first ten seconds - in the render, and when the opening was run again.
+- What the box is really for, beyond saving the second render: a plug-in that takes longer to get ready than a whole short piece
+  takes to render. Both goes of the opening then agree (wrong both times) and the check has nothing to see. A test now has exactly
+  that plug-in: wrong without the box, right with it.
+- Checked here: the shared core's tests with the new ones; both programs built; the Exports window's fit check at four screen sizes
+  (the box first went in the row below the tabs, where it made the DDP page scroll sideways at 1360 wide - moved beside the tabs).
+  Not checked: the box with a real plug-in. The other five checks were not run (last on 3.78.0).
+
+## 3.82.0
+Built 29 November 2026 (the conversation for both programs), with Claude Fable. Asked for that morning, after finding one file in a
+project's Mixer Windows folder where the project has six mixers: "Could we build in a function to save every mixer as a seperate file
+please?", "I want projects to be backwards compatible so an old project would now open as it was before, reading the mixer from the
+project file, but it would immediately create and save new mixer files when a project is opened", and "maybe include a log of how it
+works for working out what's going in here".
+- **Shared: every mixer has a file of its own in the project's Mixer Windows folder - the mixer of each Edit too.** Until now only
+  the mixers that are not an Edit's (the processing mixer, the cue mixers) had one; an Edit's mixer was saved inside the Edit's file.
+  Now each Edit's mixer is also written as `Mixer Windows/<the Edit's name>.fmmix`, a mixer file like the others: written again
+  whenever the mixer changes, renamed with its Edit, gone with its Edit, and read by **Import a mixer file (.fmmix) as a new mixer**
+  - so an Edit's mix can now be brought into another project, or into the same one as a mixer to compare with.
+- **A project saved before this build opens as it always did, and gets its mixer files at once**: the mixers are read from the Edits'
+  files, and the mixer files are written as the project opens (the project file itself is not touched until you save). The log
+  names the files it wrote.
+- **The Edit's file still holds its mixer as well, and that copy is the one read.** The two are written by the same save. This is
+  what keeps three things as they were: an older fermata or fermata:Live opens the project exactly as before (it would have read a
+  second list of mixers as more mixers, so these are listed apart, under a new key it does not know); an Edit's file still brings
+  its mixer with it into another project; and an Edit and its mixer cannot end up from two different saves. If an older program
+  saves the project, it leaves the mixer files where they are, and the next opening in this one puts them right.
+- **Shared: a render writes the mixer it goes through into the log, in words** - a line for each track and bus that carries
+  anything: gain and fader, MUTE and SOLO, each plug-in and whether it is bypassed, where its output goes, every send with its level
+  and whether it is taken before the fader, and a list of what is connected to nothing. It is read from the mixer the render
+  actually uses, not from what a window shows. With 3.81.1's lines on what each plug-in did, one export's log now says what the
+  mixer was and what came through it.
+- What this does not do: change what an export sounds like. A render never reads a mixer file - it copies the mixer that is open.
+- Checked here: the shared core's tests, with new ones (the files exist and match the Edit's file; nothing is written when nothing
+  changed; a project without them gets them on opening and its project file is left alone; a read-only opening writes nothing; files
+  left stale by an older program are put right under their own names; rename, delete, import). Both programs built. The other five
+  checks were not run (last on 3.78.0).
+
+## 3.81.1
+Built 29 November 2026 (the conversation for both programs), with Claude Fable. Reported that night: "My exports do not sound the same as
+my mix!!! The export is much drier than what I hear in my mixer. As though the reverb channel isn't rendering", "It's MOST obvious after
+the beginning phrase", and that the reverb's bus is fed by a send from another Int bus. The project: 96 kHz, one plug-in (a reverb on an
+Int bus), a 19-second render.
+- **Shared: a render now checks itself against plug-ins that are not ready when it begins.** A render goes through a copy of the
+  project with plug-ins of its own, started a moment before, and runs many times faster than the music - so a plug-in that goes on
+  loading after it has started (a reverb reading its rooms from the disk) is not yet itself while the first phrases go through it. No
+  host is told when a plug-in is ready, so the render finds out for itself:
+  - a plug-in that is given sound and gives none over the start of a piece is **waited for** (15 s at most), and the piece begun again;
+  - when a piece is rendered, the mixer rings out and **the start of the piece is run through it once more**. Every plug-in must do
+    what it did the first time (second by second, within 2 dB). If one does not, it was not ready when the render began: the files are thrown away and
+    the piece is **rendered again**, and checked again.
+  This costs a second or two on a render with plug-ins and nothing on one without. Everything that renders through a mixer goes this way: the
+  Exports window, the Mastering window's renders, Bounce out.
+- **Shared: the log says what each plug-in did in every render**: when sound first went into it and first came out, how loud each
+  was, and how much it changed - with "SOUND WENT IN AND NONE CAME OUT", "it let the sound through unchanged" or "no sound reached it"
+  where that is so - whether it had to be waited for or the piece rendered again, and, before the render starts, whether each plug-in
+  of the copy is set as the one in the mix (settings that differ are named).
+- **A send from one Int bus into another is rendered** - checked first, since that is how this reverb is fed: a test now renders a
+  track through an Int bus that also sends to a second Int bus with a plug-in on it, and the file has both. The fault was not there.
+- What this build cannot say: **whether this was the cause.** No real plug-in runs on the machine this was written on. The fix is
+  for the one cause that fits everything reported (dry most of all at the start; a render copy that starts its reverb half a second
+  before it is needed; a 96 kHz project); the tests use stand-in plug-ins that are late in the two ways a real one can be (silent at
+  first; passing the sound unchanged at first). If the export is still dry, the log of one export now says where the reverb's sound
+  went missing.
+- Checked here: the shared core's tests (with the new ones), both programs built. The other five checks were not run (last on 3.78.0).
+
+## 3.81.0
+Built 29 November 2026 (the conversation for both programs), with Claude Fable. Asked for that night: "Can I also get a 'ReDo' button in
+all the Retouch style windows (so retouch, noise mode and the mastering window) next to the undo button".
+- **Shared: Redo in the ReTouch and Noise mode windows**, beside Undo. It puts back the fix that Undo took off last - the same fix, not
+  one made again - and can be pressed as many times as Undo was. A new fix empties what can be put back. (The window is fermata:Live's
+  Fixer's too: fermata:Live 0.10.23.)
+- **Redo in the Mastering window**, beside Undo on the Peaks and gain page. It puts back the gain box that was taken off last - by Undo,
+  by Take it off or by Change it... - exactly as it was, brushing and feathering included. A new gain box, or any other change to the
+  piece, empties what can be put back (fermata then says so).
+- Not run here: the ReTouch window's Redo (it needs a mouse to make a fix). The Mastering window's was run on the Linux rig: a gain box
+  made, taken off, put back by Redo and taken off again, the tracks' levels following each step. Both programs were built; the six checks
+  were not run (last on 3.78.0).
+
+## 3.80.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for that night: "Can we make the note selection any
+quicker in the ReHarmoniSer window? At the moment it takes AGES each time I select a note, the measure of the note specifically"; and, of
+a note it had split in two ("it sounds like two voices, one tuned and one untuned"), "Can we have the ability to ignore the window trying
+to split the voices so it tunes all the sounds there?". fermata only: nothing shared changed.
+- **ReHarmoniSer: measuring a boxed note is about twelve times quicker in a 96 kHz project** (six times at 48 kHz), on the machine it was
+  timed on: a 3-second note with a voice beside it, 12 tracks at 96 kHz, 39.5 s before and 3.2 s now; with nothing kept apart, 5.0 s and
+  0.5 s. On a computer with more cores it gains more. Three things:
+  - the note is measured from a copy of the tracks at a lower rate - an eighth, a quarter or a half, the lowest that still holds
+    everything the measuring follows (the note, a voice up to a semitone above it, and their overtones up to the eighth). At 96 kHz a
+    note up to C5 is measured at 12 kHz, up to about D6 at 24 kHz; a very high note keeps the full rate;
+  - of each filtered signal only the values that are read are made (400 a second, not 96,000);
+  - all the cores work on it (it was one for each track measured, four at most).
+  The line it finds is the same to within 0.05 cent on every note tried, with the same voices found beside it; the ReHarmoniSer's own
+  tests - against the original Python and against made-up voices of known pitch - pass as before. The retune itself is untouched: it
+  still works on the full range, so every overtone moves with the note.
+- **"One voice only" is now "Tune it all together"** (Note ReShape, beside Advanced). It always did this: fermata looks for no separate
+  voices on the note and keeps nothing apart, so everything in the box moves as one. The name said "solo"; it is as much for a unison, a
+  doubled part, or any note whose correction sounds like one voice tuned and one left behind. The note's read-out says "All tuned
+  together" while it is ticked.
+- **Tune them together**: a key beside Measure again, there whenever the read-out says voices beside the note were kept apart. One press
+  ticks Tune it all together and measures the note again.
+- **Fixed: "Wobble +/-51.1485 c"** in the note's read-out is "+/-51 c".
+- Not run here: the ReHarmoniSer window itself (it needs audio and a mouse); the engine was timed and compared outside it, and fermata
+  was built. The six checks were not run (last on 3.78.0).
+
+## 3.79.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for that evening: "On the tuning guide in the edit
+and take window. The maximum scale is currently +/- 25c. I think we need to have +/- 100c. Default it to 25 above and below but have a
+place where the user can choose to enlarge it with options of +/- 25, 50, 75 and 100c"; and "can we make all the lanes at the top,
+including the tuning lane and the video lane etc, height adjustable by grabbing the join under that lane and dragging up and down. The
+arrow key commands still only effect the track heights. Lanes are done only with clicking and dragging". fermata only: nothing shared
+changed.
+- **The tuning line's scale: ±25, ±50, ±75 or ±100 cents.** In the tuning menu (right-click the Tuning key, or the lane's name box):
+  **Scale**. ±25 is the default; the choice is kept with the project, as the line's other settings are, and is the same in the take and
+  edit windows. The lane's name box says which is in use. The faint lines across the lane are every 10 cents at ±25 and ±50, and every
+  25 cents at ±75 and ±100.
+- **A lane's height: drag the line under it.** The mouse turns into an up-and-down arrow over the bottom edge of the **tuning lane** (take
+  and edit windows), the **video lane** and the **guide** (edit window); drag up or down. The video lane's pictures grow and shrink with
+  it. A **double-click** on that line puts the lane back to its usual height, and the LANES key's menu has **Lanes back to their usual
+  heights** for all of them. The heights are kept for each window, like the folded lanes. The tracks always keep at least 80 pixels.
+  The arrow keys are as they were: the tracks' heights only (and the guide's while it is selected, as since 3.43.0).
+- Not made adjustable: the thin strips of flags along the top (markers, the listeners' comments, a version's comments and changes) and the
+  takes' and pieces' banners - what is in them is of one size, so a taller strip would only be emptier. Say if you want those too.
+- Not run here: the dragging itself (no mouse on the machine this was written on). The lanes were looked at in both windows at heights
+  of their own and at ±100 cents. The six checks were not run (last on 3.78.0).
+
+## 3.78.1
+Built 28 November 2026 (the conversation for both programs), with Claude Opus. Reported that evening on 3.78.0: "I just opened the new
+build and I just have spinning blue circle. It's not responding" - then "The first time I had to get fermata to sample rate change the
+audio interface". fermata only: nothing shared changed.
+- **Fixed: fermata froze when it changed the audio interface's sample rate to the project's.** The Merging driver offers 288 channels at
+  48 kHz and opens only 144 at 96 kHz, but after the change of rate it still listed 288. fermata switches on every channel the driver
+  lists, so it asked for 288, the driver opened 144, fermata took that as a change and asked again - 1,300 times in four minutes, with
+  the window never free (the log of 28 November). It asks once now; when the driver gives fewer channels at that rate, those are used,
+  and the log says so in one line. The fault was there since 3.1.5; it only shows when fermata itself moves the device to a rate with
+  fewer channels (opening a 96 kHz project with the Anubis at 48 kHz). Opened with the Anubis already at 96 kHz, nothing went wrong.
+- Not run here: no Merging driver on the machine this was written on. fermata was built; the six checks were not run (last on 3.78.0).
+
+## 3.78.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for that day, with 3.77.1's plug-in copying
+confirmed ("it seems to be working as expected now"): "a set of transport controls in that mastering window"; and "Adding the video now
+works. Can you remove the export video error function for sending to you as it seems obsolete now".
+- **Mastering window: transport keys**, the edit window's five, in the top row where Play was: to the start, back 5 seconds, Play / Stop,
+  forward 5 seconds, to the end. While the piece plays, play carries on from where a key takes it (inside the selected part it still
+  stops at the part's end; outside it, it plays on through the piece); at the very end it stops. **Home** and **End** do the first and
+  the last from the keyboard (Home did already), Space is Play / Stop as before.
+- **Help > Save the video report is gone**, and with it the copy of the report that was built into fermata. Video is read on the user's
+  computer since 3.75.1. The build still writes `video-reader.txt` beside Fermata.exe - what the video reader was built from - and the
+  message of a build that has no reader now points to that file.
+- **Tidying** (asked for: "any other diagnostic bits still in the code that might be hanging around from previous tests"): five
+  leftovers of past bug hunts are out. Three hidden switches, set from outside the program and never by a user - one logged why the
+  automatic save waited, one logged every press of Play / Stop (the line for a SLOW press stays), one held the edit window's picture
+  still for timing. **Shared:** the take matching's hidden switch that printed its figures, and the line the Noise / ReTouch window
+  wrote to the log after every play (how many screen refreshes came late), are out too - fermata:Live 0.10.22 is the rebuild.
+  Also out, asked for a little later: the line the edit window wrote to the log after every play of two seconds or more ("Edit window
+  playhead: ..." - late screen refreshes, slow redraws, where on the timeline).
+  Kept on purpose: the crash and freeze reports, the log, the preamps' traffic in the log, the build's video trial, the built-in test
+  plug-in, and the switch that times the windows' drawing.
+- **The Windows-code check now knows the right name.** Its stand-in for Windows' video headers (`tools/win-stubs/mf/mfapi.h`) had
+  `MF_MT_AUDIO_SAMPLES_PER_SEC`, a name Windows does not have - which is how 3.73.0 to 3.75.0 passed the check here and then had no
+  video reader in the real build. 3.75.1 put the program right; the stand-in is now right too (the check failed on it, correctly, when
+  it was run for this build).
+- All six pre-delivery checks were run for this build (the first full run since 3.71.0): see the notes.
+
+## 3.77.1
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for that day, as the sure way beside Link the
+settings: "a button at the top of the window that says 'copy to selected audio tracks' and fermata copies that plugin's settings to all
+the other tracks ... 'Selected tracks' being the ones selected on the right hand box"; "build it at the top next to the bypass etc. It
+uses that instance of the plugin to copy it". fermata only: nothing shared changed.
+- **A plug-in's own window: Copy to ticked tracks**, in its top row to the left of Bypass. It copies ALL the settings of THAT plug-in, as
+  they are at that moment, to the same plug-in on every other track ticked on the Mastering window's Plug-in page. The window's top row
+  then says "Copied to N other tracks" for five seconds, the Mastering window's status line says it too, and the piece is measured
+  again. It does not wait for fermata to notice that a control moved, as Link does: it copies when you press it.
+- The key is there only while the Mastering window is open and the plug-in is one of its piece's (in a track's post-fader slot); it is
+  grey when no other ticked track holds the same plug-in. A plug-in in any other slot has the row it always had.
+- Not run here: no plug-in loads on the machine this was written on, so the key and its window have not been seen. fermata was built.
+  The six pre-delivery checks were not run (last: 3.71.0).
+
+## 3.77.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Reported that day, on 3.76.0: "The link to all tracks
+still isn't working ... the EQ change I make is being processed on the track that is showing in the preview, but on ALL the other tracks
+it isn't applying the same plugin changes"; asked for: "bring up the specific plugin for each track ... to check and see that it is being
+processed", and "We can get rid of the 'Mastering' button in the 'Exports' page too. That window is accessed only through the top menu
+button". fermata only: nothing shared changed.
+- **Fixed: Link the settings copied the plug-in's OLD settings when the piece was not playing.** A plug-in takes what is set in its window
+  with its next block of sound, and a piece's own mixer rests unless that piece plays. Set with the piece stopped, the plug-in's state -
+  which is what Link copies - was therefore still the old one: the other tracks were handed that, and when Play started only the track
+  whose window was open took what had been set. A plug-in that is not being run is now handed what was set in its window before its
+  state is read, and after a copy every setting of every track is read back and compared (one that still differs is set by itself).
+- **The same fault, everywhere a plug-in's settings are read:** set in its window while its mixer rested (a piece's own mixer with the
+  piece stopped, a mixer with no output, no audio device at all) and not played afterwards, they were missing from the SAVED project,
+  from the render the Mastering and Exports windows measure and export, from Copy settings and from a copy of the plug-in put on another
+  track. All of these read the plug-in's state, and all now get what the window shows.
+- **Fixed: what was set in the 0.8 seconds after a copy was never copied.** Link looked away for that moment after each copy - from the
+  plug-in being set as well as from the others. A band made and at once switched to a high-pass left the other tracks with the band
+  alone, and the end of a drag longer than two seconds was lost.
+- **Mastering > Plug-in: every track's row has a Window key.** It opens THAT track's own plug-in - what it is set to, and that track's
+  sound going through it as the piece plays - and is lit while that window is open. (A double-click on the row did this already, unseen.)
+  The status line now says when Link has copied, and to how many tracks.
+- **Exports: the "Mastering..." key is gone.** The Mastering window is the top row's Mastering; its Piece box chooses the piece.
+- Not run here: no plug-in can be loaded on the machine this was written on, so the plug-in fixes are made from the code of the plug-in
+  host (JUCE hands a changed value to the sound-making half of a VST3 plug-in only in `processBlock`) and are untested until the Windows
+  build. fermata was built and its windows checked; the six pre-delivery checks were not run (last: 3.71.0).
+
+## 3.76.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for that day: "a sort of system where the changes
+made are overwritten as new files for just that bit of audio ... Then there should be a list of changes made somewhere that the user can
+undo or change. They would also be able to do this in the main edit window by right clicking an fx render clip and saying 'revert to
+original' (in fact, that should be implemented to ALL of those fx clips made by external software, or by the internal reharmonizer or
+retouch)"; and the top row: Mastering is the spectrogram window alone, "Exports" - what was the Mastering window, its pages in the order
+Listening copy, Virtual Master, DDP, Atmos - sits between Mastering and Help, and Audio settings goes into the Project menu.
+- **Every fx clip remembers what was there before.** A fix has always been a new file put in for just that stretch of the piece - ReTouch,
+  Noise mode, a pitch correction (ReHarmoniSer), a gain box, audio back from RX or another linked program, a re-linked Export for
+  Processing. From this build each track of such a clip also remembers what it played before, each time, back to the recording itself
+  (saved with the project). Nothing is lost by a fix any more.
+- **Edit window: right-click a piece > Revert to the original audio.** Every track of that clip plays the original recording again, its
+  name loses the fix's word, and the "fx" cuts at its ends go where the audio on both sides is whole again - as though the fix had never
+  been made. It works for every kind of fx clip. Ctrl + Z brings the fix back (its files stay on the disk). A clip made BEFORE this build
+  has no memory: the take is asked for its file (or a neighbouring piece of the same take); when neither is there the menu says the
+  original is not known.
+- **The Mastering window has a list of changes** (its new **Changes** page): every gain box that is in the piece - where, how much, which
+  pitches, which tracks - saved with the project. Click one to go to it. **Take it off** takes that one box off again, any one, in any
+  order, whatever else has been done since: the pieces it changed go back to what they played before it (an earlier RX or ReTouch fix
+  under it stays). **Change it...** (or a double-click) takes it off and puts its box back as the selection, with its gain and its tracks
+  set as they were: alter the gain, the box, the feathering or the tracks and press Reduce. **Undo** on the Peaks and gain page is now
+  simply "take the newest one off", and no longer forgets when the window is closed.
+- **Mastering is the spectrogram window.** The top row's **Mastering** opens it (for the edit worked on last; open already, it comes forward
+  as it is), and the window is called Mastering. **Exports** (new, between Mastering and Help) is what was the Mastering window - its
+  pages now in the order **Listening copy, Virtual Master, DDP, Atmos**; its "Mastering..." key (taken out again in 3.77.0) opens the Mastering window for the
+  selected piece. **Audio settings** has left the top row: it is in the **Project** menu. A controller's Mastering key opens the same
+  window as the top row's.
+- Left as it was, on purpose: the hot keys list still calls the DDP page's keys "Mastering" (renaming the list would lose keys you have
+  changed - its first line now says so); the project's "Mastering renders" folder keeps its name; fx clips in a TAKE window are not part
+  of this (a take's fixes are kept differently); fermata:Live's own top row.
+- **Shared:** `src/core/Edit.h`, `EditFix.h`, `Project.cpp/.h`, `AudioGather.h` - the memory, revert, the healing of fx joins, the list of
+  gain boxes and their place in the project file (two new optional keys: see COMPATIBILITY.md); one message in `MasterExport.cpp`;
+  `src/ui/SpectralWindow.h` (`selectBoxes`, `selectedBoxes`); one line of `src/ui/HotKeysLines.h`. fermata:Live 0.10.21 is a rebuild.
+- Checked here: new tests in the shared core's test (a fix taken off again leaves the edit piece for piece and sample for sample as it
+  was, for every way the marks can cross the joins; one fix inside another; revert; a clip with no memory; saved and read back) - the
+  whole core test passes, and the compatibility check; both programs build for Linux; on the rig a gain box was made, found in the list,
+  changed, made again and taken off, in a trial project. Not checked here: Windows; the edit window's menu item itself (its code calls
+  what the tests test); clips from RX or another program (the same memory, not run); the other four of the six checks.
+
+## 3.75.2
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. The Spectrogram Editing window's plug-in could not be heard:
+reported the same morning with a screen recording - "I put a high pass at around 2 kHz which should be SUPER easy to hear if applied to
+all tracks (which I did) and it made no audible difference" and "it looks like the audio never makes it to the plugin".
+- **Play plays the piece itself, live through its mixer** - as the edit window plays it. The plug-in is given the sound (its own display
+  moves), and a change to it, or a gain box, is heard at once. Until now Play played the piece's *render* straight to the outputs: nothing
+  went through the mixer at all, and a change could only be heard after the next render. The picture, the figures and the meters are still
+  of the last render, and follow when the piece has been rendered again.
+- **Link the settings works.** Setting the plug-in in one track's window now copies ALL its settings to the other tracks' a moment after
+  you let go. 3.75.0 passed each moved control on one by one - and a plug-in only takes a control set from outside while its mixer is
+  running, which an edit's own mixer is not unless that edit plays. So the other tracks' plug-ins never changed: the high-pass was on the
+  first track only, in the render too.
+- **The window knows when the piece has changed.** It went on saying "up to date" with the plug-in changed - most likely because the same
+  fault made it believe the plug-in's controls were moving for ever, so it kept putting its look off. It now looks six seconds after a change at the latest; and a change
+  made while a render is running leads to another render by itself (it used to stop and wait for Measure again).
+- **No render while something plays**: a change made while you listen is rendered and measured when playing stops (the status line says
+  so), so the listening does not stutter for it.
+- Not checked here: all of it. The rig that builds fermata on Linux has no audio device and can load no plug-in, so playing, Link and the
+  plug-in page were not run - the cause was read from the recording and from the engine's code (an Edit mixer runs only while its own Edit
+  plays), and the window's other scenes were run again to see nothing else moved.
+
+## 3.75.1
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. One fix, found with 3.73.0's video report (Help > Save the
+video report), which the user sent from a 3.75.0 build: "NOT ADDED - this build of fermata cannot read video on this computer's system".
+- **Video can be read.** Every build so far was made WITHOUT its video reader, so no video could be added on any computer: the reader's
+  code asked Windows for the sound's sample rate by a name that does not exist (`MF_MT_AUDIO_SAMPLES_PER_SEC`; it is
+  `MF_MT_AUDIO_SAMPLES_PER_SECOND`), in two places in `src/ui/VideoReaderWin.cpp`. The GitHub build tries the reader first, and when it
+  does not compile it builds fermata without it rather than failing - which is what happened each time, unseen until the report. Those two
+  lines were the only errors in the file.
+- Not checked here: this file is Windows-only code and cannot be compiled on Linux. The build's own trial compiles AND links it; if
+  something else stops it now, fermata still builds, and Help > Save the video report says what.
+
+## 3.75.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. The second build of the Spectrogram Editing window - the
+mending. Asked for on 27 November: "it throws up the same type of spectrogram window ... It then shows where the top X number of true peaks
+are (X being a number definable by the user) and marks them with markers. The user can then try to gain reduce them. This will still be done
+on the multitracks rather than a stereo file so that the project is completely manageable / editable all the way up to the export" - with "a
+time-and-frequency box ... round the loud part" and "the gain module from the retouch part of the program" (feathering on the box) - and "a
+plugin option ... one instance of the plugin for every audio file", on the tracks the user selects, applied "just before the mix".
+- **The spectrogram** of the piece's render, under its waveform - the picture and the tools of Noise mode: Rectangle, Time and Brush
+  (S, T, B), **Feathering**, Shift to add and Alt to take out, the arrows to zoom, the round colour control, **Picture...** for how it is
+  drawn. A click puts the playhead there, in both pictures; the waveform shows the part the spectrogram is zoomed to. A box drawn in the
+  spectrogram is also the selection the figures are worked out for. **Meters** hides the meters when the picture wants their room.
+- **The highest true peaks** ("Peaks and gain", at the right - the right-hand side is now three pages: Figures, Peaks and gain, Plug-in):
+  as many as you ask for (**Highest peaks**: 1 to 100), highest first, each with its time, its level in dBTP and its side, **marked with a
+  numbered flag** along the spectrogram and the waveform. Peaks less than half a second from a higher one belong to it, so a loud chord is
+  one entry and not thirty. A click on one takes the playhead and the picture there. Under the list: what the highest peak would be with
+  all of these brought down - how much room they stand for.
+- **Which pitches a peak is made of**: beside each peak is the band that carries most of its height, and how much of it (worked out from
+  the peak itself: the sample at the peak is the sum of what every third of an octave adds to it there). **Box it** draws a box round that
+  band at the picked peak, for you to move, resize or feather.
+- **The gain box - Reduce** (key G): ReTouch's Gain, on the multitracks. Draw a box round the loud part, set **Gain** (-3 dB to start with),
+  press Reduce: the sound in the box is turned down by that much - fading with the box's feathering - on every **ticked track**, and goes
+  into the edit at once as new piece files (the recordings themselves are never touched). It is one Undo step: **Undo** here, or Undo in the
+  edit window. The piece is then rendered and measured again, so the picture, the figures and the peak list show the result.
+- **A narrow box round a low note gets the gain it asks for.** ReTouch's Gain slopes in over three of its analysis bands at each edge of a
+  box; with its usual 1024 bands a box round one bass note (40 Hz tall, say) got about -1.2 dB of a -3 dB asked for, and spilled 70 Hz
+  either side. From this window the gain uses finer bands for a low, narrow box (-2.9 dB of the -3 then, measured), **Box it** makes its
+  box at least a fifth of a second long and tall enough, and when a box drawn by hand is still too small for its pitch the status line
+  says about how much of the gain reaches its middle. (Noise mode's and the ReTouch window's Gain are as they were.)
+- **Which tracks are in the box**: the track list shows each track's own level in the box - or at the picked peak - loudest first (its
+  fader counted, before its plug-ins and pan), so you can tick only the tracks the sound is in. All / None tick the lot.
+- **The plug-in on chosen tracks** ("Plug-in"): tick the tracks, **Choose plug-in...** - each ticked track gets its own instance, **after
+  its fader, the last thing before the mix** (the track's post-fader slot in the mixer; the project's post-fader slots are switched on for
+  it). Tick or untick a track later to add or take off its instance (a new one starts as a copy of the first). **Link the settings** (on to
+  start with): a control moved in one track's plug-in window moves on all the others, so one window sets them all; off, each is set on its
+  own (double-click a track for its window). **Bypass** and **Remove** act on all of them. A plug-in that delays the sound is lined up
+  again by the mixer's delay compensation, as any insert is; the delay is shown.
+- **Kept up to date** now also hears a fader, a pan or a mute moved in the piece's mixer (it looked only when the project said it had
+  changed, and a fader says nothing), and a control moved in the plug-in.
+- For the record: what **plays** in this window is the render, so a gain box or a plug-in is heard there once the piece has been rendered
+  again (the status line says when). The gain box is a ReTouch fix - new piece files in the edit, undone with Undo - not a setting that can
+  be turned up and down afterwards: to change one, undo it and make it again.
+- **Shared:** `src/ui/SpectralWindow.h` - the spectrogram picture (`SpectrogramView`) can show marked moments (`setTimeMarks`), take a box
+  from the program (`selectBox`) and be zoomed to a span (`showSpan`); nothing it did before is changed. fermata:Live 0.10.20 is a rebuild
+  with it. `src/core/WaveStats.h` (fermata only): `topPeaks`.
+- Checked here: the peak finder's tests (with the figures' tests: 1698 checks); both programs build for Linux, and the window was looked
+  at there in both looks on four screen sizes - a peak picked, boxed, the gain put into a trial project's edit (the piece rendered and
+  measured itself again) and taken off with Undo. Not checked here: Windows; a plug-in on the tracks (none can be loaded here: the Plug-in
+  page was seen with no plug-in, its code was read through, not run); playing; and the result in the render of a real piece (the trial
+  project's mixer lets nothing through, so its render is silent - what the gain did was read from the tracks themselves).
+
+## 3.74.0
+Built 28 November 2026 (the conversation for both programs), with Claude Fable. Asked for on 27 November: a mastering window that shows "the
+same track long loudness figures that iZotope RX gives in its Waveform Statistics window" - for the whole piece and, "if a range selection is
+made ... a separate range of values" for the selection - and, "when audio is played ... a live meter similar to the TC Electronic Clarity M
+Stereo device and the Dorrough Loudness meter". This is the first of two builds of that window (the measuring); the spectrogram, the markers
+on the highest true peaks, the gain boxes and the mastering plug-in are the next build.
+- **The Spectrogram Editing window** (Mastering: the new **Spectrogram Editing...** key beside the tabs, for the selected piece). It measures
+  the piece's **render** - the piece through its mixer, the stereo file the Mastering window plays and exports (before the export's own level
+  and dither) - and shows the piece's waveform with its loudness along it (short-term, momentary, and the integrated loudness as a line).
+- **The figures, for the whole piece** (left and right): true peak level (dBTP), sample peak level, max. / min. / total RMS level, possibly
+  clipped samples, DC offset (hover: the level in dB); max. momentary loudness, max. short-term loudness, integrated loudness and loudness
+  range (LRA). They are worked out as the window opens. A click on a true-peak or sample-peak figure puts the playhead on that peak.
+- **The same figures for a selection**, beside the whole piece's: drag along the waveform. They follow the mouse while it drags. The peaks,
+  the clipped samples, the DC offset and the total RMS of a selection are exact to the sample; its loudness and its RMS windows start within
+  10 ms of its start. (A click puts the playhead there and clears the selection; Shift + click stretches it; Esc clears it; Ctrl + A: all.)
+- **Kept up to date**: when the piece changes - an edit, a fader, a plug-in - its render is made again and measured again by itself, a moment
+  after the change ("Keep up to date", on unless you untick it); or press **Measure again**. Only one render is made at a time in the whole
+  program: this window and the Mastering window wait for each other.
+- **Meters that follow the playhead** while the render plays (Play, or Space: from the playhead, or the selection) - and that show what is
+  under the playhead when it stands still: **true peak** bars with the sample peak, a peak-hold line and the highest true peak since Play;
+  **peak + average** on one scale (the average as the bar, the peak as a block above it: the gap is the crest); **loudness** - momentary and
+  short-term bars, with the integrated loudness and the loudness range of what has played; the **stereo** picture (a vectorscope) with the
+  correlation of left and right; and a **third-octave spectrum** with peak holds. A click on the meters starts the holds again.
+- **Choices** (remembered): the length of the RMS windows (10 ms to 3 s; 50 ms unless changed), and what an RMS level of 0 dB is - a
+  full-scale sine (AES17: 3 dB more than the plain RMS) or a full-scale square wave. **Copy the figures** puts them on the clipboard as text.
+- How the figures are made (`src/core/WaveStats.h`): true peak by 4 x oversampling at 44.1 / 48 kHz, 2 x at 88.2 / 96 kHz (ITU-R BS.1770
+  Annex 2), from the 12 samples either side; loudness by BS.1770 (K-weighting, 400 ms blocks every 100 ms, gates at -70 LUFS and 10 LU
+  under); the loudness range by EBU Tech 3342. Like every 4 x true-peak meter it can read a very high tone up to 0.2 dB low (0.4 dB at the
+  very top of the spectrum). The Virtual Master's own loudness and ceiling (the export) still use the meter they had: the two can differ by
+  a few hundredths of a dB.
+- **Shared:** one new file in the shared folder, `src/core/WaveStats.h` (the measuring; plain C++). fermata:Live does not use it: it needs no
+  rebuild or test for this.
+- Checked here (Linux): fermata builds with no warnings. The measuring has its own tests (`tests/wavestats_test.cpp`, 1065 checks, run by
+  `tools/sandbox-check.sh`): EBU Tech 3341's loudness cases and Tech 3342's range cases, true peaks of tones that miss their crests, clipped
+  samples, DC, RMS windows, every block size giving the same result, and 70 parts of a random file whose figures match the samples' own to
+  the last digit. Ten minutes of stereo are measured in under 2 seconds here. The window was opened in the small-screen check on a render
+  filled with a test sound (1536 x 816 and 1280 x 680, both styles), a selection dragged and a peak's figure clicked in the test build. Not
+  checked here: playing (there is no audio device here), so the meters were seen standing still only; the Windows build (GitHub); the
+  figures side by side with RX on your own files.
+
+## 3.73.0
+Built 27 November 2026 (the conversation for both programs), with Claude Opus. Asked for that night: video still could not be added ("NOT ADDED
+- this build of fermata cannot read video on this computer's system") and the file that should say why was not in the download; the buttons
+at the top of the edit window on three lines on the smaller screen ("I want them to be on two please" - all three ways offered); and "all of
+the 90 degree angles in the UI of fermata that are currently sharp right angles, into softer bends (though still fairly tight) - the
+H:M:S:MS display has the right balance of bend".
+- **The video report.** Video could not be added because this build has no video reader in it: the GitHub build leaves it out when Windows'
+  compiler refuses its code, and the file meant to say why did not come with the download. Now the reason can always be seen, two ways:
+  - **Help > Save the video report** writes fermata-video-report.txt (in Documents\Fermata) and shows it: what reads video in this copy,
+    this Windows, and the report the build made - what was tried, with which compiler and Windows SDK, and every error. The report is built
+    into fermata itself, so it is there even when the download has no file. Please send that file.
+  - The download now always has **video-reader.txt** beside Fermata.exe (the same report).
+  - When a video is NOT ADDED because the reader is missing, the window says to save the report.
+- **The buttons on two lines.** In the edit window (and the take windows), when the buttons beside the time readout would need a third line,
+  they are squeezed first: the picture buttons 28 pixels wide instead of 34, the gaps between them about half, and the name box narrower (170,
+  then 150, instead of 240). As a last step a group of buttons may be split between the two lines. A window wide enough looks exactly as before.
+  On a 1280-wide window the edit window's buttons are on two lines in both styles. A take window that narrow still needs three - they stay
+  within the height of its name column and boxes, so the timeline does not lose any room (it was four before). "(a new edit is made on first
+  use)" in the take window is now "(new edit on first use)", to fit the narrower column.
+- **Softer corners.** Boxes have rounded corners - 4 pixels, as the time readout: text boxes and lists, tick boxes, sliders' thumbs and
+  slots, scroll bars, tabs, the meters' wells, the main window's input strips and their displays, the take and edit windows' clips, banners,
+  overdubs, the guide and video clips, the volume-change boxes, the flags (markers, In / Out, the insert flag, marks 1 and 2), the
+  selections, the lasso, the version strip's pieces, the BARS strip and the take chart, Mastering's tracks, the colour picker's swatches, the
+  mixer's keys, lists, fader slot, pan and wells, and the graphs' frames. The keys in the Manuscript UI are as round as the others now. Left
+  square on purpose: the lanes, rows and name plates that sit edge to edge, grids and lines, and the windows themselves (menus and tooltips
+  are drawn by Windows' own windows).
+- **Shared:** the look files fermata:Live uses too - `src/ui/Uikit.h` (the corner size and the rounded-box drawing; the meters),
+  `src/ui/FermataLookAndFeel.h`, `src/ui/MixerLook.h`, `src/ui/DeskLook.h`, `src/ui/MarkerStrip.h` - so fermata:Live has the softer corners
+  as well (fermata:Live 0.10.19).
+- Checked here (Linux): both programs build with no warnings; the build file's new video report was tried in a small stand-in project (the
+  report written, built in and read back). The small-screen check's take and edit windows at 1280, 1366, 1536 and 1920 wide, in both styles,
+  and fermata's and fermata:Live's main windows, mixers and Mastering looked at. Not checked here: the Windows build (GitHub) - and why its
+  video reader does not build, which the report will say.
+
+## 3.72.0
+Built 27 November 2026 (the conversation for both programs), with Claude Opus. Asked for that evening, with a picture of the edit window's lanes
+("Edit 1 comments", "Edit 2 pieces", "Changes since Edit 2", Markers, Feedback): the PDF key in the take window too; the - and + keys on the
+second line of buttons, not alone on a third; and "a way of collapsing and opening all of these lanes individually or globally please so that I
+can make the view of the tracks below larger if I need to".
+- **The lanes above the tracks fold away**, in the edit window and the take windows. Each lane has a small triangle at the top right of its name:
+  a click folds it. The guide, the tuning line and the video fold to one thin line with their name on it (a click on the name opens the lane
+  again); the thinner strips - the markers, the listeners' comments (Feedback) and the versions' lanes (Edit N comments, Edit N pieces, Changes
+  since Edit N) - fold away altogether. With the marker strip folded, the markers' faint lines still run down the tracks.
+- **The LANES key**, in the names column beside the ruler: its menu folds all the lanes, opens them all, or folds and opens each one (ticked:
+  open). It is lit, with how many, while any lane is folded. A right-click on any lane's triangle opens the same menu.
+- Folded lanes are remembered for each window (in fermata's settings, like a view - the project does not change), so a window opens as you
+  left it. In a take window, the taller room goes to the tracks straight away (the rows grow to fill it, at the height level chosen).
+- **The PDF key in the take window**: the score of the edit the window's takes go into ("To edit goes into") - the same score, window and
+  brackets as that edit window's PDF key. If the window has no edit yet, it is made first (as the Edit window key makes it). Right-click:
+  another PDF, the PDFs folder, or take the score off the edit.
+- **The - and + keys** (zoom) of the take and edit windows are now on the buttons' second line, at the right under the pin and sun / moon
+  buttons; on a narrow window, where the buttons go under the head, they stay at the end of the buttons.
+- Checked here (Linux): fermata builds with no warnings. The small-screen check's take and edit windows, open and folded (and with a frozen
+  version, its three lanes open and folded), on all four screens and in the Manuscript UI: the lanes fold, the tracks get the room, nothing new
+  is squashed. Clicks on the triangles, on a folded lane's name and on the LANES key were tried in the test build. Not checked here: the Windows
+  build (GitHub); the PDF key's file chooser.
+
+## 3.71.0
+Built 26 November 2026 (the conversation for both programs), with Claude Opus. Asked for that evening, with a picture of the Mastering window's
+Listening copy page on a smaller screen, its "Your name" box a sliver at the bottom: "fermata should be able to detect the size of the screen,
+realize that that box won't be properly visible and either change the relative sizes to make it fit OR make a scroll bar. That should be program
+wide". (Why it was a sliver: the page took its rows one by one from the top, and the last one got what was left.)
+- **Every window and dialog now fits the screen it is on** (`src/ui/FitLayout.h`). After a window lays itself out, fermata looks for controls
+  that came out squashed - shorter or narrower than they need to be to read or use, or cut off by the panel they are in. If there are any, the
+  window's contents are laid out as big as they need to be, with a **scroll bar** (down, across, or both - across only when more than a
+  couple of dozen pixels are missing). The mouse wheel scrolls it, and Tab brings the box with the keyboard into view. A window that is big
+  enough never changes, and the scroll bar goes away as soon as the window is made big enough again. Changing tab (Mastering) or a row that
+  appears is noticed too (a check three times a second).
+- **The rows close up before anything scrolls**: on the Listening copy and Atmos pages the gaps between the rows shrink first (6 pixels down to
+  2), so on a screen a little too small the page still fits; only when that is not enough does it scroll.
+- **No window opens bigger than its screen**, a remembered size from a bigger screen included, and a window or dialog that is partly off the
+  screen is brought back onto it. Dialogs that were a fixed size (bigger than a small screen) now fit it and scroll.
+- Windows that already look after a small size themselves are left as they are: the main window (its strips squeeze), a take or edit window
+  (the timeline), a mixer (its strips), the meter bridge, the video picture and the score (they get smaller).
+- Text that did not fit its box, found while checking: the Render from box (Mastering), the DDP builder's "Also make a .zip" and "Also make a
+  WAV + CUE sheet", the ReTouch window's Bands, Multi-resolution and Bass detail boxes (and the same in Noise mode), the Pitch window's row of
+  buttons (the window is now wide enough for it: "Process extra, each end" and its box were squeezed out), and the Audio settings' note (now
+  beside the pre-take length, where it has room). The HotKeys window is quicker to resize (its list is not laid out again when only its height
+  changes).
+- A new check for developers, `tools/fit-check.sh`: it builds fermata for Linux with a test driver in it (never in the program you run), opens
+  every window and dialog it can (and every Mastering tab) on screens of 1536 x 816 (1920 x 1080 at 125 %, less the taskbar), 1366 x 728, 1280 x
+  680 and 1920 x 1040, and writes what does not fit in each, with a picture of it.
+- Checked here (Linux): both programs build with no warnings; the compatibility check and the Windows-code check passed. The small-screen check
+  on the trial project, in the Fermata style and the Manuscript UI, on all four screens: 64 windows and tabs each time; nothing squashed is left;
+  nothing scrolls on the big screen. At your size (1536 x 816) the Listening copy page fits, "Your name" whole, and only the ReHarmoniSer scrolls
+  (its last 45 pixels); at 1366 x 728 the Listening copy page scrolls too, and at 1280 x 680 also the Mixer controller and Bounce Out. The
+  slowest fitting: 79 ms on the unoptimised Linux build. Not checked here: the Windows build (GitHub), Windows' own scaling (125 %) - the check
+  uses the same sizes in its pixels.
+
+## 3.70.0
+Built 26 November 2026 (the conversation for both programs), with Claude Opus. Asked for that evening, with a picture of the MT48's strips:
+"you can see the input meters are not full height like channel 5-8 ... Can you please fix this so that any channel there shows a full height
+meter. I'm also interested in having a 'headroom' reading in there ... which will hold the value until the user hits a reset button (there
+should be one on each channel and a global button for all). So that I can run the preamps in a rehearsal and see how much headroom there is.
+Then I can adjust the gains, hit the global reset, and see how the difference is."
+- **A full-length meter on every input strip** of the main window - with preamp controls (MT48, Anubis, Hapi) as well as without: from under
+  the strip's display down to the TALK key, its scale beside it with the finer marks (0, -3, -6, -9, -12, -20 ...). The strips are wider for
+  it (84 -> 112 pixels); the gain knob and the preamp keys keep their size beside the meter, and the monitor keys sit two by two (E S / S-L T).
+- **HEADROOM on every input strip**, above the monitor keys: the highest peak of that input since it was last reset, as the headroom left
+  below 0 dBFS ("16.9 dB") - blue, orange within 9 dB of full scale, red within 2 dB ("AT 0 dBFS" when a sample reached full scale). It holds
+  until it is reset: click it to reset that input; **RESET PEAKS** in the top row (beside the CONTROLLER box) resets every input. Right-click
+  it: reset this input or every input, or show the peak itself ("-16.9 dBFS") on every strip instead of the headroom (remembered). The peaks
+  are the true sample peaks the meters are made from, whatever window is open, recording or not.
+- Checked here (Linux): both programs build with no warnings; the compatibility check passed. On the Linux build's screen, with a trial-only
+  copy of the main window that gives inputs 1-4 preamp controls (there is no preamp here): the meters the strips' whole length on all eight,
+  the preamp keys and knob beside them, HEADROOM and the monitor keys; the right-click menu (one menu, not the strip's too) switching every
+  strip to PEAK dBFS, the choice saved. The readings drawn for a range of peaks (none, -26.8, -16.9, -7.3, -1.2, 0, -100 dBFS) in both forms.
+  Not checked here: real audio (no device here) - the reading on a real input, and the reset with signal; the Windows build (GitHub).
+
+## 3.69.0
+Built 26 November 2026 (the conversation for both programs), with Claude Opus. Asked for that day: the HotKeys list made editable, with a
+save / export, "so multiple users can set and save their preferences"; fermata to use the key file loaded last (a copy kept in the Fermata
+documents folder), the standard keys when there is none; fermata:Live to read the same file in the same way; combinations allowed.
+- **The keys can be changed.** Help > HotKeys (also Project > HotKeys...): click a key in the list, press the new one (with Ctrl, Alt or Shift
+  if you like) and press **Use this key**. **No key** leaves a job without one; **Its standard key** puts one back. A key that is not the
+  standard one has an orange edge. Every window's own jobs can be changed - the take, edit, Trim, ReTouch, Noise mode, Pitch, ReHarmoniSer,
+  ReTimEr, Mastering, Display Organiser and Take Display windows, and the keys that work from every window (Space, R, M, U, I, Ctrl+B, undo,
+  redo). Not changed: Esc and Tab, the keys of a box being typed in, the questions' keys, and the mouse.
+  - A key that already does something in that window: it asks whether to swap the two or leave the other with no key.
+  - The same key in other windows: it lists them, each with what the key does there, ticked where it is the same job (Loop is L in the
+    take, edit and ReHarmoniSer windows, but L in ReTouch is the room tone) - change the ticked ones too, or only this window.
+  - A key moved to another does nothing where its job was (L does nothing in the edit window once Loop is F5 there).
+- **Save keys as... / Load keys...**: the keys in use as a file of their own ("Dave's keys.fermatakeys", in Documents > Fermata > Hot Keys to
+  begin with), to load again later, on another computer, or in fermata:Live. **Back to the standard keys** puts every key back (a saved file
+  is left as it is). The keys in use are kept in Documents > Fermata > Hot keys in use.fermatakeys and used from then on; fermata and
+  fermata:Live both read it, and a change in one is picked up by the other within a few seconds.
+- The take window's REC and STOP keys show the keys in use. Other buttons' tooltips and the manual still name the standard keys.
+- Checked here (Linux): the key map has a test of its own (`tools/keymap-check.sh`): every standard key of both lists read back; what a key
+  becomes in each window, from a window that hands its keys on (the mixer), and in a box; the file saved, loaded, kept for the other
+  program, read again when it changes. On the Linux build's screen: Loop moved from L to F5 (the take, edit and ReHarmoniSer windows ticked,
+  ReTouch and Noise mode not) - F5 switched Loop in the edit window, L did nothing, F5 from the edit's mixer did it too; the mixer moved from M
+  to Ctrl+M - Ctrl+M opened and closed it, M did nothing; back to the standard keys - L worked again. fermata:Live's HotKeys window opened from
+  its Help menu with its own list. Not checked here: Windows (the build on GitHub); R and Space with a recording (no audio device here).
+
+## 3.68.0
+Built 25 and 26 November 2026 (the conversation for both programs): the lane, the picture window and lining up with Claude Opus; the decoding,
+keeping the picture in step and the camera's sound with Claude Fable. Asked for on 24 and 25 November: a video clip in the edit window, from
+the .mp4 H.264 files the videographer sends, "as light weight as possible ... not having to install extra codecs but just rely on what a PC
+may already have installed as default", and so that a Mac version can do the same later.
+- **Video in the edit window.** A video lane under the tuning line: small pictures of the clip along it, the camera's sound drawn faintly
+  under them, the clip's name, and a padlock. The edit window's new **Video** key adds a video the first time; after that it opens and
+  closes the picture (right-click: the lane's menu).
+  - **No codecs of fermata's own.** The video is decoded by Windows itself (Media Foundation, part of Windows 10 and 11): MP4 and MOV with
+    H.264 everywhere; H.265 when Microsoft's "HEVC Video Extensions" are installed; WMV, AVI, MPEG-4, MPEG-2. Nothing is added to fermata
+    and nothing needs installing. On the graphics card when the computer has one that can (far lighter on the processor - which is the
+    audio's), else by the processor. A Mac version would use the Mac's own in the same way: one small file of fermata changes.
+  - **Lining up, by itself, when a clip is added.** First the timecode: the timecode track in the file (most cameras that record timecode
+    write one), a Sony camera's XML file beside the clip, or LTC on one of the camera's sound channels - matched against the timecode of the
+    takes the edit is cut from (their LTC track). If there is no timecode that matches, by sound: the camera's sound is matched against the
+    edit's (the tracks marked Main for Time alignment, else the first six), to the millisecond. If neither can be used (no sound, or no match
+    sure enough), it is put at 0:00 - or, when several files are added together, straight after the one before (a camera's split files).
+    The box at the end says how each clip was placed. A clip lined up by sound has the hall's delay of where the camera stood (about 3 ms a
+    metre further from the stage than the mics): the box says so.
+  - **Locked; unlock it to move it.** A clip is locked when it is placed. Click the padlock to unlock it; then drag it along the lane - the
+    picture follows as you drag, so it can be set by eye (Ctrl + Z puts it back). Right-click a clip: lock / unlock, line it up again, a
+    frame earlier / later, start it at the playhead, type where it starts, show the file, find it again when it has moved, take it out.
+  - **The picture.** A window of its own showing the frame at the edit's playhead: while playing, and at once when the playhead is moved or
+    stepped. It opens over the edit the first time and then goes back where it was left - on any screen, so it can live on a television or
+    projector. Double-click it for full screen on that screen (Esc to leave). "Bring the picture here" in the lane's menu fetches it.
+  - **In step with what you hear.** While playing, the picture is drawn for the sound that is reaching the speakers at that moment, not the
+    sound fermata is working on: the delay of the edit's mixer (its plug-ins), the driver and the live rate converter are allowed for, and
+    so is a computer screen's own delay. A television or projector shows the picture later still: right-click the picture, **Picture
+    earlier or later**, and type how many milliseconds earlier it should be drawn (a setting of this computer).
+  - **The camera's sound** can be switched on (the lane's Sound key, or its menu) to hear it with the edit - for checking the sync by ear;
+    it can be switched on and off while playing. It comes out of the outputs the edit is heard on, beside the mix and as late as the mix
+    is; it is in no mixer, so it is never in a bounce, an export or a mix. Any sample rate (it is converted as it plays); a channel that
+    carries timecode is left out. It is kept as a WAV in the project's "Video Sound" folder (about 1 GB an hour for stereo).
+  - **If the picture looks wrong** (a graphics card's driver can do that): right-click it and untick "Decode on the graphics card". The
+    same menu says how the clip is being decoded. If the card's decoder stops in the middle, fermata carries on without it by itself.
+  - Saved in the edit; the small pictures are kept in the project's Analysis folder, so a clip is read once. A clip whose file has gone is
+    drawn red, with "Find the file..." in its menu. A file Windows cannot decode says why (which decoder is missing) in the box and in
+    the picture.
+- **Known, and not done.** A phone's upright clip may be shown on its side (the log says when a file is marked as turned). A clip moved
+  while the edit is playing: its picture follows at once, its sound from the next Play. On a computer too slow for a file the picture
+  falls behind by up to a second and jumps on (it never holds up the sound).
+- Checked here (Linux): the part of the video that is fermata's own on every system - the decoder's thread, the frames kept ready, the
+  picture never waiting, the small pictures, the sound written out - has a test of its own over a made-up decoder (`tools/video-check.sh`),
+  also under the thread and address checkers: no faults. The camera's sound through the audio engine, its rate converter, the timecode
+  readers and the matching by sound are in the core's tests. On the Linux build's screen, with a stand-in decoder that exists only in this
+  session: a 25-second H.264 MOV added to its edit (lined up by sound at 2.9998 s; it is 3.0), to another edit (no match: put at 0:00, as it
+  should be), the picture at the playhead and after a click elsewhere (the frame's own number against the time shown), full screen and back.
+- **Not checked here, and it matters:** the file that talks to Windows' decoder (`src/ui/VideoReaderWin.cpp`) could not be compiled where it
+  was written - there are no Windows headers there. The build tries it first and leaves it out if it does not compile (fermata is still
+  built, and the picture says "this build of fermata cannot read video"): then **video-reader-did-not-build.txt** lies beside Fermata.exe in
+  the build - please send it. If it compiles, what is still untried is everything that needs a real file on real Windows: that the picture
+  appears, the right way up, in step; the camera's sound read out of the file; full screen on Windows.
+
+## 3.67.0
+Built 25 November 2026 (the conversation for both programs), with Claude Fable. Asked for on 25 November: "we have fable usage. Can you please
+check and build everything/finish anything off that needed Fable to look at that we have left." This is that pass: the parts built on Opus
+since 3.55.0 that were set aside for Fable - the MIDI timecode's timing (3.56.0), the solo of an Int Bus (3.58.0), the recording feed behind
+WaveColour while recording (3.59.0), the tuning line's threads (3.63.0), where windows open (3.64.0) - and then the rest of what was built
+since 3.55.0. What was found is mended here; what was found right is said too.
+- **MIDI timecode coming in (the Hapi's LTC_in through rtpMIDI): the timing.**
+  - **A new setting: the MIDI timecode offset.** The LTC track's timecode is made from the MIDI timecode by when each message arrives, and
+    the messages arrive a little late (the Hapi's own work, the network, rtpMIDI - a few milliseconds, the same every time). The offset is
+    that lateness, added back. In the LTC IN menu: **"MIDI timecode offset: 0.0 ms (type it...)"** and **"Measure the offset against LTC on
+    an input"**. To measure: feed the same running timecode to the Hapi's LTC input and, as LTC, to any audio input; choose that input in
+    the menu; fermata listens for 8 seconds, says how far apart the two are and offers to set the offset so that they agree. It is a
+    setting of this computer (its network), not of a project, so it is measured once.
+  - **Placed by the driver's own latency.** The block of audio the timecode is matched to was taken to be one block old; it is as old as
+    the driver says its input latency is (which adds the driver's and the network's own buffers). The figure goes into the log when the
+    device starts ("the driver gives its latency as ...").
+  - **A timecode source that drifts is followed without a break.** The LTC made from MIDI timecode was set once and then left to run on
+    the audio's clock until it was a whole frame out, then set again (a break in the code). A camera's or a recorder's own clock drifts
+    against the audio for as long as a take lasts, and the first setting itself was one message's arrival, a millisecond or so either way.
+    It is now kept on the timecode by a trim of its speed (0.02 % at most - far inside what tells 24 from 23.976), so the code has no break
+    in it, as LTC on an audio input has none. It is set again only after a real jump (half a second at once, or 5 ms on the average of the
+    last half second).
+  - **No more lost blocks.** Seldom - by my reckoning once in some hours of running timecode, not something measured - the audio thread
+    could ask for the newest message at the very moment the MIDI thread was writing it, and took that for "no timecode": the LTC stopped
+    for that block - a gap on the LTC track, in a take. It now carries on from the message it read before.
+  - **24 is not taken for 23.976 (or 30 for 29.97) because one message came late.** That decision is made from how fast the frames really
+    come, after six seconds; one message a few milliseconds late just then could flip it for a moment, and each flip set the LTC again.
+    It now takes eight messages in a row, each clearly on the other side.
+  - **A port that goes away is opened again by itself when it is back** (its rtpMIDI session removed and made again). It used to stay
+    "open" and silent, and choosing it again in the menu did nothing. It is never closed while timecode is still arriving on it.
+- **MIDI timecode going out (the Hapi's LTC_out):** it now says where the LTC is at the moment it is heard (the driver's output latency
+  on), so it agrees with LTC on an output channel when both are on; the time each block is stamped with is steadied by the audio's own
+  clock (it wobbled by up to a millisecond or more with the driver's call); and the same clash of two threads that could lose a block
+  coming in could make the timecode going out start again with a locate - it now waits the one millisecond for the next look.
+- **The tuning line.** Four things, all in the background work:
+  - **A take's line could be cut short or empty, and stay so.** When a take stopped, fermata could start measuring its files in the moment
+    before they were finished on the disk, and that line could replace the one measured while it recorded - and be the one kept in the
+    project's Analysis folder. The files are now left alone until they are finished, and the line measured live always stands. (If a take
+    of yours shows a line that stops early: right-click the Tuning button > Measure every take again.)
+  - A take whose files could not all be opened (a drive away) was kept as "no steady pitch" for good. It is now shown as far as it goes and
+    measured again another day.
+  - While a take recorded, lines that were already stored could wait many seconds to appear (each take that could not be measured yet
+    held the queue for a second). They now come at once.
+  - Switching the line on, or opening the take window, in the middle of a take made fermata work through everything it had missed as
+    silence. It now starts from where the sound still is; the whole line is measured from the files when the take is finished.
+  - **In an edit window, the tuning lane no longer costs time at every tick of the playhead.** Each redraw of the lane - the playhead's
+    narrow one too, many times a second while the edit plays - looked up the take behind every piece of the edit and asked for every
+    take's line; for an edit imported from an AAF it first listed every take file in the project. On a long edit that is milliseconds
+    of work each time, for a strip a few pixels wide. It now looks up only the pieces being drawn. What is drawn is the same.
+- **Windows and boxes (3.64.0).** If you had not clicked in any fermata window yet (working by the keyboard since it started), or the
+  window you last clicked in had closed, a new box that opened on the other screen was left there: the safety net took the new box
+  itself for the window to open over. It now takes the main window. The "please wait" window sits over the window you clicked in, too.
+- **The solo of an Int Bus (3.58.0):** checked case by case - a soloed bus, a chain of two buses, a soloed track and its reverb bus, a
+  muted send, a VCA - and found right; nothing changed. Two new tests keep it so (a chain of buses; a soloed track's bus carrying no other
+  track).
+- **The recording feed behind WaveColour while recording (3.59.0):** read through for anything that could disturb a recording, and found
+  right; nothing changed in it. The waveform colours' background reader now also holds off until a stopped take's files are finished (as
+  the tuning line's does).
+- **Imports laid out like a take window (3.57.0):** a stereo file made from the RIGHT mic's file alone kept that file's name as if it were
+  the left side's, so a later import laid out like that window could read the right mic's name as the whole track's. It is kept as the
+  right side's now.
+- **Shared:** `src/core/Mtc.h`, `Ltc.h` / `Ltc.cpp`, `AudioEngine.h` / `AudioEngine.cpp`, and one line of `Project.cpp` - fermata:Live is
+  rebuilt as 0.10.14 and needs a test (it has no MIDI timecode of its own; its recorder is its own code and is not changed).
+- Checked here, on the Linux build: new core tests for the timing (a clock 0.01 % fast and a driver's call up to 1.5 ms late steadied to
+  under 0.2 ms; a source 0.005 % fast for two minutes followed to within 0.42 ms with no break - it fell 6 ms behind before; a first
+  setting 2 ms out gone after 40 s; a ten-frame jump followed within half a second; one message 50 ms late not taken for a jump; 30
+  frames a second with a late message every half second never taken for 29.97; the two threads hammered against each other - of 400,000
+  reads between 1,500 and 64,000 came at the wrong moment, none of them mixed up and none lost; the offset measured as 3.002 ms for
+  timecode that came 3 ms late) and for the solo; the tuning line's trial with new cases (the live line arriving during a measurement
+  of the files - the old code lost it there, shown by running the same case against 3.66.0; a file away; six takes waiting; joining a
+  take 20 s in); both programs built with no warnings; the six pre-delivery checks; and, because audio-thread code changed, the
+  engine's own tool checks - nothing inside the audio callback allocates, locks or waits (realtime check, 0 reports) and the thread
+  check (0 reports, the new two-thread test included). The address check passed on the stress test, and on the new timecode tests and
+  the tuning trial run on their own (0 reports); the whole file of core tests could NOT be built under it here - the compiler ran out
+  of this machine's memory on that one file - so that run was not made. **Not checked: any real MIDI port, rtpMIDI or the
+  Hapi** - there is none here, and MIDI timecode has still never run on the real thing. The measuring box was tried with made-up
+  timecode in a test, not on the screen with a port. Windows: GitHub builds it.
+- What this pass did not do: the window code of the take, edit, mixer, main and score windows built since 3.55.0 was searched for the
+  known kinds of mistake (a callback that outlives its window, the line that stopped the Windows build) and built without warnings, but
+  it was not read line by line as the core was. An offset for MIDI timecode going OUT was left out on purpose: see DEVELOPMENT-NOTES.
+
+## 3.66.0
+Built 24 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 24 November: "in the PDF viewer ... the PDF I have
+contains four movements in one single document but the four movements are split over 4 separate take and edit windows. Can we make a function
+to tell fermata which pages of the PDF that edit and take window is referring to".
+- **Each edit can have its own pages of the score.** The score window has a new **Pages** key (it says "All pages", or e.g. "Pages 5-8"):
+  click it to set this edit's first and last page. Or right-click any page: "This edit's pages begin at this page", "... end at this page",
+  "Which pages..." and "Show all the PDF's pages again".
+  - Only those pages are shown (Page Up / Page Down, Home and End stay within them), and Save the marked score saves only those pages.
+  - This edit's bars are counted from the first bar of its first page, so the takes' brackets land in this movement and not in the first
+    one, and the "bars in the piece" given to its take window is this movement's (it stops at the edit's last page).
+  - **"Bar 1 is the first bar on the first of these pages"** (ticked) gives that bar the number 1, as "This bar's number is..." does, so
+    the movement's bars are numbered from 1. Untick it when the movement starts part-way down a page, then right-click its first bar: "This
+    edit's music begins at this bar" (as before) - and "This bar's number is..." if it is not counted as 1.
+  - **The first time a PDF that another edit already has is opened in an edit's score window, fermata asks for this edit's pages** and
+    suggests the pages after the other edit's (pages 4-6 taken: it offers 7 to the end).
+  - The bars are still found once for the whole PDF and shared by every edit that has it. Choosing another PDF for an edit, or taking the
+    score off, sets its pages back to all of them.
+- **Shared:** `EditDef::scoreFirstPage` / `scoreLastPage` (`src/core/Edit.h`), saved in the edit's file only when set, a view like where
+  the score window was looking (not undone) - `src/core/Project.cpp`. fermata:Live is rebuilt as 0.10.12 (nothing of its own changed).
+- Checked here, on the Linux build (trial only), with a 12-page PDF of four pieces given to two edits: the first edit's score window asking
+  for its pages (another edit had the PDF); pages 4-6 - only they shown, Page Down / End stopping at page 6 and Page Up / Home at 4, the first
+  bar of page 4 made bar 1 (it was counted 39), the take window given 38 bars instead of 152; the second edit asking with 7-12 suggested;
+  the pages kept when the project was saved and opened again; a take with bars 2-5 bracketed on page 4 (not page 1); the marked PDF saved
+  with pages 4-6 only (3 pages); the right-click page items. Run again for the shared change: the compatibility check, the core tests (with
+  new checks: the pages saved and read back, kept when the same PDF is chosen again, cleared by another), both programs' window code (no
+  warnings) and the Windows-only code - all passed. Not checked: Windows (its PDF reader is Windows' own; GitHub builds it).
+- A crash found in the trial and mended before delivery: the page line was read before the pages were laid out (the window closed fermata as
+  it opened a score). It never reached a build you had.
+
+## 3.65.0
+Built 24 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 24 November, with a screenshot of a take window: "I
+want to know how long the selected take is, as well as the length of time between the 1 and 2 markers. The text that starts: 'EDIT 002 -
+Cathedral 01 - W...' is cut short, but it seems nothing is in the way ... Can we either just use up all the available space there OR make it so
+that hovering over that text brings up a secondary box that writes out the full text there and also shows the length of the take selected?"
+Both are done.
+- **The marks line under the readouts uses all the room there is.** It stopped at the right edge of the time readout whenever the buttons
+  beside the readout took two lines, even though the space to the right of it was empty (the buttons' lines were counted 4 pixels deeper
+  than the buttons). It now runs to the window's right edge whenever no button is beside it. In a window so narrow that the buttons take three
+  lines, it still stops at the readout's edge.
+- **It also says how long the take is, and the time from Mark 1 to Mark 2 in minutes and seconds:** "EDIT 002 - Cathedral 01 - West Door
+  (03:52.416 long):  Mark 1 03:19.204   Mark 2 03:56.324   (1 to 2: 00:37.120)". Before, the 1-to-2 time was in seconds at the very end
+  ("(37.12 s)"), the part that was cut off. With no marks: "Playhead: 003 - ... (02:10.500 long)  01:02.250".
+- **Hovering over the line opens a box with it all written out:** the take's full name, its length, Mark 1 and Mark 2, Mark 1 to Mark 2, and
+  the length of each other selected take (Ctrl + click adds takes to the selection).
+- Checked here, on the Linux build (trial only): a 1900 px wide take window with the buttons on two lines beside the readout - the line written
+  out in full past the readout's edge; the 1440 px window with three lines of buttons - stopped at the readout, as before; the hover box with
+  the marks' take and a second selected take. Not checked: the Windows build (GitHub builds it).
+
+## 3.64.0
+Built 24 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 24 November, after a Make a stereo track box opened
+on a second screen that nothing showed (the PC's HDMI output goes to a fibre distribution box, so Windows always thinks there are two screens) and
+fermata seemed stuck: "WITH THE EXCEPTION of the 'Take Display' screen, we absolutely should make it so that all the windows open over the window
+you clicked in"; and, for moving a track's clips onto another track, "the option to 'remove the current track from take window' and 'Delete track
+from the project' ... It should remember the previously used option (there would also be a 'keep audio track' option too)".
+- **Every window and box opens over the window you clicked in.** Boxes (questions, messages, settings), dialogs (the fix tools, imports,
+  exports), the program's windows (take, edit, mixer, mastering ...), Audio settings and plug-in windows. Why the stereo box went to the other
+  screen: a box was centred on the middle of the take window's timeline, which is much wider than the window (it scrolls inside it), so the middle
+  could be far to the right - on the other screen. And a window with nothing to go by opened in the middle of Windows' main screen, whichever
+  screen fermata was on.
+  - A window that remembers where it was (a mixer, a take window ...) goes back there only when that place is on the same screen as the window
+    you clicked in; otherwise it opens over that window, at its remembered size. (So a window you keep on the other screen comes back to the
+    screen you are working on each time it opens.)
+  - Anything else that still opens on another screen is moved over the window you clicked in at once (and fermata-log.txt says so).
+  - The Take Display screens are left alone: they belong on the other screens. Windows' own Open / Save boxes are placed by Windows.
+- **Moving a track's clips asks what then happens to that track.** Right-click a track name > "Move its clips onto ..." (or "onto another
+  track", or "Move the clips of all ... tracks named like this"): the box that asks also has **Keep the track**, **Remove it from this take
+  window** and **Delete it from the project** - the one you chose last time already chosen, so Enter does the same again.
+  - Delete only deletes a track with no audio left anywhere in the project. If it still has some (in another take window, or an edit not made
+    from these takes), it is removed from this take window instead, and the status line says so.
+  - Ctrl + Z puts the clips back (with Remove, the track's row comes back too) - but not after Delete: deleting a track cannot be undone, so
+    its clips stay where they went. The box and the status line say so.
+  - Dragging clips onto another track does not ask (it moves only the clips you drag).
+- Checked here, on the Linux build (trial only), with two screens side by side made for the test: the stereo box from a long take window opens
+  over the take window (with JUCE as fermata used it, the same box lands on the right-hand screen - shown by a small test program); a take window
+  remembered on the right-hand screen opens over the main window at its remembered size; a box made to open on the other screen is moved over
+  its window at once, and one on the right screen is left alone; the move box with its three choices, the last answer already chosen the next
+  time; Move + Delete (the track gone, the status line saying Ctrl + Z cannot bring it back); Move + Remove, then Ctrl + Z (the clip and the row
+  back). Not checked: a real second screen or the fibre box on Windows, and the Windows build (GitHub builds it).
+
+## 3.63.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus - to be gone over with Claude Fable later ("Build it all now with
+Opus, and then we will do a pass with Fable later to stabilise it all"). Asked for on 23 November: a tuning line ("a tool that is used both
+during the take window use (to show quickly after a take how the pitch of the take is and where it goes up or down) ... process while the take
+is being recorded so the user can see it live and then it gets stored for viewing after and during editing"; "the option to show/hide the
+tuning line ... a fixed pitch called 'Absolute' (i.e. A=440 or any other Hz for A) or ... 'Relative' mode, where the tuning is relative to the
+starting pitch"); and two Import AAF fixes after an imported edit showed one nearly empty row instead of its twenty tracks.
+- **The tuning line.** A new **Tuning** button in the take and edit windows (beside WaveColour: a little line rising and falling). Lit, a lane
+  under the take banners shows the ensemble's tuning across each take: a reading every 2 seconds (each from 4 seconds of music), green on pitch,
+  red going sharp, blue going flat, +-25 cents across the lane. It is measured the way the ReHarmoniser's Ensemble ReCentre measures the choir's
+  own A: the steady, held pitches of the four loudest channels. Each take shows where it ends (Relative) or where it starts and ends (Absolute)
+  at its left; hover over the line for the value at that moment, both ways. The lane's name box (or a right-click on the button) has the
+  settings:
+  - **Relative** (the default): cents from where each take starts - in an edit window, from where the edit starts, so joining a take that has
+    gone flat to one that has not shows as a step. (An edit imported from an AAF finds each piece's take by the file it plays.)
+  - **Absolute**: cents from A = 440 Hz, or the A you set ("Set A for Absolute...": 442, 415, ...).
+  - **Measure from**: the loudest channels at each moment (the default), or the tracks you tick (the main pair, say: a spot mic would show
+    that one player's tuning).
+  - Show / hide; **Measure every take again**.
+  The mode, A and tracks are kept with the project; shown / hidden is remembered on this computer.
+- **Live while recording.** With the tuning line shown when Record is pressed, the take is measured as it comes in and the line grows along it
+  (a running "now -6 c" at its left); when the take is finished its line is kept, without reading the files again. Takes recorded without it,
+  imported takes, and takes measured from other tracks are measured from their files in the background (never while a take records: the
+  lane says "measuring..." until then). Each take's line is kept in the project's Analysis folder, so it is measured once.
+- It needs held, pitched notes - choir, strings, wind, organ. Fast passages, percussion, piano and silence leave gaps. A reading is good to about
+  2 to 3 cents; a drift of more than a quarter-tone still reads as one line.
+- **Import AAF: one Pyramix track, one row.** Each Pyramix track's clips go onto the fermata track that most of its clips' files are on. A clip
+  whose file is a Pyramix render with a name of its own (a pitch correction or a CEDAR ReTouch pass) goes onto that row too, as long as it has
+  the same number of channels - before, it went onto a track of its own (the odd "Ice Shining 018 20 {...}" row). The summary says how many.
+- **Every track an edit plays has a row.** Import AAF gives every track the edit's pieces play a row; and when a project opens, an edit whose list
+  of rows leaves out a track it plays (an AAF imported before this build could) gets that track back as a row, at the bottom. Its audio played
+  all along; now it shows.
+- Checked here: a test program for the measuring (a slow drift read to within 1.6 cents; the live path and the file path giving the same
+  line; A = 442; an 80-cent drift staying one line; silence, white noise and a rumbling room giving no readings; a live reader that falls
+  behind marking its line for measuring again; the store writing each take's line once and then nothing more). On the Linux build (trial
+  only), a made-up project with a drifting take, a sharp one and a Pyramix-style render, and an AAF of an edit of them: the lane in the take
+  window (Relative and Absolute at A = 442 - the sharp take read -9 to -22 c, as it was made), the hover value, the settings menu and the
+  Set A box; the lane in the edit window both ways, on the pieces imported from the AAF too; the AAF import putting the render's piece on its
+  track's row (the summary said so); and an edit saved with a row missing getting it back when the project opened. Not checked: a real
+  recording (there is no audio device here - the live path ran only in the test program, on made-up feeds), and the Windows build (GitHub
+  builds it).
+
+## 3.62.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 23 November: the name of each clip's file on the
+clip, "in very small writing ... starting from the top left corner. Just so I can identify which physical file each audio clip refers to";
+and an "import source tracks to project folders" button for audio a project uses from outside its own folder.
+- **Each clip shows its file's name.** In the edit window (every piece and overdub, on every track) and the take window (every take, on every
+  track), the name of the audio file that clip plays is written small on a dark strip at its top-left corner. When a clip starts left of
+  the window the name stays at the window's left edge, so it can still be read; on a narrow clip it is cut short ("..."), and it is left out
+  where the row is too low to hold it. In the take window it keeps clear of the DUD / Bar words along the bottom.
+- **Project > Import source tracks to project folders...** Copies every audio file the project plays from OUTSIDE its own folder into it,
+  and then plays the copies: files imported with "Use the audio files where they are", an AAF import's audio found in another folder, files
+  found again on another drive. First a box lists them (how many, how big, the first ten and where each is used) and asks "Copy them in" /
+  Cancel. Each file is copied, read back and checked against the original before the project uses it: a take's files go into its take
+  window's folder in Recorded Media, files only an edit plays into Recorded Media/From elsewhere; a name already there gets " (2)". The
+  project is saved before and after. **Your original files are not changed or deleted** - delete them yourself once you are happy. Cancel
+  (or closing the window) while it copies deletes the copies made so far and changes nothing. Files that cannot be found are listed and
+  left as they are; parts waiting for corrected audio (Export for Processing) are left alone. Like Find missing audio files, Ctrl+Z does
+  not undo it (the save before is the project's .bak). The import and Import AAF boxes now mention it where they say files are not copied.
+- **Shared:** `src/core/AudioGather.h` is new (fermata only: fermata:Live does not include it and is unchanged at 0.10.11).
+- Checked here: the core tests (all pass; new: what is planned - two files of one name, a file only an edit plays, a file recorded here
+  left alone, a missing one listed -, a cancel part way leaving nothing behind, the copies byte for byte with the originals' dates, the
+  project pointed at them - the takes and the edit's pieces -, saved and read back, a second look finding nothing, a plan not used on
+  another project). On the Linux build (trial only), a project with one take imported "where it is" and one recorded into it, and an edit
+  of both: the file names on every clip in the edit and take windows (a piece starting off screen keeps its name at the left edge); then
+  Import source tracks to project folders: the box listed the two outside files, Copy them in copied them into Recorded Media/Sonata, the
+  saved take and edit files then named the copies, the originals were untouched, and a second try said nothing needs copying.
+
+## 3.61.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 23 November: a way to weight WaveColour so that a
+quieter knock on a stand is drawn black too, "in the same way that the waveform button can have a menu about how heavy the waveform display
+compression is"; the same box at the end of every export; and three changes to the listening copies.
+- **How readily a knock is drawn black.** Right-click the rainbow WaveColour button (take window, edit window): Normal (as before), Light,
+  Medium or Strong. Black has always meant a block (about a tenth of a second) whose sound is more than half below 100 Hz. A knock under the
+  music is less than half, so it kept the music's colour. With a weighting, a block is also black when its sound below 100 Hz is a smaller
+  share (Light 30 %, Medium 18 %, Strong 8 %) AND it came suddenly (at least 2.5 times the block before). A sustained deep bass note (organ
+  pedals, double basses) does not come suddenly, so it keeps its colour, though at Strong one that starts suddenly can turn its first moment
+  black. A knock is now measured the same wherever it falls in its tenth of a second: before, one landing near the edge between two blocks
+  was measured at a tenth of its size or less, so the same knock was caught or missed by chance. Near-silence is left alone. Choose the
+  lightest weighting that catches your knocks. The change is drawn at once (nothing is worked out
+  again), in every window, while recording too. Choosing a weighting switches WaveColour on, and black dots on the button show a weighting
+  above Normal (one, two or three). Remembered on this computer.
+- To make that possible each block's colour now keeps how much of it is below 100 Hz (one byte, added to the end of the saved colour files in
+  the Waveforms folder). **A take's colours saved by an earlier version are worked out once more** the first time it is shown: on an existing
+  project the colours come back over a few moments, as when it was first opened.
+- **The same box at the end of every export.** Bounce Out, the Virtual Master (with its stems), the DDP, the listening copies, the Atmos
+  files, Export AAF and Export for video edit: once the bar reaches 100 %, a box says what was exported, what each file is called (the
+  first 15, then how many more) and where it is, with Show the files and OK. Before, some said so in a box and some only on their status
+  line. When the box is closed, the bar empties and reads **Export complete** until the next export starts. (The renders the Mastering
+  window makes by itself for its player are not exports and say nothing.)
+- **Listening copies (the feedback page).**
+  - **Instructions:** the long explanations ("What was said about each version...", how comments are saved and sent back) have gone from
+    the page into an **Instructions** box. It opens by itself the first time the page is opened (in that browser), and the Instructions
+    button at the top brings it back.
+  - **A name before commenting:** a listener has to type their name (top right) before they can add a comment or a reply. Without it,
+    the name box is marked red and the page says why. The Add button is dimmed, with "Type your name at the top right to add comments"
+    beside it.
+  - **The editor's name:** the Listening copy tab has a **Your name** box (the same name your notes in the edit window are written with,
+    kept on this computer). Your replies are then shown as "David Jones (Piece Editor)" instead of "Editor": in the conversation, and on
+    the line above the picture ("Edit 1: David Jones (Piece Editor)", the column of line names widening to fit). Replies written with no
+    name take it too.
+- **Shared:** `knockweight` and each block's share below 100 Hz (`WaveColorData::low`, `BlockAnalyser::colour`'s `lowShare`, the end of a
+  `.fwcol` file) in `src/ui/WaveColor.h`; `AudioEngine::LiveFeed::low` (`src/core/AudioEngine.h`); `RainbowButton::onMenu` and its dots
+  (`src/ui/Uikit.h`); the listening copy page (`src/core/ReviewPageTemplate.inc`, `ReviewPage.h` / `.cpp`: `Spec::editor`) and
+  `MasterJobSpec::editorName` (`src/core/MasterExport.h` / `.cpp`). fermata:Live 0.10.11 uses the colours too. See `COMPATIBILITY.md`.
+- Checked here: the core tests (all pass). The knock weighting's own test: a knock under a chord at 16 places across a block - at 0.10 caught
+  by Strong only, at 0.18 by Medium and Strong, at 0.28 by Light too, never by Normal, never more than two blocks; an organ pedal fading in
+  never black at Normal, Light or Medium (one block at most at Strong); the colour file saved with the shares, read back, an old one worked
+  out again. The 3.59.0 test of the colours while recording: still exactly the file's own, shares too. On the Linux build (trial only), a
+  take with knocks of 0.10 / 0.18 / 0.28 / 0.45 under a chord at 4 / 8 / 12 / 16 s and an organ pedal on another track: Normal blackened
+  the 16 s knock only, Light 12 and 16 s, Medium 8, 12 and 16 s, Strong all four; the organ pedal kept its colour at every weighting; the
+  menu ticked the one in use and the button showed its dots. Bounce Out: the box (Bounce complete, the file's name, the folder, the
+  loudest peak), then OK left the bar empty reading Export complete. The listening copy in a browser: the Instructions box opened the
+  first time and not on a reload, the button brought it back; Add refused without a name (the name box marked red, the reason given) and
+  opened once one was typed; the editor's replies and the line above the picture read "David Jones (Piece Editor)". Not tried on screen:
+  the other exports' boxes (the same code as Bounce Out's) and the Listening copy tab's Your name box.
+
+## 3.60.1
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 23 November, after seeing 3.60.0's stereo link.
+- **ST L / ST R in the middle of the display.** On a stereo-linked input strip the tag now sits centred in the black display, between your
+  name for the input and the driver's name, and your name has the display's whole width again (in 3.60.0 the tag was at the right-hand end
+  of the name line).
+- Checked here: on the Linux build (pretend preamps, trial only), inputs 1 and 3 linked: ST L and ST R centred between "name" and
+  "01-110 Hz" / "03-330 Hz". No change to the shared code; fermata:Live is unchanged (0.10.10).
+
+## 3.60.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 23 November: three things for the edit window's
+automation, and three for the meter bridge and the main window's input strips.
+- **Each lane's value at the playhead.** The label at the bottom of each automation lane's name ("Fader v", "Pan v" ...) also shows the lane's
+  value where the playhead is, in gold at its right-hand end ("-3.0 dB", "L30", a plug-in's own words). It follows the playhead while the edit
+  plays and stays at the cursor when it is stopped. A lane with no points shows where its control stands in the mixer, which is what it plays.
+- **Snap for automation.** Each lane has a magnet button beside its padlock. It is on unless you switch it off. With snap on, a click anywhere
+  in the lane puts the new point on the line, at the level already there at that moment, however high or low the click was. Between two
+  points it goes on the slope between them, so nothing changes until you move it. Keep the mouse button held and drag (or click the point
+  again and drag) to move it up or down. It moves by as much as the mouse does, from where it is, and catches the levels of the lane's other
+  points on the way (and its own starting level), shown by a dashed line across the lane. Alt + drag: ten times finer, nothing caught. Click
+  the magnet to switch snap off for that lane: a point then goes where you click, as before. The setting is saved with the project, and
+  Ctrl + Z undoes it.
+- **Every point's value beside it.** Each automation point shows its value in a small box beside it (above and to its right; under the line
+  near the top of the lane; on its left at the right-hand edge). Where two boxes would overlap, or a box would cover another point, those
+  boxes are left out, and only those. Zoom in and they come back. Rows too short to hold them show none.
+- **Meter bridge: "Used I/O only".** A tick box beside Reset peaks. Ticked, the bridge shows only the inputs a track records from (a strip
+  in the mixer) and the outputs something is routed to: an Ext Bus of any mixer, a talkback pair, the click, the pitch pipe and LTC out. It
+  follows the routing by itself as it changes. Each meter keeps its real number, and the captions say how many of how many are shown.
+  Unticked: every input and output of the driver. Remembered.
+- **Input strips with no preamp controls.** The meter runs the length of the strip, from under the name display down to the TALK key, with
+  more marks on its scale (0, -3, -6, -9, -12, -20, -30, -40, -50). Before, it was a short meter under an empty space. The GAIN caption
+  over nothing is gone. Strips with preamp controls are as they were (the knob and keys fill them).
+- **Stereo-linked preamps.** Right-click an input strip in the main window and choose "Make left channel of stereo input", then click the
+  input that becomes the right channel. The right one takes the left one's preamp settings at once, and from then on a preamp control
+  changed on either (gain, 48V, pad, low cut, Mic / Line, phase ...) is changed on both. That includes changes from the Stream Deck and the
+  control surface. Only the preamp controls are linked: tracks, monitoring and everything else treat the two inputs as before. The strips
+  show ST L / ST R, and right-click either to unlink them. Esc, a right-click or a click on the left strip again cancels the pick. Saved with
+  the project.
+- **GitHub:** each build's downloads are now kept for 3 days (GitHub's default is 90), so they no longer fill a free account's 500 MB of
+  artifact storage. When that storage was full, the build still ran but its downloads could not be stored ("Artifact storage quota has
+  been hit").
+- **Shared:** `AutoLane::snap` (`src/core/Automation.h`); stereo-linked preamps (`Project::preampLinks`, `preampPartner`, `isPreampLeft`,
+  `linkPreamps`, `unlinkPreamps`; `setPreamp` sets both inputs of a pair) and the project file's `"snap"` / `"preampLinks"` keys
+  (`src/core/Project.h`, `.cpp`); `desk::DeskScale::fine` (`src/ui/DeskLook.h`). See `COMPATIBILITY.md`.
+- Checked here: the core tests (all pass; new: snap on by default, saved only when off, kept by a reload, its own undo step, and points put
+  on the line - before the first point, on a slope, after the last - changing nothing the lane plays; stereo-linked preamps - the right
+  takes the left's settings and the hardware is told, either one sets both, a pair saved and read back, a new pair replacing the old,
+  unlinking). On the Linux build, with a pretend audio device and pretend preamps on inputs 1 - 8 (trial only): the lane values at the
+  cursor (at 10 s: -5.6 dB on a slope, L43, -6.0, -10.0 dB); a click high above a lane put the point at -3.0, on the line; a new pan point
+  dragged down was caught on another point's centre value, with the dashed line; the boxes beside the points, those too close together
+  left out and shown again after zooming in; the magnet lit on every lane but the one saved with snap off; inputs 9 - 16 (no preamps)
+  with meters the length of the strip; inputs 1 and 3 linked through the right-click and the pick (3 took 11.0 dB, 48V and PAD; gain and
+  low cut changed on 3 were sent to both), ST L / ST R, unlinked again; the meter bridge with Used I/O only ticked showing inputs 1 - 4 of
+  16 and outputs 1 - 2. Not tried: Windows, the real preamps and the routing changing while the bridge is open.
+
+## 3.59.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Asked for on 23 November: the coloured waveforms (WaveColour)
+while a take is being recorded - they only came once the take was finished.
+- **WaveColour while recording.** With WaveColour on, the waveforms in the take window are coloured as they record, a moment behind the
+  sound (the colours are worked out a block of 4096 samples at a time - under a tenth of a second at 48 kHz); the newest sliver stays in
+  the plain recording colour until it is done. They are worked out from what is being recorded, in the background at a low priority, the
+  same way the finished files are coloured, so a take looks the same while it records and afterwards. When the take's files are finished
+  it keeps those colours at once (before, a finished take was worked out again from its files, which took a while).
+- Switch WaveColour on before you press Record: a take started with it off is coloured once it is finished, as before. A take whose files
+  lost sound to an overrun, or one the colouring fell more than about 1.5 s behind on (a computer far too busy), is shown as far as it
+  could be coloured, and coloured from its files once the recording has stopped.
+- The live waveform keeps in time with the file after a block far bigger than the audio device said it would send (it used to lose that
+  time, so the rest of the take was drawn a little early until Stop).
+- **Shared:** the engine hands each recorded track's sound to the colouring (`AudioEngine::LiveFeed`, `setLiveFeeds`, `getLiveFeed`,
+  `liveFeeds`) - only when asked, so fermata:Live's recordings are untouched; `WaveColorCache::put` takes colours worked out elsewhere for a
+  file (`src/ui/WaveColor.h`). See `COMPATIBILITY.md`.
+- Checked here: the core tests (all pass; new: the feed's ring - stereo and mono, silence, a reader that fell behind - and a take recorded in
+  session mode whose feed holds exactly its file's samples, the pre-roll included). A test program records two takes without a device:
+  while recording, 82 of 82 blocks were coloured as they came in; the colours handed to the finished files were the very colours worked out
+  from the files themselves; a take watched only 4 s in was not handed over; with WaveColour off nothing is fed. On the Linux build, with a
+  pretend audio device built in for the trial only: 7 tracks recorded with WaveColour on were coloured while recording (110 Hz red to
+  770 Hz green, the clicks of input 1 marked), and a second after Stop the finished take had the same colours, saved in the Waveforms folder.
+  Not tried: Windows itself and a real interface.
+
+## 3.58.0
+Built 23 November 2026 (the conversation for both programs), with Claude Opus. Eight things asked for on 22 November: soloing an Int Bus
+properly, Enter in the take window, a moving progress bar while denoising, coloured waveforms in the take window, the mixer's Shift + Alt
+link for outputs, moving buses and VCAs among the strips, and the strips' layout.
+- **Solo an Int Bus: you hear only what goes into it.** Soloing a bus used to leave every track that feeds it fully open, so their own
+  outputs (to Main, say) went on playing beside the bus. Now a track that feeds a soloed bus plays only along the paths that lead into it:
+  its fader output and its other sends are silent, and its send (or output) to the soloed bus stays live. What the soloed bus goes on to
+  (its own output, its sends) is heard as before. A track soloed itself still plays through everything it goes to, as before. The same
+  when the bus is soloed by a VCA that controls it.
+- **Take window: Enter opens ReTouch, DeClick & Denoise** for the part between marks 1 and 2 (or the take selected whole), as in the edit
+  window. It did nothing in the take window. (Added to the hot keys list.)
+- **Denoise (and every other job in ReTouch / Noise mode) no longer looks hung.** The progress bar shows real progress as it comes; when a
+  long step gives none for a second (a long box being denoised, the picture being made again), the bar runs its moving stripes and counts
+  the seconds ("Working... 12 s") until real progress comes again.
+- **Coloured waveforms (WaveColour) in the take window.** I could not make them fail to show here: on the Linux build the take window
+  colours its takes. What I did find is that the colours came one file at a time, oldest first - a take window of an orchestral session
+  asks for hundreds of files, so the takes on the screen could wait many minutes. Now several files are coloured at once (up to four,
+  leaving two cores free), the ones drawn last (on the screen) first, at a low priority, and none while recording. If they still do not show
+  for you, tell me what you see (the button lit but plain waveforms? colours in the edit window?).
+- **Mixer: Shift + Alt now links the output too.** With strips selected (click the name plates, Shift + click for a run) and Shift + Alt
+  held, changing one strip's output - the OUT button, or the place it goes to (hold the keys as you open the list; you may let go before
+  choosing) - changes every selected strip. Also linked now: LC on / off, polarity, the low cut's panel (opened with the keys held: its title
+  says "+ 5 linked"), a send to another track (+), and the colour (the coloured bar clicked with the keys held, or "Colour of the 6 selected
+  strips..." in a selected strip's name-plate menu). Faders, sends, pans, M / S and plug-ins were linked already.
+- **Move Int Buses, VCAs and Ext Buses sideways among the strips.** Drag a bus or VCA strip by its coloured bar (or its name plate) left or
+  right: a bright line shows where it will go, the view scrolls at its edges, and it stays there - next to the 8 strings that feed it, say.
+  A click without moving still picks the colour. Right-click its name plate for **Move next to the strips that feed it** (a VCA: the
+  strips it controls) and **Move back to its usual place**. The main output's Ext Bus stays where it is. Each mixer keeps its own order,
+  saved with the project; a moved strip follows the track it sits after when tracks are reordered, and keeps its spot when that track is
+  deleted or joined into a stereo track.
+- **The mixer strips' layout:**
+  - **M and S are under the fader** (they were above it), then the post-fader slot (when it is on), then OUT.
+  - **A stereo track's two pans are side by side on one line**, like a mono track's one pan (each half as wide; their read-outs above them,
+    click one to type a position). The pan section is one row on every strip now.
+  - **The fader and its meters run nearly the whole height of their well**: the travel goes from just under the peak read-out to just over
+    the fader's reading (the cap tucks under them at the very ends), so the empty bands above +12 and below -inf are gone.
+  - **Reset peaks** is lower down in the METERS strip, just above Phase scope (it was at the top).
+- **Shared:** the engine's solo (`AudioEngine`); `MixerState::stripPlaces` and the new `src/core/StripOrder.h` (the strips' order; the
+  project file gained `"stripPlaces"` on a mixer); `Project::forgetStrips`; `StereoJoin` keeps a moved strip next to the stereo track; the
+  progress bar of the ReTouch jobs (`src/ui/SpectralWindow.h`); the waveform colouring's workers (`src/ui/WaveColor.h`). See
+  `COMPATIBILITY.md`.
+- Checked here: the core tests (all pass; new: the bus solo - heard only through the bus, its other ways out silent, a soloed track as
+  before - and the strips' order: a drag, back again, a track moved, hidden or deleted, a bus removed, saved and read back). On the Linux
+  build with a made-up 11-track session: the new strip layout; the Strings bus dragged between Cb and Fl, the VCA moved next to its strips
+  from the plate menu, both still there after closing and opening again; six strips selected, Shift + Alt held as strip 2's output list
+  opened, the keys let go, Reverb chosen: all six went to Reverb; Shift + Alt + double-click on a selected strip kept the selection; Enter
+  in the take window opened ReTouch, whose bar ran its stripes ("Working... 9 s") while it scanned; WaveColour coloured the take window.
+  Not tried: Windows itself, a real orchestral session's colouring time, and the Alt key's behaviour on Windows.
+
+## 3.57.0
+Built 22 November 2026 (the conversation for both programs), with Claude Opus. Importing a piece onto the tracks of a piece already set up:
+the same tracks, your names and your stereo tracks, with no new tracks - and the same for a piece that is already imported on tracks of its
+own.
+- **Import: one "Tracks:" choice instead of two tick boxes.** *By name* (as before without a tick), *One set of tracks* (the old tick box),
+  *The project's tracks in order* (the old "Use the existing audio tracks") and, new, **Lay it out like a take window**. Fermata remembers
+  the choice (the old tick boxes' settings are carried over).
+- **Lay it out like a take window.** Choose the window whose layout to copy (Fermata offers the take window you last imported into). Each
+  mic's file goes on the track the same mic went on in that window, whatever you have renamed the track to, and a left and a right file go
+  into the stereo track you made from that pair (one stereo file is written per take). No new tracks are made, and the mixer keeps one set
+  of strips.
+  - **How Fermata knows which mic is which:** every imported take remembers the name its file had when it came in, including the two files
+    behind a stereo track made with *Make a stereo track*. Those names are read again exactly as an import reads names, and matched to the
+    new files' names - the same mic name; a stereo track's name with L / R after it; the same name without the take numbers at its end; or
+    the end of the name ("Gloria SPOT4" and "SPOT4").
+  - **The list** shows every mic of the import and where it goes, with a few words on how that was found. Anything Fermata could not match
+    for sure is in orange and goes on a track of its own - pick its track in the list. A pick is remembered on that track, so the next piece
+    finds it without asking. A mic can also be left out.
+  - **Red rows**: two files of one take would go on the same track (or on a stereo track and one of its sides). The import waits until one
+    of them is changed.
+  - **A take with only one side of a stereo pair** (one mic's file missing): the stereo file is written with that side silent, and the
+    window says so.
+  - A mic that window never had goes on a track of its own; a mic missing from this piece just leaves its track empty in this window.
+- **Move this window's takes onto the tracks of another take window** (the take window's Import button, and the right-click menu of a
+  track's name). For a piece already imported onto tracks of its own: the same matching and the same list, then every track's clips go onto
+  the matching track of the other window, and a left and a right mono track are joined into that window's stereo track (a new stereo file
+  per take; the mono files stay on the disk). The takes stay where they are in time, and the pieces of edits made from them go along (the
+  frozen versions of edits stay as they are, as with moving clips). Ctrl + Z puts the takes back. Afterwards Fermata offers to delete the
+  tracks that are left empty.
+  - Not done (and said why): a take that already has audio on the track it would go on; a pair whose takes are out being processed; a pair
+    in an edit that has automation on one of the two mono tracks (move the takes before automating, or delete that automation first).
+- **Fixed: the import window's list of left / right pairs, the "Mic 1 + Mic 2" box and the "one take window per piece" box were never
+  shown.** They were never added to the window, so they worked unseen with their defaults (every L / R pair joined into a stereo track,
+  each piece in its own take window) and could not be changed. They are there now, above "Recorded with" (not with "Lay it out like a take
+  window", where that window's stereo tracks decide the pairs).
+- **Fixed: a Decca tree's L and R files no longer land on the same track as its centre file.** With "Tree-L", "Tree-C" and "Tree-R" (the
+  -C file is the track "Tree"), the joined left / right pair was named "Tree" as well, so a take had two files on one track. A pair whose
+  name a file of its own already has is now called "Tree L-R" (the tick list shows that name).
+- **Shared:** the project file keeps, on a track, the mics remembered for it (`mics`, `micsL`, `micsR`, written only when there are some)
+  and the take window last imported into (`lastImportWindow`); the import can write a stereo file from one side, and names a joined pair
+  "... L-R" when a file of its own has its name (both in `ImportPlan`); new
+  `src/core/TrackLayout.h`; `src/core/StereoJoin.h` can join two mono tracks of one take window into a stereo track that is there already
+  (see `COMPATIBILITY.md`).
+- Checked here in the core tests (the matching, the plan, the one-sided stereo file, the Decca tree's names, the join into an existing
+  stereo track with an edit made from the takes, Ctrl + Z, saving), and both windows tried on the Linux build with a made-up orchestral
+  session (piece 1 renamed and an Omni pair made stereo; piece 2 imported laid out like it; piece 3, imported the old way, moved onto the
+  same tracks and its 9 empty tracks deleted). Not tried: Windows itself, and your real file names - if a mic is matched wrongly, the list
+  lets you put it right; send me a few of the file names and the matching can learn them.
+
+## 3.56.0
+Built 20 November 2026 (the conversation for both programs), with Claude Opus. Timecode as MIDI: the Hapi's LTC_in and LTC_out, reached
+through rtpMIDI, as well as LTC on an audio channel.
+- **LTC IN can now come from a MIDI port.** Click the LTC IN lamp: under "Or as MIDI timecode (MTC), on a MIDI port" are the MIDI ports
+  on this PC - choose the rtpMIDI session that is connected to the Hapi's `LTC_in` (for example "Hapi LTC I/O"). fermata makes LTC from
+  the MIDI timecode and records it on the LTC track with every take, exactly as LTC from an audio input is recorded, so the takes'
+  timecode, the AAF and the video export work as before. The lamp goes green when timecode is arriving; its tooltip names the port and
+  the frame rate.
+- **LTC OUT can also be sent as MIDI timecode.** Click the LTC OUT lamp: "MIDI timecode (MTC) port" chooses the port (the session
+  connected to the Hapi's `LTC_out`, which plays it out of the Hapi as LTC). It can go to a port and an audio output at once, or to the
+  port alone. Frame rate, start time and Restart now work as before.
+- **How exact it is.** MIDI timecode arrives in small messages a quarter of a frame apart, with the network's wobble on them. fermata
+  averages that out and only moves the LTC it makes when it is more than a frame out, so it can sit a millisecond or so away from where
+  LTC on an audio input would have been. For sample-exact timecode, an audio input is still the better route.
+- **Frame rates.** MIDI timecode has codes for 24, 25, 29.97 drop-frame and 30 only. 23.976 and 29.97 non-drop are sent with the codes of
+  24 and 30; coming in, fermata tells them apart by how fast the frames arrive (after about 6 seconds of running timecode).
+- **A port that is not there** (rtpMIDI started after fermata, the Hapi switched off) is tried again every few seconds; the lamp's
+  tooltip says so meanwhile. After changing the rtpMIDI setup, restart fermata so it sees the ports (Merging's own advice).
+- **Shared:** new `src/core/Mtc.h`; the shared engine has an input of its own for the LTC made from MIDI timecode (input 256, so a
+  driver with all 256 inputs would lose its last one to it) and sends MIDI timecode; `src/core/Ltc.h/.cpp` gained small helpers; the
+  project file gained `ltcInPort` and `ltcOutPort` (see `COMPATIBILITY.md`).
+- Not tried here: there is no MIDI or Hapi in the test computer. The reading, the 29.97 / 30 telling apart, a locate and the LTC made from
+  MIDI timecode were checked in the core tests with timecode fed in by hand, including network wobble.
+
+## 3.55.0
+Built 12 November 2026 (the conversation for both programs), with Claude Fable. The score: scans, the printed bar numbers read, the
+brackets on clear paper and moved by hand, the marked score saved as a PDF. Tried on three real scores the user sent for the purpose
+(kept out of the repository): a choir score from a notation program, a 52-page orchestral score from another, and a scanned score.
+- **Scanned scores work.** A scanned page is first turned upright (by its barlines and stems) and each of its staves is laid level
+  (a book's page bends on the glass), the paper's own grey is allowed for (a shadow no longer counts as ink), and then the bars are
+  found as on any page. fermata's log says which pages it took for scans. On the scanned score sent, every bar of every line was
+  found. A photograph taken square-on of a flat page should do as well; a close-up at an angle, or a curling page, will still miss
+  things - the Bars view and the right-click corrections are there for those.
+- **The bar numbers printed in the score are read.** fermata looks above the start of each bar for a small number standing alone,
+  reads its digits, and believes it only when it makes sense with another number near it (two numbers eight bars apart that differ
+  by eight are bar numbers; a tempo's 88, a tuplet's 3 and a page number never are). The count then follows the print:
+  - a **new movement** that starts again at 1 is found by itself (its first line prints no number: fermata counts back from the next
+    line's number), and so is a **pick-up bar** (it becomes bar 0);
+  - in the **Bars** view a **green** number was read from the print, a **blue** one is counted on from there, and an **orange one
+    with a !** is where the print and the count disagreed - look just before it for a barline too many or too few;
+  - your own "This bar's number is..." always wins, and "Use the bar numbers printed in the score" on a bar's right-click switches
+    the reading off for a score where it does harm.
+  On the orchestral score sent, 54 of its 55 printed numbers were read and all four movements numbered themselves; on the scan, 10
+  of 11. The take window is told the piece's length from these numbers (the first movement's, unless "this edit's music begins at
+  this bar" says another).
+- **A "4 over 4" is no longer taken for a barline** (the two 4s' uprights, one above the other, are a stroke the whole height of
+  the staff - found on the first real score tried; it made every number after bar 1 one too high).
+- **The brackets keep off the music.** fermata now knows what is on the paper above each system, and puts a bracket where it covers
+  no staff, note, stem, beam or slur - and off the words where it can, climbing a little to find clear paper. Where the page is
+  crowded it covers words rather than music, and then you can move it:
+- **Drag a bracket to move it** (anywhere; a click on a number still plays the take). **Right-click a bracket** for "This bracket
+  bigger / smaller" and "Put this bracket back where fermata had it". The **a** and **A** keys at the top make all the brackets
+  smaller or bigger. All of it is kept with the score's bars.
+- **Save the marked score as a new PDF** (the PDF key's menu). Each page is a picture of the score at 300 dots to the inch with the
+  brackets and numbers drawn sharp on top, exactly where the window shows them. The score's own PDF is not touched. (The music in
+  the new PDF is a picture: it prints the same, but its text cannot be searched. About a quarter of a megabyte a page.)
+- The bars of a score opened in 3.54.0 are found again the first time it is opened in this build (the finder changed): a barline
+  taken off or a number given by hand in 3.54.0 has to be given again - though the reading of the printed numbers should now do
+  most of that.
+- Not in this build: photographs as files (a scan or photograph has to be inside a PDF, as agreed); keeping the original PDF's own
+  sharp music under the marks; reading anything but the bar numbers.
+
+## 3.54.0
+Built 11 November 2026 (the conversation for both programs), with Claude Fable. The takes marked on the score; the Edit window's
+version keys: look and listen.
+- **The score shows where every take started and stopped** (asked for on 11 November 2026, with a photograph of the user's own pen
+  marks: "annotate the score ... the score will have markings on that show the bar range that each take covered").
+  - **fermata finds the bars.** The first time a PDF is opened in the score window, fermata looks at every page (in the background, the
+    pages you are looking at first), finds the staves, which staves belong together as a system, and the barlines, and counts the bars
+    through the whole score. That is kept in a small file beside the PDF, so the next time the bars are there at once. It is made for a
+    score exported from a notation program; a scanned or photographed score is not level enough for it.
+  - **The brackets.** Above the music, at the barline: a bracket with its bar going off to the **right** where takes **started**, one
+    with its bar going off to the **left** where takes **stopped**, each with the takes' numbers - in a red pen colour, the numbers in
+    order (lowest first) on both. There is **one** start bracket and **one** end bracket at a barline, however many takes began or
+    stopped there. They come from the bars typed for each take: "Bar 12 - 29" starts at the barline before bar 12 and stops at the
+    barline after bar 29 (the beginning of bar 30). A new take's numbers appear as soon as it has stopped and has its bars.
+    A **Dud** take's number is grey. Many takes at one barline wrap onto more rows; brackets that would write over each other step up.
+  - **A bar that was not typed comes from the sound**, when take matching is on for the take window: the take is laid over a take whose
+    bars were typed and its first and last bar read off. Those numbers carry a **?**, and they join a bracket that is within a bar of
+    them instead of making one of their own. Right-click such a number, "Keep these bars for the take", to make them the take's own.
+  - **Click a take's number** to hear that take: from its start at a start bracket, its last seconds at an end bracket.
+    **Right-click** it to set the take's bars (the take window and the edit's pieces follow).
+  - **The Takes key** (top of the score window) shows and hides the brackets. **The Bars key** shows the bars fermata found, each in
+    a box with its number - to check them. The printed bar numbers are **not read**: the bars are counted from 1, so where the score's
+    own numbering differs, **right-click a bar** and give it its number ("This bar's number is...": the bars after it count on from
+    it - a pick-up bar, a second movement that starts again at 1, a bar carried over a line end, which is given the same number
+    twice). The same menu takes off a barline that is not one, adds one that was missed, says "this edit's music begins at this bar"
+    (when one PDF holds several movements with the same bar numbers), and finds the bars of the whole score again.
+  - **Takes brought in from another program are placed the same way** (asked for on 11 November 2026: "50 takes of a piece ... this
+    system could then analyse the audio files and then cross reference with the users bar numbering and dud markings once they have
+    added them"). Switch take matching on for their take window (or right-click the **Takes** key, "Listen to the takes of ..."),
+    type the bars of one take that has the whole piece - or of a few that cover it between them - and every other take is laid over
+    those and put on the score from its sound, with a ?. Each take whose bars you type afterwards is used as well. The Takes key's
+    right-click says how many takes are placed, and "Write the bars found from the sound onto their takes" makes them the takes' own
+    bars in one go (only bars that are empty are filled), so the take window, the bar strip and the take chart have them too.
+  - **The take window is told how many bars the piece has.** When the score's bars have been found, their count goes to the take
+    window as its "bars in the piece" (the bar strip and the take chart run to there) - if the window had no number. A number you type
+    in the take window is yours and is never replaced; if you leave fermata's number alone and later put the score's count right, the
+    take window follows.
+  - Not in this build: printing or saving the marked score as a PDF; dragging a bracket; reading the printed numbers.
+- **The Edit 1 / Edit 2 / Edit 3 keys have two halves** (asked for on 11 November 2026: "can we make it a bit simpler").
+  - **Edit N** shows and plays that version in the window, through the mixer as it is now.
+  - **+ Mixer** shows it and gives the mixer that version's settings too - the mixer as it was when the version was frozen.
+  - Each half is lit for what is in use: the pieces on show, and whose mixer. The newest key is the edit you are working on: its
+    **Edit N** brings you back to it, its **+ Mixer** brings your own mixer back as well.
+  - A frozen version is **look and listen only**. While one is on show the window says so, the keys that change an edit are dim, a
+    click along the timeline moves the playhead and nothing else, and **Esc** takes you back. **Your working edit is never touched** -
+    nothing is replaced, so there is nothing to undo.
+  - If the edit is playing when you click a key, it carries on from the same music in the other version: a straight comparison.
+  - Your own mixer is kept safe while an older one is in use, in the program and in a file: if fermata stops meanwhile, it is put back
+    when the project opens. Changes made in the mixer while an older version's settings are in it are not kept.
+  - The other things a key's menu had are on a **right-click**: the changes lane, "Make the working edit as Edit N was..." (the old
+    "Put back everything", which does replace your work, with Ctrl+Z), "Make the working mixer as Edit N's was...", Remove, Freeze.
+- **Every version's comments lane is always there**, whichever version is on show, and the **Feedback key** at the top of the window
+  shows or hides them all together with this edit's own flags. (Each version's lane used to be switched on its own, from its key's
+  menu.) While a frozen version is on show the working edit's own comments have a lane too. Every flag stands where its music is in
+  what the window is showing.
+
+## 3.53.0
+Built 11 November 2026 (the conversation for both programs), with Claude Fable. Recording reliability - Windows kept awake, dropouts and
+device stops marked on the take, a take's markers kept safe while it records; the plug-in window's Bypass, Copy and Paste keys;
+plug-ins told the name of their channel; the false crash report when closing after a score was open.
+- **Shared: Windows stays awake while a take records.** An ASIO driver does not keep Windows awake by itself, so with a power plan that
+  allows sleep a long take that nobody touched the mouse during could end with the computer asleep. From Record to Stop fermata now asks
+  Windows not to sleep and not to switch the screen off (the log says when it asks and when it lets go).
+- **Shared: a dropout is marked where it happened.** fermata counted late blocks and the driver's own dropout reports, but nothing said
+  WHERE in the take. Now each one puts a marker on the take at that moment - **Dropout? (late block)** when fermata's audio thread took
+  longer over a block than the block lasts, **Dropout? (driver)** when the driver itself reported one - and a line in the Recording
+  monitor with the time. The device lamp turns amber ("2 DROPOUTS?") and "Recording stopped" says how many. The question mark is
+  honest: these are the moments a dropout is likely, to go and listen to. At most 40 marks a take.
+- **Shared: a device that stops and starts again in a take no longer leaves a hidden join.** The time it was away is now written into
+  every track as **silence**, so the take is as long as the time that really passed and what follows is still where it belongs against
+  a clock, timecode or a second recorder; a marker - **Device stopped: 2.3 s of silence** - shows the place. It is measured with the
+  computer's clock (right to a few milliseconds). Only up to a length that can be written at once without holding up the sound that
+  follows (about 6 minutes for 8 tracks at 48 kHz, 35 seconds for 40 tracks at 96 kHz): a longer stop is left out as before and the
+  marker says **... missing here**. A stopped device is not counted as a disk overrun.
+- **Shared: what you write on a take while it records is kept safe.** The project is not saved during a take (the disk is the
+  recording's), so if the program stopped before Stop the sound was kept but the markers made during the take, its bars, its name, its
+  note and Dud were lost. They are now written to a small file every three seconds (only when something changed), and given back when
+  the project is opened and the take is found cut off. The dropout and device marks above are markers, so they are kept this way too.
+- **The plug-in window has Bypass, Copy and Paste keys** (asked for on 11 November 2026), on the top row beside the pin.
+  - **Bypass** is the slot's own bypass, the same switch as in the mixer's slot menu: amber while the plug-in is bypassed, and it
+    follows when you switch it in the mixer.
+  - **Copy** keeps the plug-in's settings; **Paste** gives them to the same plug-in on any other channel, in any mixer. Paste is only
+    live in a window of the same plug-in (an EQ's settings mean nothing to a reverb), and its tip says what is copied.
+  - The slot's menu in the mixer has **Copy settings** and **Paste settings** too, and on an **empty** slot **Paste (plug-in) with the
+    copied settings**, which inserts the plug-in already set.
+  - The top row now also says where the plug-in sits: "Pro-Q 4   |   Piano - The Egg Man EDIT".
+- **Plug-ins are told the name of their channel** (asked for on 11 November 2026): "channel - mixer", as in "Piano - The Egg Man EDIT",
+  and the channel's colour. A plug-in that lists its instances across the project (FabFilter Pro-Q's instance list) shows them by that
+  name instead of 1, 2, 3. It follows when a channel or a mixer is renamed (within a second).
+- **Shared: fixed - your replies were left out of a listening copy after an extra freeze had been taken away** (found on 11 November
+  2026 from four of the user's edits). A reply remembers which version was being made when it was written, and a copy leaves out what
+  was written for a LATER version than the copy is of. Replies written in Edit 3 kept that "3" when the extra freeze was removed and the
+  edit was in Edit 2 again - so every copy of Edit 2 left them out. The number now follows when a freeze is undone, a project that has
+  the wrong numbers is put right when it opens (the log says so), and the copy no longer trusts a number the edit does not have.
+- **Shared: in the listening copy a comment ticked done is as clear as any other.** Its flag above the picture was drawn faint; with a
+  listener who gave no name it was a faint "?" that was easy to miss. A done comment now has a tick on a full-strength flag, and a
+  comment with no name says "Note".
+- **Fixed: a crash report was written when fermata closed after a score had been open** (found from the report of 10 November 2026).
+  Nothing had crashed: fermata had finished closing, and Windows' own PDF reader failed in its tidying-up as Windows unloaded it. Now,
+  when a score was shown in that run, fermata ends itself the moment its own closing is complete; and anything Windows reports after
+  that point is written as one line in the log, not as a crash.
+- For developers: `FERMATA_TEST_PLUGIN=1` offers two plug-ins built into fermata ("fermata (test)" in the slots' menus; `TestPlugin.h`),
+  so the slot, the plug-in window's keys, copy and paste and the channel name can be tried on a machine with no plug-ins.
+
+## 3.52.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. The comments workflow as the user set it out: the next
+edit starts when the comments on this one come in; the listening copy shows each round's comments with the editor's replies under them.
+A listening copy of any version; a frozen version can be removed; the noise picture's stutter.
+- **Importing comments starts the next edit** (the workflow asked for on 10 November 2026: "it's on the import that it creates the new
+  edit"). The comments file says which version it is about, and fermata does what follows from that:
+  - comments on **the version you are working on** (say Edit 1): fermata asks **"Start Edit 2 and show them above it?"**. *Start Edit 2*
+    keeps Edit 1 exactly as it is (frozen, with its mixer), starts Edit 2 the same, and puts the comments in the Edit 1 lane above the
+    timeline, where you click each one to read it and to write your reply while you make the changes. *Keep on Edit 1* puts them on the
+    version you are in, as before. Cancel imports nothing;
+  - comments on **a version that is already frozen** - a second listener's file about Edit 1, when Edit 2 has been started - go straight
+    to that version's lane, with the others. No question.
+  A file that does not say which version (a review website's list, an old copy) is taken as about the version you are working on.
+- **Comments are only ever added.** The first file of an import used to REPLACE the listeners' comments the version already had, so a
+  second listener's file threw the first listener's away. Now every file adds to what is there; a comment that is already there (the
+  same file imported twice, or sent again with a change) is updated, not doubled.
+- **An export freezes nothing.** The "Freeze this version now?" offer in the Export complete box is gone ("let's just make it so that
+  you don't even get the option to freeze an edit when you export it"). The Freeze key in the Edit window is still there for a version
+  you want to keep without waiting for comments.
+- **Shared: the listening copy shows each round on two lines** (the same request). Above the picture of the sound, for each version:
+  **Edit 1 comments** - what the listeners said, each where that music is in THIS recording, not at its old time - and under it
+  **Edit 1 editor** - your replies, in gold, each at the comment it answers. The last line, **Edit 2: yours**, is where the listener's
+  new comments go. At the side, "The conversation so far" has a **tab for each version**: click its name to open or close it (the tick
+  boxes above the picture do the same, and the browser remembers). The round this version answers and this version's own notes start
+  **open; older rounds start closed**. So a copy of Edit 3 opens with Edit 2's comments and your replies to them, and Edit 1's a click
+  away. (3.51.0 showed your replies in a lane of their own called "Replies on this version", away from the comments they answer.)
+- **Shared: a listening copy of any version** (asked for on 10 November 2026: "how do I make sure that the edit version I am exporting
+  is Edit 3?"). On the Listening copy tab every piece has a key - **Edit 3** - that says which version its copy is made of. It shows the
+  newest unless you choose an older, frozen one from its menu. An older version is rendered as it was frozen: its own pieces, fades,
+  levels and automation, through its mixer as it was then (settings and plug-ins), with the conversation as it stood for that version.
+  Nothing in the project is changed by it. The file's name and the page say which Edit it is. With "all pieces through one mixer"
+  chosen an older version goes through that mixer as it is now, and the Export complete box says so.
+- **Remove any frozen version** (asked for on 10 November 2026: "How can I delete an edit?"). Right-click a frozen version's key -
+  **Remove this frozen version...** used to be offered only for the newest. Now any one can go: the later versions are renumbered, its
+  comments (and your replies) move to the version before it, placed by their music, and the listening-copy choices are reset. The
+  version's pieces are not put back anywhere: the edit you are working in is untouched.
+- **Fixed: comments doubled after a freeze.** fermata keeps a safety copy of imported comments in the project's folder, and on opening
+  the project it gave that copy back to an edit whose comments had moved to a frozen version - so Edit 1's comments were on Edit 1 and
+  again on Edit 3, and in the listening copy twice. The copy now follows a freeze, and a project that already has the doubles is put
+  right when it is opened (the log says how many were taken off; your replies stay).
+- **Write Reply: Enter adds it.** In the reply box (and the box for a note of your own) **Enter** is Add and **Shift + Enter** starts a
+  new line.
+- **Shared: the noise picture no longer stutters behind the other windows' drawing** (reported on 10 November 2026 with a log: the
+  picture's playhead jerked while the sound was fine; the computer was at 5 to 15%). All of fermata's windows are drawn by one thread,
+  and during play the Edit window and the take windows behind were redrawing themselves ten or more times a second, 150 to 470 ms at a
+  time on that project. Four changes:
+  - while Noise mode, ReTouch or another process window is in use and the music plays, **the Edit window and the take windows hold
+    their picture** (a kept image, shown in a fraction of a millisecond) and draw themselves again when the play stops or you go back
+    to them;
+  - the noise picture **redraws only the strip the playhead is in**, at the screen's own rate, instead of the whole picture 30 times a
+    second;
+  - after a fix the Edit window draws once, and the waveform pictures refresh once a second, while a process window is in use;
+  - the log names the noise picture when it is the one that takes long, and after each play writes how many screen refreshes came late.
+- For developers: `FERMATA_TEST_HOLD=1` holds the pictures whenever a process window is in use (no sound card needed to try it).
+
+## 3.51.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. Replies to the listeners' comments, which go out in the
+next listening copy with the whole conversation; an edit's score (a PDF) in a window of its own; any number of pinned windows, plug-ins'
+included; an old volume change drawn as the whole section it covers.
+- **Shared: Write Reply** (asked for on 10 November 2026: "it sort of allows a conversation across versions"). Click a comment's flag -
+  on the timeline, or in an earlier version's lane above it - and the box that opens has **Write Reply...**. What you write is kept
+  under that comment, signed with your name (asked for the first time, then remembered for every project), with a **gold ring** round
+  it. **Change...** on a reply of yours alters it; Delete takes it away. The Feedback key's menu has **Write a note of your own at the
+  playhead...** for something nobody asked about. Importing a newer comments file for the same version no longer touches what you wrote.
+- **Shared: every listening copy carries the conversation.** Above the picture of the sound the page has a lane for each version, and
+  tick boxes to show or hide each one (the browser remembers them):
+  - **Edit 1, Edit 2 ...**: what the listeners said about that version, each comment placed where that music is in THIS recording (a
+    comment whose music is no longer in the edit is marked "not in this version"), and what you wrote while that version was being made;
+  - **Replies on this version (Edit N)**: what you wrote while making the version they are listening to - each reply says whom it
+    answers, on which version, and quotes the comment, so it reads on its own with the older lanes hidden. A reply is therefore kept
+    under its comment in fermata, and shown to the listener in the lane of the version it is about.
+  The side of the page lists the same as "The conversation so far". **Everyone has a colour of their own** (by their name, the same in
+  fermata and on the page - the flags on the Edit window's timeline are in those colours too; they were all teal), and the editor's
+  replies have the gold ring. A comment ticked "done" in fermata says "done". The listener's own new comments are in a strip called
+  Yours, in their colour; **Reply** on anything in the conversation writes an answer at that moment, which comes back in the notes file
+  saying what it answers. A first listening copy, with no comments yet, looks exactly as it did.
+- **The score: a PDF for each edit** (asked for on 10 November 2026). The Edit window has a **PDF** key. The first click asks for the
+  file and **copies it into a new "PDFs" folder in the project's folder**, so it is moved, copied and archived with the project. After
+  that the key opens and closes the score, in a window of its own that can be pinned, that remembers its place, its page and its size
+  of page, and in which Space still plays and stops the edit. Page Up / Page Down, Home / End, + and - (or Ctrl and the wheel), 0 or
+  "Fit width"; the page can be dragged about with the mouse. Right-click the key (or "PDF..." in the window) for another PDF, the
+  folder, the computer's own PDF program, or to take the score off the edit. Choosing or changing a score is not an undo step.
+  **The pages are drawn by Windows' own PDF reader** (part of Windows 10 and 11; nothing is installed). That part **could not be compiled
+  or run where this was made**: the first build on GitHub is its first compile. It is built on its own and only if it builds - if it
+  does not, fermata is still built, the score window says that this copy has no PDF reader and offers the computer's own PDF program,
+  and the build's log says why under "PDF pages" (please send me that if it happens).
+- **Shared: any number of windows can be pinned** (asked for on 10 November 2026: "so I can see two, three or more at once"). Pinning
+  one window no longer unpins another. **A plug-in's window has a pin too**: a thin bar of fermata's own above the plug-in, with the
+  plug-in's name and the pin at its right end. Pinned windows stay in front of fermata's other windows (press Play in the Edit window
+  and they stay where they are); another program still covers them, as before.
+- **An old volume change is drawn as the whole section it covers** (asked for on 10 November 2026, from a picture: "that whole section
+  on the orange track should be encircled"). A change made before 3.50.0 was drawn piece by piece: a box to the end of the piece it
+  began in, nothing round the pieces that carried it on, and a separate mark where a later change brought the level back. It is now one
+  box, round the tracks it raises, from where the raise begins to the end of the glide that takes it back - the same reading the box
+  makes when you click its triangle. Nothing in the edit is changed by this: it plays exactly as before, and the level lines still show
+  what plays. (Open it and press Done to make it a volume area for good, as in 3.50.0.)
+- A click on the empty part of the line with the "subheading (optional)" box no longer puts the keyboard into that box - only a click
+  in the box does. A click on the empty part now takes the keyboard out of it.
+- "Change the volume change" is **"Change the volume adjustment"**, and one that is there already is called an adjustment in its box
+  and in the piece's menu ("Change this volume adjustment...", "Remove this adjustment").
+- The Listening copy tab says which version each copy will be of. It is always the piece as its Edit window has it now - its newest
+  version - and the name ("The Lion - Edit 3") is in the file's name, at the top of the page and in the notes that come back.
+- **Not in this build**: choosing an older, frozen version for a listening copy (asked for on 10 November 2026). A frozen version has
+  to be made through the mixer settings and automation it was frozen with, which the export does not do yet; it is the first thing for
+  the next build. There is no switch yet to leave the conversation out of a listening copy.
+
+Checked here: the shared core's tests (all pass, with new ones for the replies, which lane of the listening copy each note goes to, the
+colours, the score's folder, and the saving and undo of all of it); the compatibility check, the Windows-code check and fermata:Live's
+recorder tests (all pass); the changed windows' code compiled with every warning on (none). Both programs were built for Linux and
+fermata was run on a virtual screen: a reply written from a comment's flag, saved, and found in a listening copy that fermata then
+made, opened in a browser (the lanes, the tick boxes and that they are remembered, Reply, a new comment, the notes file that comes
+back, a phone's width, light and dark); the score window with a stand-in for Windows' PDF reader (choosing the file, the copy in the
+PDFs folder, the pages, bigger and smaller, the place remembered when the project is opened again); the score and a mixer both pinned
+and both staying in front of the Edit window; an old volume change drawn across its join; the subheading box. **Not checked**:
+anything on Windows; the PDF reader itself (see above); a plug-in's window with its new bar and pin (there are no plug-ins on this
+machine); anything by ear. The address, thread and realtime checks and the long sandbox run were not run for this build.
+
+## 3.50.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. A volume change is now an area of the edit, with one box
+that says what it does and changes all of it; the Fermata style UI is in Inter throughout; the mixer's send dials fill with green.
+- **Shared: a volume change is an area of the edit** (decided on 10 November 2026, after looking at the file of the edit that was asked
+  about). An area is so many dB for each track it is on, from a start to an end, with a fade in and a fade out. It belongs to the edit,
+  not to a piece:
+  - **it crosses joins by itself** - no copy of it has to be carried into the next piece;
+  - **it is added on top of each piece's own level** (the Trim window's level, with its "normalise" glide): neither overwrites the other.
+    Until now every level was written into a piece as an absolute figure for every track, so a raise, the Trim window's level and the
+    normalise glide overwrote one another - in the edit that was asked about, a +4 dB raise on one track was being melted away by the
+    next piece's normalise glide, and the "fade back" had been stored as a level for all eleven tracks;
+  - **it stays with the music**: put a piece in, take one out, slide, shuffle or re-order pieces, and each end of the area stays over
+    the music it was over (as the markers do). An area whose music is deleted goes with it. Undo and redo bring it back as it was.
+  What plays is the piece's level times the areas over it - when playing, bouncing, mastering, exporting for video, and in the pictures
+  of the noise window. The LTC track is never touched.
+- **One box for it** (it replaces the little mixer of "from here to next edit" and the box of "between the 1/2 marks"). It says in words
+  what the change does - which tracks, how many dB, from when to when, over how many pieces, with what fades - and everything can be
+  changed there: a fader for each track (0 = that track is left alone), **From**, **To**, **Fade in** and **Fade out** (type a time such
+  as 1:33.27; the fades in seconds, any length - they were limited to 1 second). Play plays it from 2 seconds before to 2 seconds after.
+  **Done** (on the left) keeps it as one undo step, **Cancel** leaves no trace, **Remove this change** takes it away.
+- **One click on a teal triangle opens that box.** A triangle stands where an area starts and where its fade out begins; the box is
+  drawn round the tracks it is on, its fades shaded, and each track's level line (3.49.0) shows the area and the piece's own level
+  together, with the figures.
+- **"Change volume from here to next edit..."** makes an area from where you clicked to the end of that piece - and its end can now be
+  changed in the box, so it can run on over as many joins as wanted, with a fade out. **"Change volume between the 1/2 marks..."** makes
+  one between the marks, on the marked tracks. A piece of the overdub layer keeps its own little mixer (an area is of the timeline: it
+  would change what lies under the overdub too), and "between fades (this take only)" is still the piece's own level.
+- **The volume changes made before this build stay as they are and sound as they did.** When one is opened (click its triangle) it is
+  shown as the area it amounts to, and Done keeps it as an area. A change on its own is read with what was meant: where the next pieces
+  start at the same raise (a loose copy the program made when a piece was cut or replaced) the area runs on through them, and where a
+  later change brought the level back, that change's glide is the area's fade out. For the edit that was asked about that gives: Spot2
+  +4.0 dB, from 1:33.27 to 2:10.63, fade in 1 s, fade out 1 s, over three pieces. **Keeping it changes what plays in two places, both on
+  purpose**: the raise now holds until its fade out (it had been sinking since 2:07.5 under the normalise glide), and the third piece's
+  tracks now reach 0 dB at its end (they had been left at +0.6 dB).
+- **Not in this build**: the versions' changes lane does not yet list a volume area that was added or changed since a frozen version;
+  an area's ends are changed in the box, not by dragging them; an older fermata opening a project from this one plays it without the
+  areas and drops them when it saves (the project file gained a key, "volumeAreas", written only when there is an area).
+- **Shared: the Fermata style UI is in Inter throughout** (decided on 10 November 2026, from the typeface boards). Its ordinary weight
+  is Inter Medium, a step heavier than the Regular it was (bundled: `assets/Inter-Medium.otf`); bold text is Semibold, as before. The
+  displays - the project's name, the rate, the disk, the drivers' names, the dB read-outs on the desk - are in Inter too, with figures
+  that are all one width so a running number does not shiver; they were in the system's console typeface. The Manuscript UI is as it
+  was (its serif, and the console typeface in its displays). Lists that line up in columns (the recording monitor, the logs) keep the
+  console typeface in both.
+- **Shared: the mixer's send dials** (`src/ui/MixerLook.h`). The band round a send dial fills with **green** as the send is turned up.
+  It was drawn in the colour of the channel the send goes to: a send to a dark bus drew a dark band on the dial's dark ring, which could
+  not be seen - the band seemed never to fill. A send that is **muted** (its own MUTE) has its whole ring **pulsing red**; it went grey.
+  (A send silenced by its channel's MUTE keeps the red outline round its read-out.)
+- The Click window's Tap key says what it does: from the third tap the tempo follows the taps - the average of the last eight, to the
+  nearest half a beat a minute; a pause of more than 2.5 seconds starts a new count. (It said "four taps or more".)
+
+Checked here: the shared core's tests (all pass, with new ones for the areas - playing, saving, undo, staying with the music - and for
+turning old changes into areas, on a copy of the edit that was asked about); the compatibility check, the Windows-code check, both
+programs' window code and fermata:Live's recorder tests. Seen running (both programs built for Linux, a four-track test edit with that
+edit's pattern of old changes): an old change opened as an area and kept; its end and fade out typed; a new area from the right-click
+menu, lengthened over a join; a piece deleted under two areas and the undo; the type in the Fermata style UI in fermata and
+fermata:Live; a send dial's green band and a muted send's red pulse. Not seen: the areas being heard (no audio device here - the
+tests check the gain the player works out, sample by sample); anything on Windows.
+
+## 3.49.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. What an edit's volume changes do is drawn; the tab keys of
+the noise and ReTouch windows open their tab first. Nothing changes how an edit sounds.
+- **Edit window: the level every track plays at is drawn** (asked for: "it is unclear what I have done"). In every piece that has a level
+  of its own - from a volume change, from the level the Trim window gave the piece, from "normalise volume over next take", or carried
+  into a piece when it was split or replaced - a thin teal line runs through each track's row: the middle of the row is 0 dB, higher is
+  louder (12 dB reaches the row's edge). Where the level settles on a new value the figure is written beside the line: "+4.0 dB", "0 dB".
+  A level that is **carried over a join** is one unbroken line with no new figure; one that is not carried gets its new figure at the
+  join. A level that every track of the piece has alike (the Trim window's) is written once, on the top row, as "+2.0 dB, all tracks".
+  Until now a piece that started at a level showed only a small dash under its banner - not which tracks, not how much - so a level
+  carried over an edit could not be seen, and a box round every track did not say what each track did there.
+- **One click on a volume change's teal triangle opens it** (it took a double-click). The box's edges still open it with a double-click.
+- **Shared: the ReTouch window's tab keys** (`src/ui/SpectralWindow.h` - fermata:Live's Fixer opens the same window, so it needs a rebuild
+  and a test). R, G, D, N and H did their work the moment they were pressed, whichever tab was open: a key pressed to look at the Gain
+  tab changed the gain. Now a key pressed from another tab only opens its tab; pressed with its tab already open it does the tab's work
+  (R ReTouch, G Gain, D De-click, N Denoise, H looks for the hums). C opens Consonants, as before. L (room tone) and P (paste a
+  consonant) are as they were.
+- **The noise window's tab keys**: the same (it is fermata's own window).
+
+Seen running here (the Linux build, the Manuscript UI): a four-track test edit given the same pattern of levels as the edit that was
+asked about - the lines, the figures at and after the join, "all tracks" - and one click on a triangle opening its change. Not seen here:
+the two windows' keys (they are compiled, for both programs, but were not opened), and anything on Windows.
+
+## 3.48.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. Six things asked for that day, all in the Edit window (two
+of them in the take window as well). fermata's own code only: nothing shared changed, fermata:Live is as it was.
+- **Edit window: one line where there were two.** The Edit tabs, the subheading box, Freeze and Changes had a line of their own under the
+  line of text ("9 Takes, 04:53 - click a join ..."). They are now on that line: the keys first (they stay where they are whatever the
+  text says), then the text, then "Leave space before the first edit" at the right. The timeline gets the freed line. When the window is
+  too narrow for all of it the text is cut short with dots (the hint goes first, the takes and the length stay); only when not even that
+  fits - a very narrow window, or many frozen versions - does the text go back to a line of its own.
+- **Fixed: the first track's name flickered between bold and ordinary while the edit played** (Edit window; the same fault was there for
+  the take window's first track). The name's size was set but not its weight, so it took the weight of whatever had been drawn just before
+  it - and that differs from one redraw to the next while the playhead moves. Every other row always followed the bold M / S keys of the
+  row above. All the names are now bold by name, as all but the first always were.
+- **A lane's first automation point goes where the control stands.** Click anywhere in a lane that has no points - high or low - and the
+  point is put at the level the mixer has: a bus at -6 dB gets its first point at -6 dB, a pan at L100 at L100, a bypass that is on at On.
+  (It went under the mouse, so the control jumped to wherever the click happened to be, and its real level had to be looked up in the
+  mixer and typed in.) Its height stays put for as long as that click is held - a hand that moves a little cannot nudge it - and dragged
+  sideways it still moves in time. After that it is a point like any other. Every later point goes under the mouse, as before.
+- **The dashed line of a lane with no points lies where the control stands** (it lay at 0 dB, or the centre, whatever the mixer said), and
+  follows the mixer: move the fader and the line moves. It is where the first point will land.
+- **Double-click an automation point to type its value.** A fader, gain or send: the level in dB ("-4.5", "3", or "off" for silence). A
+  pan: "L30", "C", "R100". A plug-in's control: as the plug-in shows it ("-3.0 dB", "350 Hz" - the plug-in reads the text; one that reads
+  no text takes a number from 0 to 1). A switch or a selector - a bypass - takes no number: its positions are offered in a menu, by the
+  plug-in's own names for them (On / Off), the present one ticked. Set is on the left, Cancel on the right; Enter sets, Esc cancels. A
+  double-click on an empty part of a lane adds a point and opens the box for it.
+- **The up / down arrows size the rows round the track you clicked** (Edit window and take window). Click a track - its name, or anywhere
+  along it - and Down makes the rows taller with that track kept in the middle of the window; Up the same, smaller. (The window kept its
+  place in pixels, so taller rows showed the tracks nearer the top and the one being looked at was gone.) With no track clicked, or after
+  scrolling away from the clicked one, the track in the middle of the window stays in the middle.
+
+Seen running here (the Linux build, on a test project, in the Manuscript UI): the one line at several window widths, the first point in a
+lane after its fader was pulled to -11.3 dB and to -17.9 dB, the dashed line following the fader, the typed value, and the rows sizing
+round a clicked track in the Edit window. Not seen here: the flicker itself (it needs an edit playing through an audio device; the cause
+is read from the code and the video), the take window's rows, a real plug-in reading typed text, and anything on Windows.
+
+## 3.47.0
+Built 10 November 2026 (the conversation for both programs), with Claude Fable. The rest of the fourth code sweep: edit operations and undo
+(area D), and - read the shorter way, by what has changed since the last sweeps, as agreed on 9 November - the mixers, mastering, the readers
+and the drawing (E to H), then the clean-up (I). fermata:Live's windows were read too (`LIVE-CHANGELOG.md`, 0.8.0). Everything found, with
+what was left alone, is in `docs/SWEEP-4-FINDINGS.md`. Two changes are to how the program behaves, decided on 9 and 10 November 2026: the
+first two below.
+- **Deleting a piece takes what lies over the music with it** (decided: "it all needs to stay with the content, rather than the timeline").
+  Edit window: Delete (with the gap closing), R (remove and close the gap) and glue used to move only the pieces that follow; the overdubs,
+  markers, comment flags, the fix marks and the playhead stayed where they were on the timeline - over other music from then on. They now
+  move up with the music they belong to (a marker that lay over the deleted piece itself stays where it is). Undo, and redo, keep each one
+  on its music: markers and comment flags are not part of an undo step themselves - one added or renamed since is never taken away or
+  changed by Ctrl+Z - so until now an undo left them where the change had put them; that was already so for a piece put in, since 3.5.0.
+- **Sliding pieces takes what lies over them along too** (decided: "sliding pieces should also move markers and overdubs"). Edit window:
+  dragging a piece along (with Slip Left / Slip Right, the pieces on that side too), shuffling it past its neighbours by its banner, and
+  Move earlier / Move later. Trim window: sliding A or B under the join (with its Slip switches), and trimming the edit's first fade with
+  Slip right on. The overdubs, markers, comment flags, marks 1 and 2, the playhead and automation points fixed in time each stay over the
+  same place in the same piece. One that lies in a silence, or after the last piece, stays with the piece before it. Marks 1 and 2 that end
+  up the wrong way round (a shuffle took the piece under one past the other) are cleared. Ctrl+Z brings everything back with the music.
+  An overdub dragged by itself still moves alone.
+- **Move clips leaves the frozen versions where they are** (decided: "frozen clips should stay in place"): nothing changed there.
+- **An opening fade dragged earlier keeps the first piece's volume changes on their music.** Dragging the first piece's fade-in to the left
+  (the piece reaches back for it) moved every volume change of that piece later by the same amount, so a ride came in late. The same in the
+  piece's own start being moved (`anchorStart`).
+- **A track that only a frozen version still plays is not thrown away as empty.** After moving clips to another track, or deleting takes, a
+  track with nothing left on it is offered for removal; the frozen versions of an edit (Edit 1, Edit 2 ...) were not looked at, so a track
+  one of them still played could go - and that version was then silent there.
+- **The changes lane no longer slows the edit window.** While the lane showed, every frozen version's mixer - with all its plug-ins' settings -
+  was written out as text ten times a second, only to see whether the comparison had to be made again.
+- A damaged project file's bar numbers are believed up to 99999 (a bar number of two thousand million made the take chart count that many bars).
+- **Clean-up** (decided: "remove them"): the functions nothing called any more are out - the old way of playing a disc through the mixers
+  (`AppContext::playDisc` and what it left in the playback watcher; the Mastering window has played its finished renders since), and small
+  leftovers in the take window, the ReHarmoniSer, the device guard and the spectrogram. Nothing the program does changes.
+- **Shared:** `src/core/Edit.h` (the moves above), `src/core/EditVersions.h` (the rule that keeps things on their music, now also used when
+  pieces slide), `src/core/Project.h` and `Project.cpp` (undo's memory of where markers were; the frozen versions counted in "has this track
+  audio"; the bar limit; an unused function out), and unused functions out of `src/core/Ravenna.h/.cpp`, `AdmWriter.h` and `Surround.h`.
+  fermata:Live needs a rebuild and a test (it is built with them, though its own windows use none of the changed edit operations). No
+  file format changes.
+
+## 3.46.1
+Built 9 November 2026 (the conversation for both programs), with Claude Fable. The first part of the fourth code sweep - the audio engine, starting
+and closing; recording and saving; files that leave fermata and come back - read line by line, and one thing asked for. Everything found, with what
+was left alone, is in `docs/SWEEP-4-FINDINGS.md`. Four things the sweep found were put to the person and decided on 9 November 2026: they are
+marked "decided" below. Nothing else here changes how a feature is used.
+- **"Number the files" gives each file the number its piece has in the list** (asked for on 9 November 2026). Mastering window, Virtual Master:
+  exporting only pieces 11 and 12 of twelve made "01 - ..." and "02 - ..."; they are now "11 - ..." and "12 - ...", the numbers shown beside them
+  in the list. The track-number tag written into the file follows the same number.
+- **New project could replace an existing project's file.** A new project given the name of one that is already there (the suggested name is
+  always "New project") wrote an empty project over the first one's project file without asking: the audio and the take, edit and mixer windows
+  were untouched, but the design, the input names and the mastering list were gone. It is now refused, with the reason, before anything is written.
+- **The second drive no longer deletes a file that is already there.** A take's copy on the second drive replaced any file of the same name - and
+  a project started again under the same name (after the main drive failed, say) names its takes the same, so the new take 1 deleted the second
+  drive's copy of the first take 1. A file that is already there is now kept as "<name> (earlier copy).wav". And when the second drive's folder
+  is the project's own, the 2ND lamp says there is no second copy (the "copy" would have been the recording itself).
+- **Closing straight after Stop can no longer cut off the end of a take.** On a drive that was behind, the last moments of a take were still
+  being written when the closing safety net (which ends the program 15 s after closing starts) could step in. Closing now waits for the takes'
+  files, and the second drive's copies, before the last save and before the safety net starts.
+- **Session mode (Pre): a longer block of audio from the device no longer puts old sound into the take.** A block bigger than the engine had been
+  told to expect was left out of the pre-roll memory, and the take got the sound of some seconds earlier in its place. It is recorded as it came.
+- **Noise mode: Undo, or "Throw them away", can no longer leave the saved project pointing at deleted audio.** Its fixes are in the edit at once,
+  so the automatic save writes them; Undo then deleted the fix's files there and then. A crash - or "Quit without saving" - before the next save
+  left the edit with holes where those fixes had been. The files are now deleted only once the project has been saved without them.
+- **An edit whose file could not be read keeps its mastering entry.** A missing or unreadable edit file is reported when the project opens, to be
+  put back - but the next save dropped that edit's Virtual Master entry (file name, tags), its CD clip (ISRC, pause) and its alignment, and
+  could give its file's name to a new window. They now wait for the file to come back.
+- **"Make a stereo track" takes the frozen versions of an edit with it** (decided). The frozen versions (Edit 1, Edit 2 ...) were left on the
+  two mono tracks, which no longer exist: silent when compared, listened to or put back - and the change cannot be undone. Each frozen version
+  is now changed exactly as the edit itself is: its pieces play the new stereo files (the same file as the edit's own piece wherever the two
+  are the same audio, so the changes lane shows no difference that is not one), its automation follows, and the mixer settings kept with it
+  get the stereo strip with the left track's fader, output and sends. The question box says so when a frozen version is involved.
+- **Re-linked audio is copied into the project** (decided). "Re-link corrected audio" in an edit made the piece play the very file in
+  Processing Media: saving that file again from the other program changed the edit without an undo step, and the job's folder could never be
+  cleared. The corrected files are now copied into the project's Fixes folder ("... (re-linked).wav") and the piece plays the copies. Saves
+  brought in from a linked program (RX, Melodyne ...) were copied beside the original in Processing Media; those copies ("... (saved 1).wav")
+  now go to Fixes too. Processing Media is a hand-over place and nothing more; copies already made stay where they are and go on playing.
+- **Record is refused while a ReTouch or Pitch window is trying something out** (decided), as New, Open, Close and Quit already were: the
+  project cannot be saved in that state, so the new take would have been in no project file until the window closed. (fermata:Live is not
+  changed: there the Fixer fixes while the Primary records.)
+- **The sample-rate box has its action on the left and Cancel on the right** (decided), as every other box.
+- **A fix that could not read its audio says so.** Putting corrected audio into a take (re-linking, a save from a linked program) and a fix
+  written as a whole new file carried on when a read failed part way - a drive dropping out - and wrote silence there, reporting the fix as
+  made. Both now stop with an error and leave no half-made file.
+- **An AAF with the audio inside it no longer freezes the program.** The import read the whole file into memory: for an AAF with embedded audio
+  that is the whole session's audio (the window froze; with too little memory the program ended). Such a file is now refused at once, with what
+  to do: export the AAF again with the audio linked.
+- **A preamp change is never sent late.** A gain or 48 V change made in the moment a RAVENNA device's connection dropped was sent when the
+  connection came back - seconds or hours later, perhaps during a take. What was waiting is dropped with the connection.
+- **Importing a mixer or window file with a track that has no id no longer hangs the program.**
+- **A new project that cannot be written goes back to the start panel** and says why, instead of staying open as a project whose every save fails.
+- **The Media window no longer lists whole drives every 3 seconds.** A file brought in from the top of a drive, or from a music library, made
+  the window read all of that drive or library again and again while it was open. Only the project's own folder is read to the bottom now. A
+  file that lives in a new place is also highlighted at the first click.
+- **Linked programs: a file deleted by hand no longer makes later saves arrive half a minute late.**
+- Small things: the multitrack import says which file it left out when a take already has a file for that track; a value typed into a row of
+  the Design window's tables that has just gone (the audio device changed) is no longer written; Up on the first bus and Down on the last keep
+  the selection; the Display Organiser's list checks its rows.
+- **Shared:** `src/core/AudioEngine.cpp`, `BackupCopier.h`, `Project.h/.cpp`, `Ravenna.cpp`, `MasterExport.cpp`, `RxWatch.h`, `StereoJoin.h`,
+  `AudioOps.cpp`, `ImportPlan.cpp`, `Aaf.cpp` changed. fermata:Live needs a rebuild and test (its own code calls none of the changed parts); it is
+  0.7.1 in this build for its own fixes (`LIVE-CHANGELOG.md`).
+
+## 3.46.0
+Built 9 November 2026 (the conversation for both programs), with Claude Fable. After a look through the whole code for bugs (the mastering section read
+closely; every source file of both programs through a static analyser): five things put right, and Find other versions for edits that came from an AAF.
+- **Find other versions works for an edit imported from an AAF** (an edit made in Pyramix, say). Its pieces do not say which take window they came
+  from, and the search stopped there. Now the take window is found for them: by the piece's audio file being one of a take's files (first in the
+  take window whose "To edit" is this edit, then in any other) - the search then has the music either side of the marked part, as for a piece cut in
+  fermata; else the take window whose "To edit" is this edit; else the only take window there is. With several take windows and nothing to say
+  which, a menu asks. Take matching still has to be switched on for that take window.
+- **A crossfade with a missing audio file no longer makes the edit window redraw without end** (3.45.0's crossfade pictures: a file that could not
+  be read was asked for again at every redraw, which caused the next redraw). Such a crossfade is drawn as before 3.45.0 and tried again when the
+  file is back.
+- **Several pieces through one mixer: the first piece's reverb is no longer under the start of the next.** Rendered one after another through the
+  same mixer (the Mastering window's "All pieces through ...", a bounce of several ranges), the pieces shared its reverbs and delays, still ringing.
+  The mixer is now left to ring out, unheard, before the next piece. With each piece through its own mixer (the usual setting) it never happened.
+- **The Atmos tab no longer needs a stereo output.** It asked for one - "There is nothing to render yet: add a stereo Ext bus" - to render a stereo
+  master the Atmos file never used. A surround-only project now exports, and an Atmos export no longer renders the stereo masters on the side.
+- **An Atmos file is checked on the disk when it is finished**, as every other export is: a drive that filled in the last moment could leave the
+  file without its description and still be reported as written.
+- **The export box says when a piece came from its previous render.** "Use previous render" (DDP builder tab) stays on for a piece until it is
+  switched off or the piece is rendered again, and every export then uses that older render without a word. The box at the end of an export now
+  names those pieces.
+- Shared: `src/core/Bounce.cpp`, `src/core/MasterRender.h/.cpp`, `src/core/MasterExport.h/.cpp`, `src/core/AdmWriter.cpp`. fermata:Live needs a
+  rebuild (its own behaviour is unchanged).
+
+## 3.45.1
+Built 9 November 2026 (the conversation for both programs), with Claude Opus. From the freeze reports of 9 November 2026: none of them was a crash, and
+none happened while Fermata was closing (each closing that day finished cleanly). Three were the reverb Seventh Heaven Professional starting up, and
+one was Fermata's own.
+- **Closing the ReHarmoniSer while it is busy no longer freezes Fermata.** The window waited for its job (an analysis, a measurement) to notice that
+  it should stop - up to a minute, on the main thread. Now the job is asked to stop and left to finish on its own; the window closes at once. Starting
+  a job while one runs no longer waits either (the new one starts by itself once the old one has stopped).
+- **Rendering the Mastering previews starts only the plug-ins it needs.** The render made its own copy of every plug-in in the project - every
+  Edit's mixer, the processing mixer, all of them - on the main thread, so one out-of-date piece waited for every reverb in the project to start
+  (25 s on 9 November). Now only the plug-ins of the mixers the pieces are rendered through are started. The same in the Bounce window.
+- **The Mastering window no longer stops Fermata for seconds while it checks the renders.** Working out whether a preview is up to date took
+  seconds for a mixer with a big plug-in's settings in it (the work grew with the square of the size), every time the project changed while the DDP
+  tab was open; it is now a fraction of a second. The renders made by earlier versions stay up to date (the result is exactly as before). Looking at
+  pieces that have never been rendered no longer rewrites the list of renders on the disk (that took 5 s on a busy drive).
+- **A plug-in that is slow to start is named, and not called a freeze.** Fermata has to wait for a plug-in while it starts (a VST3 plug-in is made on
+  the main thread) and cannot make it faster. The log now says which plug-in took how long ("Plug-in slow to start: Seventh Heaven Professional took
+  18.9 s to load"), the stall watch says how much of a stall was spent waiting for plug-ins, and no freeze report (and no "Fermata got stuck" message
+  at the next start) is written for that time - only for time Fermata itself was stuck, or a stall over 2 minutes in all (a plug-in that never
+  finishes starting).
+- Shared: `src/core/MasterRender.cpp` (the fingerprint, the render list), `src/core/Project.h/.cpp` (`cloneForRender` with a list of mixers),
+  `src/core/Bounce.cpp`. fermata:Live needs a rebuild (its own behaviour is unchanged).
+
+## 3.45.0
+Built 9 November 2026 (the conversation for both programs), with Claude Opus.
+- **A volume change shows which tracks it changes.** Instead of a teal line from the top of the edit to the bottom at each end, a change is now a teal
+  box round only the tracks it moves - from where it starts to where its glide back ends (a change from here to the next edit: to the next change of
+  the same tracks, or the end of the piece) - with its glides shaded inside the box. Tracks that are not next to each other get a box each (tracks 2,
+  3 and 7: two boxes). The triangles at the top of the tracks, where it starts and where it glides back, are bigger. Double-click a triangle (or the
+  edge of the box) to change it again or press Remove this change, as before. The box that opens now says where the change really ends (it said the
+  end of the piece).
+- **Crossfades are drawn as they sound.** Through every crossfade, each track shows the sound it makes - the first piece fading out and the next
+  fading in, added together with the fades' own curves - instead of one take's waveform up to the join and then a hard switch to the other. The
+  crossfade is hatched, with its yellow / orange tint, so it is clear where it is. It is worked out on its own thread the first time a crossfade
+  comes into view (zoomed in far enough for it to be 4 pixels wide or more); until then, for a moment, the old picture shows. The fades are drawn,
+  not the pieces' volume changes (as the rest of the waveform shows the files as they are).
+
+## 3.44.0
+Built 9 November 2026 (the conversation for both programs), with Claude Fable.
+- **The De-Hummer: a De-hum tab in Spectral Repair and in Noise mode (key H).** Draw a box round the hum - a stretch of room only is best, two seconds
+  or more - and press H (or Find hums): every tone that never changes in the box is listed, loudest first - the mains (100 Hz), a buzz with its
+  harmonics as ONE line ("Buzz at 30.18 Hz: 16 harmonics, 211 - 1751 Hz"), a row of evenly spaced tones high up (a power supply's whine), a whistle -
+  each with how far it stands above the room, how far it wanders, a tick, and its pitch in a box to retype if it looks wrong (a buzz: its fundamental,
+  and the harmonics follow; the exact pitch is measured near what you type). The faint ones (under 15 dB) start unticked. Add types a hum the finder
+  missed. Soft <-> Hard: how much comes off (6 to 40 dB, shown) through a notch 1.5 to 4 Hz wide plus each tone's own wander. De-hum then takes the
+  ticked hums out of the box's stretch of time on every track - each tone through its own narrow notch that follows the hum's level from moment to
+  moment, so the room noise and the music beside it are untouched - fading in and out at the box's edges. Nothing changes outside the box. Spectral
+  Repair: a fix like the others (Play, Undo, Write back); Noise mode: straight into the edit, and with no box the whole edit, after asking. Press H
+  again afterwards to see what is left (the list shows the twelve loudest). A note held right through the box cannot be told from a hum: untick it.
+  Checked on the user's 17 room and spot recordings (the 1440 Hz whistle, the 30.18 Hz buzz with harmonics 7 to 49, the mains at 100 Hz, and a
+  decaying chord left alone), and in tests/core_test.cpp.
+- Harmonics in Spectral Repair and Noise mode moved from H to **Shift+H**.
+- Shared: `src/core/DeHum.h` (new: the finder and the remover), `src/core/AudioOps.h/.cpp` (`FixSpec::Kind::Dehum`, `FixSpec::hum`), and the ReTouch
+  window itself (`src/ui/SpectralWindow.h`: the De-hum tab) - fermata:Live's Fixer gets the tab in its ReTouch window, and (0.7.0, its own change) a
+  one-step "De-hum" in its fix list that finds and takes out the hums of the chosen part. fermata:Live needs its rebuild and a try of both. No file
+  format changes.
+
+## 3.43.0
+Built 9 November 2026 (the conversation for both programs), with Claude Opus.
+- **Transport keys in every mixer.** Right of the "Mixer name" box: |< (back to the start), << (back 5 s), Play / Stop, >> (forward 5 s) and >| (to
+  the end), for the window the mixer plays: an edit's own mixer works its edit window (with loop, the guide's solo and the window's playhead exactly
+  as that window's own keys); the processing mixer and the cue mixers work the take window that is playing, or the take window used last. They work
+  with that window closed too (on its playhead in the project). The tooltips say which window; not while recording.
+- **Send dials: double-click to type the level.** Double-click a send dial, or the number under it, and only the little box opens - type the level
+  ("-6", "+2.5", "off") and press Enter. Ctrl + click is 0 dB now (as on the faders and pans; a double-click used to be 0 dB). A single click still
+  opens the send's panel after a moment.
+- **Change volume goes to +36 dB.** The right-click "Change volume..." boxes (from here to the next edit, between fades, between the 1/2 marks, and
+  "Change this volume change") go up to +36 dB of extra gain (was +12 dB, and +30 between the marks). In the per-piece box the lower four-fifths of
+  each fader work as before (-inf to +12 dB) and the top fifth goes on to +36; its All fader moves +/-36 dB. The trim window's Level faders still
+  work in +/-12 dB, but widen to show a take that has been raised further, instead of stopping at +12.
+- **The visual guide sizes on its own.** Click the guide's name box in the edit window (GUIDE, its S or the take's name): it lights up, and while it
+  is selected Up / Down make the guide alone shorter / taller and , / . make its waveform smaller / bigger - the tracks are left as they are. From then
+  on the guide keeps its own height and waveform size (while the window is open, as the tracks' heights). A click anywhere else ends the selection.
+- **ReHarmoniSer: drag the time ruler to move along.** Zoomed in, drag the time ruler above the picture left or right to move through the audio
+  (the picture follows the mouse, as the piano keys move the pitch). A click on the ruler still puts the playhead there; the playhead's white
+  triangle still drags the playhead; with everything in view the whole ruler drags the playhead as before; double-click still shows it all.
+- Shared: `src/core/Edit.h` - the most a piece's level (the trim window's Level) can be is +36 dB (was +24), the same number the volume boxes use
+  (`kVolumeChangeMaxDb`). Nothing in the project file changes (it always kept up to +60 dB). fermata:Live only needs its normal rebuild.
+
+## 3.42.0
+Built 7-8 November 2026 (the conversation for both programs), with Claude Fable.
+- **Edit versions: Edit 1, Edit 2, Edit 3 ...** Every edit is a version of itself, numbered from 1. When a version goes out to be listened to you
+  **freeze** it - Mastering asks after it has made the listening copies ("Freeze" / "Not now"), or the **Freeze as Edit N** key above the edit's
+  timeline does it any time; never by itself - and you carry on in the next number, starting from exactly what the frozen one holds. A frozen
+  version keeps its pieces, fades, levels, overdubs, automation, markers, its listeners' comments and its mixer's settings; nothing you do after
+  touches it. Each version can have a **subheading**: "The Lion - Edit 1", "The Lion - Edit 2 - More reverb", "The Lion - Edit 3 - composer's
+  notes" (the box beside the version tabs; the edit window's title shows the full name). The listening copy carries the name too, and says which
+  version it is, so the comments that come back from it go to that version.
+- **One comments lane for each earlier version.** Above the timeline: "Edit 1 comments", "Edit 2 comments" ... each with the comments made on that
+  version, shown where their music is now (a comment on a bar is still on that bar after the edit before it got shorter; one on music that is
+  gone is drawn hollow, at its old time). Each lane is shown or hidden from its version's tab; a flag's colour is its writer's (one colour a
+  person when the file gave none); click a flag to read the thread, tick it done, delete it or go there. Edit 1 has no lane (nothing has been
+  listened to yet); Edit 3 has lanes for Edit 1 and Edit 2. Feedback > Import comments puts a file's comments on the version its listening copy
+  was of; a file from before 3.42.0 (which does not say) goes to the version you are in.
+- **The changes lane.** The **Changes...** key (or a version's tab) compares this version with a frozen one: that version's pieces are drawn on a
+  line of their own, and under them a flag for every change made since - a piece trimmed ("starts 0.42 s later in the take"), a fade changed, a
+  level changed, a piece replaced by a fix, a piece taken out or put in or moved, a gap opened or closed, an overdub moved or added or taken out,
+  an automation lane changed - with a bar along the stretch it covers. Changes to pieces that touch are one flag. Click a flag: **Put back from
+  Edit k** makes just that stretch as it was (the pieces, where they lie, the join fades; what comes after moves by the difference in length, as
+  when a passage is replaced - Ctrl+Z undoes it), **Hear Edit k here** plays the frozen version from just before that spot (on its own timeline,
+  through the edit's mixer as it is now), **Hear this version here**, **Go here**. A version's tab also offers: hear it from the same music as at
+  the playhead; put back everything from it; put back its mixer settings; remove the last frozen version (its comments come back onto this one).
+- **The mixer's Changes list.** In an edit's own mixer, the **Changes...** key beside the phase scope lists every setting that differs from the
+  mixer as it was when a version was frozen - faders to 0.1 dB, input gain, pans, mutes, solos, outputs, VCA assignment, each send's level and
+  switches, the low cut, polarity, each plug-in (added, taken out, changed, bypassed, or its settings changed), VCAs - each with its own **Put
+  back** key, and one key for the whole mix. The version compared with is chosen at the top (the same choice as the changes lane).
+- Shared: `src/core/Edit.h` (the versions in an edit), `src/core/Project.cpp` (saved in the edit's file, kept across undo, their files relinked
+  and renamed with the rest), new `src/core/EditVersions.h` (freezing, comparing, putting back), `src/core/Feedback.h`, `src/core/ReviewPage.*`,
+  `src/core/MasterExport.*` (the listening copy's name and version). Keys only added, contract still 3 (COMPATIBILITY.md). fermata:Live needs a
+  rebuild and test: it carries the versions through when it saves a project and shows nothing of them.
+
+## 3.41.0
+Built 6 November 2026 (the conversation for both programs).
+- **The ReHarmoniSer shows which take you hear at an edit point.** When the marked part crosses an edit point and the OUT STREAM and IN STREAM
+  windows open, each one now has a translucent green layer over its picture, as strong as its own take is heard at every moment: full where that
+  take plays alone, fading with its crossfade and gone where it has faded out - the incoming take's layer grows with its fade-in the same way. So
+  across the crossfade you can see both, each as strong as it sounds, and the part of the outgoing take carried on past the edit point (which you
+  do not hear) has no green. It shows the whole time, not only while playing. The picture itself is unchanged under it.
+- **The edit window's visual guide stays where it is put.** Adding pieces to the edit moved it: put in at the start of an edit, every piece added
+  after that pushed it along by that piece's length. Now nothing moves it but you (dragging it, or its menu's "to the start" / "to the
+  playhead") - not adding pieces at the end, in the middle or at a place, and not the edit moving to begin at 0:00 or at "Leave space before
+  the first edit".
+- Shared: `src/core/Edit.h` (the guide is no longer moved with the timeline). fermata:Live needs a rebuild (it has no visual guide: its own
+  behaviour is unchanged).
+
+## 3.40.1
+Built in the fermata:Live conversation, 6 November, with Claude Fable: a sweep of everything written since the 3.39.0 Part 2 sweep (the post-fader
+slot, the Atmos export) and of what it touches. Three fixes, none of which a project without those features would meet:
+- The Atmos export no longer refuses because of the Virtual Master's own file format (with the Virtual Master set to MP3 and no LAME installed it
+  said "MP3 files need the free LAME encoder"; the Atmos files are WAV whatever the Virtual Master makes).
+- A file that passes 4 GB is decided from the whole file's size - the ADM description is bigger than the margin allowed for with many buses - so
+  such a file is RF64 as the profile requires rather than a RIFF file with an overflowing size field.
+- A pasted mix (or an older snapshot) without a post-fader slot leaves the slot as it is, bypass included, as the other slots are left when a
+  snapshot has fewer entries; only a revert or undo empties it.
+- Shared: `src/core/MasterExport.cpp`, `src/core/AdmWriter.cpp`, `src/core/Project.cpp`. fermata:Live needs a rebuild (its own behaviour is unchanged).
+
+## 3.40.0
+Built in the fermata:Live conversation, 6 November (the post-fader slot with Claude Opus; fermata's own Dolby Atmos export with Claude Fable, which also
+looked the post-fader slot over: see `docs/ATMOS-EXPORT.md`).
+- **Dolby Atmos master files written by fermata itself: the Mastering window's new Atmos tab.** The same pieces as the Virtual Master (ticked, in its
+  order, its names + " (Atmos)"), each written as one **ADM BWF** file - 24-bit, at the project's 48 (or 96) kHz, covering exactly the stretch the
+  Virtual Master's stereo file covers, so the two line up to the sample as the delivery spec asks. **Tick the surround buses to write** (a reverb
+  bus, a bed ...): every ticked bus goes into the file as its own **bed plus objects**, named after the bus, as the Dolby Atmos Composer builds a
+  Composite - a 9.1.6 bus is a 7.1.2 bed plus the wides and the front and rear tops as fixed objects, a 7.1.4 bus a 7.1 bed plus four, a 5.1.4 bus
+  a 5.1 bed plus four - so the Mastering Console can give a reverb bus and the dry sound different binaural settings. Each bus is taken as it leaves
+  its own fader (what it is sent on to - the bus your speakers hear - is not in the file: the tab says so when that bus's fader is not at 0 dB or has
+  plug-ins, and when a ticked bus feeds another ticked bus, which would put its sound in the file twice). The **LFE is low-passed** on export, at a
+  frequency you set anywhere between 100 and 150 Hz (the delivery spec's range; 120 Hz to start with), with TPDF dither as the render is cut to 24
+  bits. Files over 4 GB are written as RF64, as the profile requires. The files hold the audio and the ADM description (checked against a master that
+  Dolby's tools wrote and Apple Music released); Dolby's own metadata block - the binaural render modes, the downmix and trims - and the loudness
+  are the Fiedler Mastering Console's job: open the files there and let it write the delivery files. No Composer, Beam or real-time pass is needed;
+  bounces leave the Atmos plug-ins out as before.
+- **Post-fader slots** (**Project menu > Post-fader slots**): every audio track and bus gets one more insert slot, **under its fader** (just above
+  its OUT / Main out row). It sits after the fader and the mute and before the output: the meters, the output, the post-fader sends and a bounce of
+  the channel all take what comes out of it; pre-fader sends do not. **This is the place for a Dolby Atmos Beam** on a bus: the Composer then
+  follows the bus's fader and its automation (a Beam in the inserts above the fader does not). The plug-in's delay is compensated like any other,
+  its parameters can be automated ("Post-fader: ..." in a lane's menu), and linked strips (Shift + Alt) get it too. Switched off, the slots are
+  hidden and anything in them is left out of the sound - it stays in its slot with all its settings, and fermata names it and asks first.
+  - A track's post-fader slot works on its stereo signal (after its pan). A track's send or output into a surround bus is placed by the surround
+    panner and leaves before it; so does a send that carries on when the channel is muted.
+- Shared (the Atmos export): `src/core/AdmWriter.h / .cpp` (new: the bed / object layouts, the ADM description - axml and chna - and the ADM BWF file
+  writer with its RF64 path; the LFE low-pass), `src/core/MasterExport.h / .cpp` (`makeAtmosSpec`, `atmosExportNotes`, `AtmosExportJob`),
+  `src/core/MasterRender.h / .cpp` (the render batch can keep surround buses among its stems, at their full width), `src/core/MasterDef.h / .cpp`
+  (the Atmos tab's settings, saved under "atmos" in the mastering settings - only once they differ from the defaults; the view can be 3),
+  `cmake/SharedCore.cmake` (the new file). fermata:Live does not use the Mastering window; it needs a rebuild and a test.
+- Shared (the post-fader slot): `src/core/Common.h` (`kPostSlot`, `kChanSlots`), `src/core/Mixer.h` (a strip's and a bus's slots, one more),
+  `src/core/Project.h / .cpp` ("postFaderSlots" - only when on - and "postSlot" - only when it holds something - so older projects and an older
+  fermata read and write as before), `src/core/AudioEngine.h / .cpp` (the slot after the fader; delay compensation for what is taken after it; a
+  project without the switch is processed exactly as before), `src/core/Bounce.cpp`, `src/core/Playback.cpp` (its automation),
+  `src/core/MasterRender.cpp` (a render made with the switch on is told apart). fermata:Live never switches it on; it needs a rebuild and a test.
+
+## 3.39.0
+Built in the fermata:Live conversation, 5-6 November (in two parts: see `docs/SURROUND.md`). fermata only: fermata:Live gets no surround.
+- **Surround Int Buses and Ext Buses.** A bus can now be stereo (as every bus was) or **5.1, 7.1, 7.1.2, 5.1.4, 7.1.4, 9.1.4 or 9.1.6** - the
+  surround and Dolby Atmos formats in use. Choose it when you add one (**+ Strip > Int Bus / Ext Bus**), in the Project Designer's new **Format**
+  column, or later by right-clicking the bus's name plate (**Format**). The bus's coloured bar says so ("INT 9.1.6").
+- **For the Dolby Atmos Composer's bus,** an Ext Bus can also be **7.1.4 + headphones** or **9.1.6 + headphones**: the Composer plays its speaker
+  channels and then, with headphone monitoring on as well, a binaural pair - so its bus goes to one driver output per speaker ("Out 1-16") and to a
+  headphone pair ("Phones").
+- **The channels are in the Dolby order** - L R C LFE, the surrounds, the wides, then the tops front to back - on the bus, its meters, its driver
+  outputs and its files. A plug-in on a surround bus is told the bus's speaker layout (as a VST3 speaker arrangement), so a 9.1.6 reverb (Seventh
+  Heaven Professional, Spacelab) or a Dolby Atmos Beam recognises the bus as 9.1.6.
+- **A surround bus has a meter for each channel** (its strip is wider for them), grouped front / surrounds / wides / tops.
+- **Sending a mono or stereo track into a surround bus: a surround panner** on the send (click the send dial) - a top view of the room with the bus's
+  speakers lit by how much they get; drag the sound front to back (and left to right), set its height, spread and centre. By default it follows the
+  track's own pan from left to right, at the front, at ear level, so a stereo track lands on L and R and a spot mic where its pan puts it. The same
+  panner for a strip whose output goes into a surround bus (the round button beside its output). A surround bus sent into a stereo one is folded down
+  as Dolby's Lo/Ro does; into another surround format, channel for channel.
+- **A surround Ext Bus is never a main output** ('Main', the talkback and the cue mixers that follow stay stereo).
+- **A bounce of a surround bus is one multichannel file** (24-bit, or 32-bit float as before) with its channels in the Dolby order and its format in
+  the name ("Piece - Verb (9.1.6).wav"). The Mastering window keeps to stereo buses (a Dolby Atmos master is the Composer's file).
+- **Bounces leave out the Dolby Atmos Composer and its Beams** (and Spacelab, when a Composer is in the project): a bounce works on a copy of the
+  project with plug-ins of its own, only one Composer can run on a computer, and a copy of a Beam would join your live Atmos mix while the bounce ran.
+  The bounce window names what it left out. The Atmos file itself is written by the Composer while the piece plays through it: the mixer's new
+  **Atmos pass** button (shown while a Composer is loaded) plays the edit you were last in from 3 s before its first sound to 10 s after its last, so
+  the Composer sees the play position start before its in-point and pass its out-point, with the reverbs' tails. Space stops it.
+- **Every plug-in is now told the position of the sound it is actually processing**: the transport's, less how late that sound is because of plug-ins
+  before it (delay compensation). A Dolby Atmos Beam behind a reverb with latency stays in time with one that is not; the Composer, and Spacelab, rely on
+  this ("latency compensated song position"). Plug-ins in a bounce are told it is an offline render (most do more when they may take their time).
+- **A plug-in that will not take the bus's layout** runs in the nearest it will (its output in the bus's layout with stereo in, or on L and R only, the
+  other channels passing it by): the slot's tooltip says so, and the log says what each plug-in on a surround bus runs in. For the Composer's bus
+  ("9.1.6 + headphones") the plug-in is given an 18-channel layout and its channels by position - the manual says an unknown layout plays in the
+  Composer's own channel order, which is fermata's. If the Composer will not take 18 channels it gets the speakers alone (no headphone pair).
+- **The mixer warns** when two Composers are loaded, when the project is not at 48 or 96 kHz (all the Composer accepts), or when the Composer's mixer
+  goes to no driver outputs (the engine runs that mixer whatever its outputs, so the Composer can monitor on its own).
+- Shared: `src/core/Surround.h` (new: the formats, the panner, the fold-downs, the plug-in channel sets), `src/core/Mixer.h` (the insert slots' layout
+  and play-position lateness, the send's panner, a surround bus's headphone pair and channel meters), `src/core/Project.h / .cpp` (the bus format saved
+  as "format" - only when not stereo, so older projects and an older fermata read stereo; the panner as "surroundPan" / "outSurroundPan"; "hpFirst";
+  render copies leave out the Atmos plug-ins), `src/core/AudioEngine.h / .cpp` (buses run at their width: sends through the panner or the fold-downs,
+  delay compensation, outputs per speaker and the headphone pair, meters per channel; a stereo project is processed exactly as before),
+  `src/core/Bounce.cpp` (multichannel files; offline mode told to the plug-ins), `src/core/HostTransport.h`, `src/core/Common.h`, `src/core/LowCut.h`,
+  `src/core/MasterRender.cpp / MasterExport.cpp` (stereo buses only). fermata:Live keeps a project's bus formats when it saves and its own mixer is
+  untouched (its main output is always stereo); it needs a rebuild and a test.
+
+## 3.38.1
+Built in the fermata:Live conversation, 5 November.
+- **Noise mode asks before a De-click of the whole piece.** With nothing selected, D (or the De-click button) used to go straight through the whole piece on
+  every track - a long job that cannot be stopped once it has started, so a D pressed by accident locked the window up for a long time. It now asks first:
+  "De-click the whole piece?", with the piece's length and how many audio tracks it would go through. **De-click the whole piece** (on the left) starts
+  it; **Cancel** (on the right), Enter or Esc does nothing, and no key starts it by habit - Space does nothing either. With a box or a Time selection drawn,
+  De-click goes ahead as before.
+
+## 3.38.0
+Built in the fermata:Live conversation, 5 November.
+- **After a fix, only the part of the sharp picture it changed is made again.** ReTouch, Gain, Denoise, De-click and Consonants, in Noise mode and in the
+  ReTouch window (and its Undo, and Show before / Show fixed): the rest of the picture stays sharp, and only round the fix - the change itself and about a
+  third of a second either side, the reach of the picture's analysis - shows the quick picture until it is made again. A 0.25 s fix on a 10 s page makes
+  about a tenth of the picture again; on the test machine a ReTouch box in Noise mode re-made 17% of a 19 s page, in 1.4 s instead of 7.7 s.
+- **Dragging the view along keeps the sharp picture of what stays in view.** Drag the time ruler (Noise mode, the ReTouch windows) or scroll the
+  ReHarmoniSer sideways (Shift and the wheel): what was already in view moves with it, still sharp, and only the strip it uncovers is made. Moving 10 s of a
+  20 s view makes half of it; a nudge, a few percent. Zooming still makes it all again.
+- **Noise mode, while playing: a fix no longer throws away the next page's picture made ahead** when it does not reach that page (a fix on the page you
+  are on, away from its very end), so the page still turns straight to the sharp picture.
+- The parts are made from exactly the analysis points the whole picture has there (on one grid from the start of the audio, in whole pixels), so they
+  join it without a seam - checked pixel for pixel against the whole picture. (The sharp picture now sits on whole pixels of the timeline: up to half a
+  pixel from where it was, which nothing can see.)
+- Fixed too: a sharp picture that was being made while a fix went in could be shown after it - the sound before the fix - until the view moved.
+- Shared: `src/core/SpectralPicture.h` (the picture made in parts) and `src/ui/SpectralWindow.h` (the picture view keeps its sharp picture through
+  fixes and drags; the ReTouch window redraws only round its fixes). fermata:Live's Fixer uses both: it needs a rebuild and test.
+
+## 3.37.0
+Built in the fermata:Live conversation, 5 November.
+- **The spectral pictures and the ReTouch fixes are several times quicker, with the same results.** The sharp picture (Noise mode and the ReTouch windows), the
+  quick picture under it, and ReTouch, Gain and Consonants now use a much faster FFT (the maths at the heart of each: pocketfft, already in fermata for the
+  ReHarmoniSer and the denoiser). Timed on the test machine (one core): the sharp picture of a 19-second page 4.1 s -> 0.9 s, of a 2-second page 0.9 s -> 0.2 s;
+  the quick picture of 22 s 0.32 s -> 0.18 s; ReTouch on a 1-second box 0.17 s -> 0.05 s; Gain 0.05 s -> 0.01 s. The fixed audio is bit for bit what it was;
+  the pictures differ by less than 0.00002 dB (far too little to change a colour).
+- **Every core it may use**: the sharp picture and the ReHarmoniSer stopped at 8 cores. They now use as many as ReTouch does - the cores not kept for the
+  audio, less one for the windows, up to 16.
+- **The ReHarmoniSer window has ReTouch's sharp picture.** It is made for exactly what is in view, at the size it is shown, every time you zoom or scroll:
+  every bit of the sound is moved to the moment and the pitch it really belongs to, so notes are crisp lines and attacks sharp, where the old picture (made
+  once for the whole audio, on a grid of at least 10 ms) was soft and went blocky when zoomed. The lines are softened by a pixel or two so they read at a
+  glance, a little more low down where an attack would otherwise break into dots. The old picture shows for the moment it takes to make. The See mixer,
+  Colour gain, Colour contrast, the colour wheel and Spectrogram (opacity) work on it as before; Detail chooses its window (Pitch longer, Time shorter).
+  What you hear and every correction are unchanged. (The analysis also reduces the channels side by side now, not one after another.)
+- The Linux check of the window code (`tools/syntax-check-ui.sh`) no longer reports the 16 "missing initializer" warnings - a list that leaves its last
+  settings to start empty, as C++ means it to. Microsoft's compiler, which makes fermata, never reported them. No program code changed for this.
+- Shared: `src/core/Dsp.h` and `src/core/DenoiseFft.cpp` (the fast FFT, `dsp::FastFFT`), `src/core/SpectralPicture.h` (its FFT, every core, and adding
+  tracks up with their own levels for the ReHarmoniSer), `src/core/SpectralPyramid.h` and `src/core/SpectralRepair.h` (their FFT). fermata:Live's Fixer
+  uses these - its ReTouch picture and fixes get quicker in the same way, with the same results: it needs a rebuild and test. `tools/syntax-check-ui.sh`
+  (the warning above) checks both programs.
+
+## 3.36.0
+Built in the fermata:Live conversation, 5 November.
+- **Consonants in Noise mode**, as in the ReTouch window - a fifth tab, **Consonants [C]**, so the consonant tidying can be done on the final pass without leaving Noise mode:
+  - **Copy consonant**: draw the box round the consonant (from about 2 kHz up) and copy it - every track and every channel, as each microphone heard it, read as the edit plays (with the fixes already made here). Name it; it is kept with the project.
+  - **Copy and remove**, for an early or late consonant: it is kept (as "moved") and taken out where it is.
+  - **Paste here [P]**: click the time ruler where it should start (a click on the picture takes the box away), choose it in the list and press P. Each track gets its own part of it, across an edit point too.
+  - **Level**, and **Nudge** with comma and full stop (1 ms; with Shift 5 ms): they change the consonant just pasted, which stays one fix (one Undo takes it off).
+  - **Rename** and **Delete**. It is the same list as the ReTouch windows': a consonant copied in one can be pasted in the other.
+  - Like Noise mode's other fixes, each goes into the edit at once, Undo takes it off and Write back to clip keeps it.
+- **Noise mode turns the page straight to the sharp picture while it plays.** As soon as the page you are looking at has its sharp picture, the next page's is made
+  in the background, so when the playhead turns the page the sharp picture is already there (it used to show the quick, blurry one for a second or so while it
+  was made). A fix you make while it plays changes the audio, so the next page is made again once the page in view has its own new picture; if the page turns
+  before it is ready, it carries on and appears as soon as it is done. Not with Loop (the page does not turn), and not when zoomed so far out that there is no
+  sharp picture.
+- Shared: `src/ui/SpectralWindow.h` - the picture can now be asked what the next page's sharp picture would need, take one made ahead, and say whether its own
+  is showing (only Noise mode uses them). fermata:Live's Fixer uses this file: it needs a rebuild only.
+
+## 3.35.1
+Built in the fermata:Live conversation, 5 November.
+- **iZotope RX: Overwrite Original File is what sends the audio back.** fermata has always watched the WAV files it sends to RX, and brings each one back when it is written. RX's Save (Ctrl+S) only keeps an RX document and never writes those files, so it never brought anything back; **File > Overwrite Original File** (Ctrl+Alt+S) writes them. fermata's instructions now say so (they told you to press Save), and the explanation shows once more the next time you open something in RX.
+- **Files written one after another come back together**: Overwrite Original File in RX's Composite View writes every file of the view in a row, and fermata now waits until none is still being written, so they come into the edit as one step - one Ctrl+Z takes the whole pass out (until now each could come in on its own).
+- **More times on the ruler** (edit and take windows): the labels are now every 2, 5, 10, 15 or 30 seconds, 1, 2, 5 minutes and so on - the shortest that keeps them apart - where they used to jump from every 10 seconds straight to every minute (and from every 5 minutes to every 10). A 6-minute edit across a wide screen now shows a time every 15 seconds instead of every minute. It is worked out in the window's own units, which Windows' display scaling scales together with the text, so it is the same on any screen.
+- **The edit window's times have a line of their own**, above the edit points' numbers, which used to cover them wherever the edits were close together.
+- Shared: `src/core/RxWatch.h` (files written one after another come back together) and `src/core/TimeFormat.h` (the ruler's steps); core_test checks both. fermata:Live uses neither: it needs a rebuild only.
+
+## 3.35.0
+Built in the fermata:Live conversation, 5 November. Snip and Glue in the edit window; a click in the ReTouch picture also clears the selection; the ReTouch window shared with fermata:Live's Fixer.
+- **Glue: a snip taken away as though it had never been made.** Beside the Trim window button (now a T with a needle and thread) are two new buttons: **Snip** (scissors - the same as F1) and **Glue** (a glue pot). Press Glue, or **F3**, for glue mode: every snip lights up in yellow and the pointer is the glue pot; click a snip - its "sn" flag or its crossfade - and its two sides become one piece again, the take playing straight on. A moment you rolled out of it in the Trim window comes back (and one played twice goes), and everything after it moves with it, so the next edit point stays exactly as it is. The volume changes and the fades either side are kept. Press Glue, F3 or Esc to leave glue mode. Or right-click a snip (its flag or its crossfade): **Remove snip**. Undo brings the snip back. A snip whose two sides no longer play the same audio (an offline fix was made on one of them) is not glued, and it says why.
+- **A click in the ReTouch picture takes the selection away** as well as putting the playhead there (Noise mode, the ReTouch window, and fermata:Live's Fixer). A Shift or Alt click keeps it (they build a selection), and so does a click on the time ruler.
+- **The ReTouch window is shared with fermata:Live.** The window (the picture, Rectangle / Time / Brush, feathering, harmonics, ReTouch, Gain, De-click, Denoise, Consonants) moved into a file of its own that fermata:Live's Fixer opens too (`src/ui/SpectralWindow.h`, now listed as shared in `COMPATIBILITY.md`). In fermata it opens, works and writes back as in 3.34.0 (with the click above).
+- Shared: `src/core/Takes.h` - a fix version made by fermata:Live's Fixer that answers no flag (or is a first attempt) was put into the project pointing at a flag, and an earlier attempt, that never existed: a new id with no value is a random one in JUCE, not "none". They now start as none. (fermata's review of the versions is still to be built, so nothing in fermata used them yet.) `tests/compat_test.cpp` checks it.
+- Shared: `src/ui/SpectralWindow.h` - fermata's ReTouch window, shared with fermata:Live 0.4.0 (above).
+- Shared: `src/core/Edit.h` - `EditDef::glueSnip` (the glue, above); core_test checks it. `src/ui/Uikit.h` - the Snip and Glue pictures, and the Trim picture without its scissors (fermata:Live draws none of these).
+
+## 3.34.0
+Built in the fermata:Live conversation, 5 November. Noise mode and the ReTouch window:
+- **Feathering, for every tool** (the Feather button under Spectrogram settings, beside the selection tools): how far beyond your selection the fix fades in and out, **in time** (up to 1 second) and **in pitch** (up to two octaves), instead of stopping at its edge. It works with the Rectangle, Time and Brush selections and with harmonics, for ReTouch (all three methods), Gain and Denoise. The picture shows it: your selection's edge solid, the feathering shaded less and less, and a dotted line where it ends. The button says what is set ("Feather: 200 ms, 2 st"); Off in its panel (or double-click a slider) takes it away. It is remembered.
+- A box round a click is still mended exactly as before (feathering does not touch it), and De-click works on the time as always.
+
+## 3.33.0
+Built in the fermata:Live conversation, 5 November. Noise mode and the ReTouch window:
+- **The picture is the edit as you hear it.** It was made from the pieces butted straight together, so every edit point showed a full-height line: a "click" that was never heard. Now the picture is made with the edit's own cross-fades and piece volumes, exactly as it plays, and so are the room tone learned from marks 1 - 2 and a consonant copied in the ReTouch window. (The fixes always worked on the pieces' own files: they were never fooled.)
+- **Harmonics** (key H, on the ReTouch tab): draw a box round a note's lowest line and press Harmonics - a box goes on each of its harmonics (the fundamental is the 1st): 1 to 10 to start with; - and + for fewer or more, or press Harmonics and drag up to add them as you go (down: fewer). There is no limit but the top of the picture.
+  - fermata measures the note's exact pitch inside your box (the fundamental and its note name are shown), so the boxes sit on the lines even when your box is not quite centred.
+  - **My box is the 1st (fundamental) / 2nd / 3rd / 4th harmonic**: if the noise can still be heard, try the next one - the fundamental and the harmonics below your box are then taken too.
+  - **Spread**: 0 = the harmonics exactly 2, 3, 4 ... times the fundamental. Up: each one a little sharper the higher it is, as a piano's are; down: flatter. (The number is how many cents the 10th harmonic moves.)
+  - **Thinning**: 100 % (the standard) = every box as wide in Hz as yours, so the high harmonics get the same few Hz either side as the one you drew and keep clear of their neighbours; lower = wider as they go up. Whatever the setting, no box reaches more than 45 % of the way to the next harmonic.
+  - The boxes are numbered and are ordinary parts of the selection: Alt + drag takes any of them out (every other one, only the odd ones ...). Your own box is outlined dashed: move or resize it and the harmonics follow.
+- **Selection tools**, under Spectrogram settings: **Rectangle** (key S) - a box of any shape, as always; **Time** (key T) - a stretch of time with every pitch in it, from the bottom to the top (half the sample rate); **Brush** (key B) - paint the selection (Size beside it; [ and ] make it smaller and larger). Shift adds and Alt takes out with all three.
+- **A click without a drag moves the playhead** to where you click (and keeps the selection). A drag draws or paints, and the playhead stays where it is.
+- **L, C and R** beside Before <-> After (Side, for a stray consonant), in all three ReTouch methods: only the sound before the box (0 %), both (50 %), only after it (100 %). Keys: Z, \ and X.
+- **Minutes and seconds from 60 s** on the time ruler and in the read-outs (3:47.0 instead of 227.0 s).
+- **Fixed: a part taken out with Alt + drag closed up again** as soon as the mouse was let go (since 3.30.1).
+- Shared: a fix can now be given a painted shape instead of a box (`src/core/AudioOps.h / .cpp`: the fix is made on the shape's box, then only the part under the shape is kept; a fix with a box works exactly as before). fermata:Live does not use it, but is built from the same core: it needs a rebuild and test.
+- Not yet: feathering (next).
+
+## 3.32.0
+Built in the fermata:Live conversation, 5 November.
+- **The automation lanes are easy to tell apart, also on a wide screen.** With Automation showing in the edit window:
+  - **Each lane is washed in its track's colour** right across the timeline, so the colour of the track's name carries on to the far end (the audio tracks blue, the buses violet, or whatever colour you gave them).
+  - **A line under every lane**, the whole width of the timeline. Where one track ends and the next begins the line is stronger; between a track's own lanes (Fader and Pan, say) it is lighter.
+  - **The lane under the mouse is lit**, and so is its name on the left (a yellow frame), so before you click you can see which lane you are about to draw in.
+  - **The lane's name is written again at the right-hand edge** of the screen (for example "Spots · Fader"), so you need not look back to the left. It moves with the window and the scrolling, and steps out of the way when the rows are made very short.
+  - **The dashed line in a lane with nothing written yet is brighter.**
+- Only how the edit window is drawn changes: nothing in the sound, the mixer or the project file.
+
+## 3.31.0
+Built in the fermata:Live conversation, from your notes of 4 and 5 November.
+- **fermata never changes the audio device by itself.** Until now the audio library did: when the device in use dropped out of its driver's list (an interface pulled out, Windows rearranging its sound devices as something is plugged in), it closed it and opened another one - the saved one or Windows' default - with nobody asked. Now:
+  - **A new interface or driver** found while fermata is open asks: **Keep using** the one in use, **Change to** the new one (playback stops first), or **Choose in Audio settings**. During a recording nothing is asked: the question comes as soon as the take has stopped. (An interface brings several devices at once; they are asked about together, a second and a half after the first.)
+  - **The device in use gone**: fermata says so and opens no other device. When it comes back, fermata opens the same device again by itself (after the take, if one was recording).
+  - **At start-up**, if the device you used last is not there, fermata no longer opens Windows' default in its place: it says so, and opens yours as soon as it is plugged in or switched on.
+- **A polarity key (Ø) on the mixer strips**, beside LC, on every audio track and Int Bus: click it to invert every channel of the strip (after the low cut, before the inserts; the change is ramped over a few milliseconds, so it does not click). Lit orange while on; saved with the mixer; copied, pasted and undone like the rest of a strip. The LC read-out beside the key has made room for it: the low cut's setting is now in the LC key's tooltip (and in its panel, as before: hold the key, or right-click it). It is the mixer's own polarity; the preamp's (Preamps window) is the hardware's.
+- **The Avid S1:**
+  - **User 3 (the "meter" key along the bottom) puts the preamp gains on the faders** - the motor faders then set each track's preamp gain and the dials the levels - and pressed again gives the faders back their levels. The S1's display says which for a moment. The S1's top-row keys (Inserts, Flip and the rest, apart from Bank and Nudge) never reach fermata - EuControl keeps them - so this is on User 3; the meter bridge is still Ctrl+B. Learn can move it to any other key.
+  - **The setup in the Mixer controller window** now has the step that was missing: adding fermata to EuControl's **Applications** list (without it the S1 lamp is green but the S1 does nothing), and to choose "Euphonix EuMidi1".
+  - **With no port chosen, fermata takes "Euphonix EuMidi1"** - the lowest-numbered EuControl port - not the first Windows lists (it took "Euphonix EuMidi11", which EuControl does not use for the S1).
+  - **The MIDI monitor can be seen again** on a 1080-line screen: the setup text takes only the room it needs, and the other keys sit in two columns when the window is wide enough.
+- Shared: the strips' polarity (`src/core/Mixer.h`, `src/core/AudioEngine.cpp`, saved as "polarity" by `src/core/Project.cpp` only when on - older projects read as off). fermata:Live 0.3.2 has the same key in its mixer. Also shared now, unchanged: `src/ui/ClosingLog.h` (fermata's closing log and closing safety net, used by fermata:Live 0.3.1).
+
+## 3.30.2
+fermata now lives in a new repository together with its new companion, fermata:Live (the live-concert recorder). Both programs are built from one shared core, so they always open each other's projects. **Nothing changes in how fermata works**: its code is the same as 3.30.1, built with the same settings.
+- **One build, two programs.** Every GitHub build now makes `Fermata.exe` (the download "Fermata-windows", as before) and `fermata-Live.exe` (a second download, "fermata-Live-windows").
+- **A compatibility check** runs with every GitHub build. It confirms that the two programs still agree on the project file, the sample rates and the code they share. If it fails, the build shows a red cross.
+- The old repository is left exactly as it was. The new one leaves out the stray copies of old files that had collected at its top (a `Fermata-3.5.0-...` folder, loose copies of five source files, an old core test and an old copy of the development notes). None of them was used by the build.
+
 ## 3.30.1
 The fourth code sweep: the code written since 3.27.1 (versions 3.28.0 to 3.30.0) read again by three reviewers, every finding verified and fixed. What it found:
 - **De-click over a selection with parts stacked in pitch** (a hole cut out of a box, a band taken out, two Shift boxes over one stretch) de-clicked the same stretch once per part, on the already mended sound, and in Noise mode a digital dropout found there was put back twice. De-click now works once per stretch of time the selection covers.

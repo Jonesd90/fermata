@@ -1,5 +1,6 @@
 #pragma once
 #include "AppContext.h"
+#include "MasterBusy.h"
 #include <map>
 #include <set>
 #include "../core/MasterExport.h"
@@ -97,6 +98,14 @@ private:
     void chooseStems();
     void refreshStemsButton();
     void layoutForms (juce::Rectangle<int> area);
+    // 3.40.0: the Atmos tab (fermata's own Dolby Atmos master files)
+    void buildAtmosTab();
+    void refreshAtmosControls();
+    void chooseAtmosBuses();
+    void chooseAtmosFolder();
+    void startAtmosExport();
+    void atmosFinished (const AtmosExportResult&);
+    void layoutAtmos (juce::Rectangle<int> area);
     void setBusy (bool);
     void chooseFolder (bool disc, bool forms = false);
     void applyGapToSelected (const juce::String& text);
@@ -113,9 +122,11 @@ private:
 
     AppContext& app;
     int view = 0;
-    juce::TextButton vmTab { "Virtual Master" }, ddpTab { "DDP builder" }, formTab { "Listening copy" };
+    juce::TextButton vmTab { "Virtual Master" }, ddpTab { "DDP" }, formTab { "Listening copy" }, atmosTab { "Atmos" };
     juce::Label renderCaption, tailCaption, renderNote;
     juce::ComboBox mixerBox, sourceBox, tailBox;
+    juce::ToggleButton prepareToggle { "Give plug-ins time to prepare" };      // 3.83.0: MasteringDef::prepareOn / prepareSeconds
+    juce::ComboBox prepareBox;
     std::vector<juce::Uuid> mixerIds, sourceIds;
     juce::String lastSignature;
     bool updating = false;
@@ -150,6 +161,17 @@ private:
     juce::TextEditor formFolderEditor;
     juce::TextButton formChoose { "Choose folder..." }, formExport { "Make listening copies" }, formShow { "Show in folder" };
     juce::ProgressBar formProgress;
+    juce::Label formEditorCaption; juce::TextEditor formEditorName;        // 3.61.0: the editor's name, shown with their replies in the copies
+    // ---- 3.40.0: the Atmos page
+    juce::Label atmosCaption, atmosIntro, atmosBusesCaption, atmosLfeUnit, atmosNotes, atmosFolderCaption, atmosStatus;
+    juce::TextButton atmosBusesButton, atmosChoose { "Choose folder..." }, atmosExport { "Export Atmos files" }, atmosShow { "Show in folder" };
+    juce::ToggleButton atmosLfeToggle, atmosDitherToggle;
+    juce::Slider atmosLfeSlider;
+    juce::TextEditor atmosFolderEditor;
+    double atmosProgressValue = 0.0;
+    juce::ProgressBar atmosProgress { atmosProgressValue };
+    std::unique_ptr<AtmosExportJob> atmosJob;
+    juce::File lastAtmosOutput;
 
     // ---- the DDP page
     std::unique_ptr<MasterListPanel> ddpList;
@@ -216,6 +238,11 @@ private:
     juce::Uuid selectedPiece() const { return view == 0 ? def().selectedItem : def().selectedClip; }
 
     std::unique_ptr<MasterExportJob> job;
+    // 3.74.0: only one thing renders the previews at a time (MasterBusy.h): this window holds the gate while it renders or exports, and waits
+    // while the Spectrogram Editing window renders the piece it measures
+    std::unique_ptr<masterbusy::Hold> busyHold;
+    void syncBusy() { const bool b = job != nullptr || renderJob != nullptr || atmosJob != nullptr; if (b != (busyHold != nullptr)) { if (b) busyHold = std::make_unique<masterbusy::Hold>(); else busyHold.reset(); } }
+    bool othersRendering() const { return masterbusy::holds() > (busyHold != nullptr ? 1 : 0); }
     std::unique_ptr<juce::FileChooser> chooser;
     juce::File lastOutput;
     bool lastWasDisc = false;

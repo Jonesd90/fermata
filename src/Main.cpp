@@ -10,17 +10,21 @@
 #include "ui/TakeDisplay.h"
 #include "ui/EditWindow.h"
 #include "ui/TrimWindow.h"
+#include "ui/TakeListWindow.h"
 #include "ui/MeterBridge.h"
 #include "ui/BounceWindow.h"
 #include "ui/MediaWindow.h"
 #include "ui/MasteringWindow.h"
+#include "ui/SpecEditWindow.h"
 #include "ui/Splash.h"
 #include "ui/BusyWindow.h"
+#include "ui/Video.h"
 #include "ui/RemoteControl.h"
 #include "ui/RecordMonitor.h"
 #include "ui/VideoExportWindow.h"
 #include "ui/AafExportWindow.h"
 #include "ui/VersionsWindow.h"
+#include "ui/ScoreWindow.h"
 #include "ui/Surface.h"
 #include "ui/SurfacePanel.h"
 #include "ui/PitchPipeWindow.h"
@@ -31,11 +35,16 @@
 #include "ui/HotKeysWindow.h"
 #include "ui/RecPrePanel.h"
 #include "ui/RxLink.h"
+#include "ui/WindowPlace.h"
 #if JUCE_WINDOWS
  #include <shlobj.h>
 #endif
 #include <csignal>
 #include "core/CrashReport.h"
+#include "ui/KeyMap.h"
+#if FERMATA_FIT_CHECK
+ #include "../tools/fit-check/FitCheckDriver.h"                              // (tools/fit-check.sh only: never in the program)
+#endif
 
 #ifndef FERMATA_VERSION_STRING
  #define FERMATA_VERSION_STRING "0.0.0"      // only when built without CMake
@@ -49,6 +58,18 @@ static juce::File logFolder() { return juce::File::getSpecialLocation (juce::Fil
     then the kind of crash, where, and the stack trace into the log file. */
 static void crashHandler (void* exceptionPointers)
 {
+    // 3.53.0: after the program has finished closing nothing of the person's is open any more. A library that fails while Windows unloads it
+    // (see crashreport::closingFinished) is noted in the log and the program is ended: no crash report, no "stopped working" box.
+    if (crashreport::closingHasFinished())
+    {
+        juce::String what;
+#if JUCE_WINDOWS
+        what = crashreport::describeException (exceptionPointers);
+#endif
+        logFolder().getChildFile ("fermata-log.txt").appendText ("After closing had finished, Windows reported an error while unloading the program"
+                                                                 + (what.isNotEmpty() ? " (" + what + ")" : juce::String()) + ". Nothing was open any more: this is not a crash.\n");
+        crashreport::endThisProcess();
+    }
     const auto report = crashreport::write (exceptionPointers, "crash");
     auto f = logFolder().getChildFile ("fermata-log.txt");
     juce::String text ("\n*** CRASH ***");
@@ -176,6 +197,7 @@ public:
             cr.configure (saved);                                                // the CPU cores kept for the audio (off unless switched on)
         }
         juce::Logger::writeToLog ("CPU cores: " + CoreReservation::get().statusText().replace ("\n", " "));
+        juce::Logger::writeToLog ("Video: read by " + video::systemName());                 // (3.68.0: "Windows Media Foundation", or "none in this build" when its file did not compile)
         ctx->showTakeWindow = [this] (const juce::Uuid& id) { openTakeWindow (id); };
         ctx->showMixer = [this] (const juce::Uuid& id) { openMixer (id); };
         ctx->showEdit = [this] (const juce::Uuid& id) { openEdit (id); };
@@ -201,8 +223,50 @@ public:
         ctx->showVideoExport = [this] (const juce::Uuid& editId, juce::Component* parent) { td::showVideoExport (*ctx, editId, parent); };
         ctx->showAafExport = [this] (const juce::Uuid& editId, juce::Component* parent) { td::showAafExport (*ctx, editId, parent); };
         ctx->showVersions = [this] (const juce::Uuid& editId, juce::Component* parent) { td::showVersions (*ctx, editId, parent); };
+        ctx->showTakeList = [this] (const juce::File& pdf)                    // 3.85.0: a new list opens a new window (one left open from another list goes)
+        {
+            windows.erase ("takelist");
+            showWindow ("takelist", "Import a take list", [this, pdf] { return new td::TakeListComponent (*ctx, pdf, td::takelist::parse (td::pdftext::read (pdf))); });
+        };
+        ctx->showScore = [this] (const juce::Uuid& editId)                 // 3.51.0: the edit's score
+        {
+            auto* e = ctx->project.findEdit (editId);
+            if (e == nullptr) return;
+            showWindow (score::windowKey (editId), "Score - " + e->name, [this, editId] { return new ScoreComponent (*ctx, editId); });
+        };
+        ctx->showVideo = [this] (const juce::Uuid& editId)                 // 3.68.0: the edit's video picture
+        {
+            auto* e = ctx->project.findEdit (editId);
+            if (e == nullptr) return;
+            showWindow (video::windowKey (editId), "Picture - " + e->name, [this, editId] { return video::makePicture (*ctx, editId); });
+        };
+        ctx->bringWindowOver = [this] (const juce::String& key, juce::Component* over)      // 3.68.0: "Bring the picture here" (a window left on another screen)
+        {
+            auto it = windows.find (key);
+            if (it == windows.end()) return;
+            auto* w = it->second.get();
+            if (juce::Desktop::getInstance().getKioskModeComponent() == w) juce::Desktop::getInstance().setKioskModeComponent (nullptr);
+            if (w->isMinimised()) w->setMinimised (false);
+            if (auto* a = place::anchor (over)) place::over (*w, a);
+            DockHub::get().show (w);
+        };
         ctx->windowIsOpen = [this] (const juce::String& key) { return windows.find (key) != windows.end(); };
         focusKeeper = std::make_unique<ToolWindow::FocusKeeper>();              // the keys never go dead after a text box lets go of the keyboard
+        {   // 3.69.0: the keys can be changed (HotKeys, Help menu): the key file in use is read, and a changed key is swapped for the standard one on
+            // its way into the windows (src/ui/KeyMap.h). The mixer and the other windows that hand their keys on count as the take or edit window
+            // they go to; R's job from every window is watched on the keyboard (AppContext::pollTransportKeys), so a key that does it is not handed on.
+            auto& km = keymap::KeyMap::get();
+            km.fallbackSection = "Everywhere";
+            km.forwardTarget = [] (juce::Component* top) -> juce::Component*
+            {
+                if (auto* tw = dynamic_cast<ToolWindow*> (top); tw != nullptr && tw->forwardKeys)
+                    if (auto* t = ToolWindow::lastTransportWindow(); t != nullptr && t != tw) return t->getContentComponent();
+                return nullptr;
+            };
+            km.setPolled ("Everywhere", keymap::parse ("R"));
+            km.setup();
+            keymap::Translator::get().install();
+        }
         globalKeyHook() = [this] (const juce::KeyPress& k)
         {
             if (! ctx->hasProject()) return false;                                   // (the program's keys do nothing until a project exists)
@@ -331,7 +395,33 @@ public:
         ctx->surface = surface.get();
         ctx->showAudioSettings = [this] { openAudioSettings(); };
         ctx->showMedia = [this] { openMedia(); };
-        ctx->showMastering = [this] { showWindow ("mastering", "Mastering", [this] { return new MasteringComponent (*ctx); }); };
+        ctx->showMastering = [this] { showWindow ("mastering", "Exports", [this] { return new MasteringComponent (*ctx); }); };       // (3.76.0: the Exports window; its key and its code keep the old name)
+        ctx->showMasteringNow = [this]                                      // 3.76.0: the top row's Mastering - the spectrogram window
+        {
+            const auto key = SpecEditComponent::windowKey();
+            if (auto it = windows.find (key); it != windows.end() && it->second != nullptr)      // open (or minimised) already: as it is, with the piece it has
+            {
+                showWindow (key, it->second->getName(), [this] { return new SpecEditComponent (*ctx, juce::Uuid::null()); });
+                return;
+            }
+            // not open: the piece of the edit window used last, else the first edit that has sound in it
+            juce::Uuid id;
+            if (const auto k = deskKeyFor ("editwin"); k.startsWith ("edit:")) id = juce::Uuid (k.fromFirstOccurrenceOf (":", false, false));
+            if (auto* e = ctx->project.findEdit (id); e == nullptr || e->isEmpty())
+            {
+                id = juce::Uuid::null();
+                for (auto& x : ctx->project.edits) if (! x->isEmpty()) { id = x->id; break; }
+            }
+            ctx->showSpecEdit (id);
+        };
+        ctx->showSpecEdit = [this] (const juce::Uuid& editId)             // 3.74.0: the Spectrogram Editing window (one; open already, it takes the piece)
+        {
+            const auto key = SpecEditComponent::windowKey();
+            auto* e = ctx->project.findEdit (editId);
+            showWindow (key, "Mastering" + (e != nullptr ? " - " + e->name : juce::String()), [this, editId] { return new SpecEditComponent (*ctx, editId); });      // (3.76.0: the window is called Mastering)
+            if (auto it = windows.find (key); it != windows.end())
+                if (auto* c = dynamic_cast<SpecEditComponent*> (it->second->getContentComponent())) c->setPiece (editId);
+        };
         ctx->showOrganiser = [this] { showWindow ("organiser", "Display Organiser", [this] { return new OrganiserComponent (*ctx); }); };
         ctx->showTakeDisplay = [this] { showWindow ("takedisplay", "Take Display", [this] { return new TakeDisplayControl (*ctx); }); };
         ctx->listWindows = [this]
@@ -451,19 +541,30 @@ public:
             if (it != windows.end()) if (auto* mc = dynamic_cast<MediaComponent*> (it->second->getContentComponent())) mc->selectFile (f);   // the window need not be in front
         };
         ctx->refreshTitles = [this] { refreshWindows(); };
-        busy::setAreaProvider ([this] { return mainWindow != nullptr && mainWindow->isVisible() ? mainWindow->getScreenBounds() : juce::Rectangle<int>(); });   // the "please wait" window sits over the main window
+        // the "please wait" window sits over the main window (3.67.0: over the window you clicked in, as every box does since 3.64.0 - the part of it
+        // that is on its screen; the main window when there is none)
+        busy::setAreaProvider ([this]
+        {
+            if (auto* a = place::anchor(); a != nullptr && a->isShowing())
+                if (const auto part = a->getScreenBounds().getIntersection (place::screenOf (a)); ! part.isEmpty()) return part;
+            return mainWindow != nullptr && mainWindow->isVisible() ? mainWindow->getScreenBounds() : juce::Rectangle<int>();
+        });
 
         // audio device: restore the last choice, otherwise prefer ASIO
         std::unique_ptr<juce::XmlElement> saved (ctx->props.getUserSettings()->getXmlValue ("audioDevice"));
         for (auto* type : ctx->devices.getAvailableDeviceTypes())
             juce::Logger::writeToLog ("Audio driver type available: " + type->getTypeName());
         juce::Logger::writeToLog ("Opening the saved / default audio device...");
-        auto err = ctx->devices.initialise (256, 256, saved.get(), true, {}, nullptr);
+        // 3.31.0: the device chosen last, and only that - if it cannot be opened, no other device is opened in its place (JUCE would open the default one):
+        // the device guard says so, and opens it by itself when it appears. With nothing saved yet (the first start), the default device, ASIO preferred.
+        auto err = ctx->devices.initialise (256, 256, saved.get(), saved == nullptr, {}, nullptr);
         if (saved == nullptr)
             for (auto* type : ctx->devices.getAvailableDeviceTypes())
                 if (type->getTypeName() == "ASIO") { ctx->devices.setCurrentAudioDeviceType ("ASIO", true); break; }
 
         juce::Logger::writeToLog ("Audio device init result: " + (err.isEmpty() ? juce::String ("OK") : err));
+        if (ctx->devices.getCurrentAudioDevice() == nullptr && saved != nullptr && err.isEmpty()) err = "it did not start";
+        ctx->deviceGuard->start (saved != nullptr ? err : juce::String());
         {
             juce::File toOpen;                                         // a project double-clicked in Explorer
             for (auto& a : juce::StringArray::fromTokens (commandLine, true))
@@ -490,12 +591,17 @@ public:
         }
         mainWindow->setVisible (true);
         mainWindow->setFullScreen (true);                              // opens maximised every time (the title bar and the taskbar still show); the size above is what "Restore" goes back to
+        place::Tracker::get().start (mainWindow.get());                // 3.64.0: every window and box from now on opens over the window you clicked in (WindowPlace.h)
         if (splash != nullptr)
             splash->startCountdown ([this] { juce::MessageManager::callAsync ([this] { splash.reset(); }); });
-        if (err.isNotEmpty()) showError ("Audio device", err + "\n\nOpen \"Audio settings\" to choose your ASIO device.");
+        if (err.isNotEmpty() && saved == nullptr) showError ("Audio device", err + "\n\nOpen Project > Audio settings to choose your ASIO device.");     // (3.31.0: the device saved but missing is the guard's message)
         announceCrashReports();
         rxWatcher = rxlink::makeWatcher (*ctx);                                  // 3.22.0 / 3.24.0: what is saved in a linked program (RX, Melodyne ...) comes back into the edits
         rxlink::askAtFirstStart (*ctx);                                          // (once: link the editing programs found on this computer?)
+       #if FERMATA_FIT_CHECK
+        fitCheck = std::make_unique<fitcheck::Driver> (*ctx, *mainWindow, juce::File (juce::SystemStats::getEnvironmentVariable ("FIT_CHECK_OUT", "/tmp/fit-check")));
+        fitCheck->start();                                                       // (tools/fit-check.sh only: the small-screen check)
+       #endif
     }
 
     /** 3.14.0: crash or freeze reports written since the last start are mentioned once (in the log, and in a message after the splash). */
@@ -547,9 +653,11 @@ public:
                                 logFolder().getChildFile ("fermata-log.txt"));                                     // hangs is ended (see ClosingWatchdog)
         CoreReservation::get().shutdown();                                       // other programs are given all the cores back
         closing::step ("CPU cores handed back");
+        keymap::Translator::get().uninstall();                                    // (3.69.0)
         windows.clear();
         audioSettings.reset();                                                    // (3.27.1: before the AppContext - its device chooser lets go of the device manager in its destructor)
         closing::step ("windows closed");
+        place::Tracker::get().stop();
         mainWindow.reset();
         closing::step ("main window closed");
         ctx.reset();
@@ -560,8 +668,13 @@ public:
         lookAndFeel.reset();
         closing::end();
         ClosingWatchdog::finished();
+        CoreReservation::keepAwake (false);
+        crashreport::closingFinished();                                          // 3.53.0: from here on nothing Windows reports is a crash (see the crash handler)
+        const bool endHere = pdfpages::everUsed();
+        if (endHere) juce::Logger::writeToLog ("Closing: a score was shown in this run, so the program ends here (Windows' PDF reader fails in its own tidying-up when it is unloaded the ordinary way)");
         juce::Logger::setCurrentLogger (nullptr);
         fileLogger.reset();
+        if (endHere) crashreport::endThisProcess();
     }
 
     void systemRequestedQuit() override
@@ -745,6 +858,11 @@ private:
         if (stayInFront != nullptr) return;                                          // not open, and the user is working elsewhere: do not open it (the work is already in the project)
         juce::Component* content = make();
         if (key == "organiser" || key == "takedisplay" || key == "bridge" || key == "pitchpipe" || key == "click" || key == "align") content = new CornerStripHost (content);     // (their pin and sun / moon buttons get a strip of their own)
+        // 3.71.0: every window's contents scroll when the window is too small for them (FitLayout.h) - except those that look after a small window
+        // themselves: a take or edit window (its timeline), a mixer (its strips), the video picture and the score (they just get smaller)
+        if (key.startsWith ("take:") || key.startsWith ("edit:") || key.startsWith ("mixer:") || key.startsWith ("video:") || key.startsWith ("score:") || key == "bridge"
+            || key == "specedit")                                        // (3.74.0: the Spectrogram Editing window - its waveform and meters take what room there is)
+            fit::markSelfFitting (*content);
         auto w = std::make_unique<ToolWindow> (title, [this, key] (ToolWindow*)
         {
             if (! transportWindowMayClose (key)) return;
@@ -758,29 +876,41 @@ private:
         if (auto* host = dynamic_cast<CornerStripHost*> (content)) host->content->setWantsKeyboardFocus (true);
         w->setIcon (makeFermataIcon (256));
         w->isTransportWindow = key.startsWith ("take:") || key.startsWith ("edit:");
-        w->forwardKeys = key.startsWith ("mixer:") || key.startsWith ("scope:") || key == "bridge" || key == "media" || key == "takedisplay" || key == "organiser" || key == "pitchpipe" || key == "click" || key == "align" || key == "hotkeys";
+        w->forwardKeys = key.startsWith ("video:") || key.startsWith ("mixer:") || key.startsWith ("scope:") || key == "bridge" || key == "media" || key == "takedisplay" || key == "organiser" || key == "pitchpipe" || key == "click" || key == "align" || key == "hotkeys" || key.startsWith ("score:");
         juce::Rectangle<int> mixerRemembered;                                         // a mixer's size when it was last closed (put back by fitWindowToStrips)
-        {   // where it was left last time (kept in the project), or else centred; never wider than the screen, nor taller
+        {   // where it was left last time (kept in the project), or else over the window you clicked in; never wider than the screen, nor taller.
+            // 3.64.0: the remembered place only when it is on the same screen as the window you clicked in (a place on the other screen - which may be
+            // a fibre box that shows nothing - is not used), and a new window opens over that window (it was centred on Windows' main screen).
             const auto& displays = juce::Desktop::getInstance().getDisplays();
-            const auto area = (mainWindow != nullptr ? displays.getDisplayForRect (mainWindow->getBounds()) : displays.getPrimaryDisplay())->userArea;
+            auto* anchor = place::anchor();
+            const auto area = place::screenOf (anchor != nullptr ? anchor : mainWindow.get());
             juce::Rectangle<int> saved;
             if (auto sit = ctx->project.windowBounds.find (key); sit != ctx->project.windowBounds.end()) saved = juce::Rectangle<int>::fromString (sit->second);
             bool onScreen = false;                                                   // a remembered place counts only if its title bar can still be reached
             for (auto& d : displays.displays) if (d.userArea.intersects (juce::Rectangle<int> (saved.getX() + 20, saved.getY() - 10, 120, 30))) onScreen = true;
             const bool isMixer = key.startsWith ("mixer:");
-            if (saved.getWidth() >= 120 && saved.getHeight() >= 80 && onScreen)
+            // 3.68.0: the video picture goes back where it was left on ANY screen - it is often meant for the other one (a television, a projector),
+            // as the Take Display's screens are. The first time, it opens over the window you clicked in; "Bring the picture here" (the Video key's
+            // menu) fetches it from a screen that shows nothing.
+            const bool ownScreen = key.startsWith ("video:");
+            if (ownScreen) place::ownPlace (*w);
+            if (saved.getWidth() >= 120 && saved.getHeight() >= 80 && onScreen && (ownScreen || place::sameScreen (saved, anchor)))
             {
                 if (isMixer) { w->setTopLeftPosition (saved.getPosition()); mixerRemembered = saved; }     // a mixer: its size is put back once it knows its strips (below)
                 else w->setBounds (saved);
             }
             else
             {
-                const bool mixer = key.startsWith ("mixer:");
-                w->setSize (juce::jmin (w->getWidth(), area.getWidth() - 20), mixer ? w->getHeight() : juce::jmin (w->getHeight(), area.getHeight() - 100));
-                w->centreWithSize (w->getWidth(), w->getHeight());
-                if (mixer) w->setTopLeftPosition (w->getX(), juce::jmax (w->getY(), area.getY() + 44));
+                const bool sizeKnown = saved.getWidth() >= 120 && saved.getHeight() >= 80;          // (a remembered place on another screen: its size still, on this one)
+                if (isMixer && sizeKnown) mixerRemembered = saved.withPosition (0, 0);
+                if (! isMixer && sizeKnown) w->setSize (saved.getWidth(), saved.getHeight());
+                w->setSize (juce::jmin (w->getWidth(), area.getWidth() - 20), isMixer ? w->getHeight() : juce::jmin (w->getHeight(), area.getHeight() - 100));
+                if (anchor != nullptr) place::over (*w, anchor);
+                else w->centreWithSize (w->getWidth(), w->getHeight());
+                if (isMixer) w->setTopLeftPosition (w->getX(), juce::jmax (w->getY(), area.getY() + 44));
             }
         }
+        if (! key.startsWith ("video:")) fit::keepOnScreen (*w, place::anchor());      // 3.71.0: never bigger than the screen, all of it on it (a remembered size from a bigger screen too)
         const bool owned = mainWindow != nullptr && makeOwnedBy (*w, *mainWindow);
         w->setVisible (true);
         if (auto* mc = dynamic_cast<MixerComponent*> (content)) mc->fitWindowToStrips (mixerRemembered);    // (the size it was left at, within the screen)
@@ -941,7 +1071,11 @@ private:
         {
             it->second->setAlwaysOnTop (true);                 // floats above the other windows (of every program)
             bridgeTop = std::make_unique<StayOnTop> (*it->second);
-            if (ctx->project.windowBounds.find (key) == ctx->project.windowBounds.end()) { it->second->setSize (1100, 420); it->second->setTopLeftPosition (20, 20); }
+            if (ctx->project.windowBounds.find (key) == ctx->project.windowBounds.end())
+            {
+                const auto a = place::screenOf (place::anchor());               // (3.64.0: the top left of the screen you are working on, not of Windows' main screen)
+                it->second->setSize (juce::jmin (1100, a.getWidth() - 40), 420); it->second->setTopLeftPosition (a.getX() + 20, a.getY() + 20);
+            }
         }
     }
     /** The Recording monitor (3.2.0): the three lamps and the take's events, floating above every window like the meter bridge. */
@@ -954,7 +1088,11 @@ private:
         {
             it->second->setAlwaysOnTop (true);
             recMonTop = std::make_unique<StayOnTop> (*it->second);
-            if (ctx->project.windowBounds.find (key) == ctx->project.windowBounds.end()) it->second->setTopLeftPosition (40, 60);
+            if (ctx->project.windowBounds.find (key) == ctx->project.windowBounds.end())
+            {
+                const auto a = place::screenOf (place::anchor());               // (3.64.0: as the meter bridge)
+                it->second->setTopLeftPosition (a.getX() + 40, a.getY() + 60);
+            }
         }
     }
     // ---- the Stream Deck + XL's window keys
@@ -985,6 +1123,7 @@ private:
             if (ctx->project.findEdit (id) == nullptr) id = ctx->project.edits.empty() ? juce::Uuid::null() : ctx->project.edits.front()->id;
             return id.isNull() ? juce::String() : "edit:" + id.toString();
         }
+        if (what == "mastering") return SpecEditComponent::windowKey();       // (3.76.0: a controller's Mastering key is the top row's - the spectrogram window)
         if (what != "take") return what;              // "bridge", "pitchpipe", "click", "media" ... are their own keys
         const auto id = deskTakeWindowId();
         return id.isNull() ? juce::String() : "take:" + id.toString();
@@ -1037,7 +1176,7 @@ private:
             else if (what == "takedisplay") ctx->showTakeDisplay();
             else if (what == "organiser") ctx->showOrganiser();
             else if (what == "media") openMedia();
-            else if (what == "mastering") ctx->showMastering();
+            else if (what == "mastering") ctx->showMasteringNow();
             return;
         }
         if (what == "minimiseall") minimiseAllButMain();
@@ -1086,7 +1225,7 @@ private:
     {
         if (ctx->project.findEdit (id) == nullptr) return;
         if (stayInFront == nullptr) recentEdit = id;
-        showWindow ("edit:" + id.toString(), "Edit - " + ctx->project.findEdit (id)->name, [this, id] { return new EditWindowComponent (*ctx, id); }, stayInFront);     // (3.16.0: its name, also on the taskbar when minimised)
+        showWindow ("edit:" + id.toString(), "Edit - " + ctx->project.findEdit (id)->versionTitle (ctx->project.findEdit (id)->versionNumber()), [this, id] { return new EditWindowComponent (*ctx, id); }, stayInFront);     // (3.16.0: its name, also on the taskbar when minimised; 3.42.0: with its version)
     }
     void openTrim (const juce::Uuid& editId, const juce::Uuid& regionId, bool atEnd)
     {
@@ -1171,7 +1310,11 @@ private:
         {
             auto r = getLocalBounds().reduced (8);
             auto bottom = r.removeFromBottom (40);
-            preLength.setBounds (r.removeFromBottom (34).removeFromLeft (PreLengthControl::kWidth).reduced (3, 2));
+            {   // (3.71.0: the note beside the pre-take length, where it has room for its words - beside the buttons it had a third of them)
+                auto pre = r.removeFromBottom (34);
+                preLength.setBounds (pre.removeFromLeft (PreLengthControl::kWidth).reduced (3, 2));
+                note.setBounds (pre.withTrimmedLeft (10));
+            }
             if (rateNote.isVisible()) rateNote.setBounds (r.removeFromBottom (44));
             selector.setBounds (r);
             close.setBounds (bottom.removeFromRight (110).reduced (3));
@@ -1179,7 +1322,6 @@ private:
             scan.setBounds (bottom.removeFromLeft (118).reduced (3));
             pluginList.setBounds (bottom.removeFromLeft (92).reduced (3));
             cpuCores.setBounds (bottom.removeFromLeft (104).reduced (3));
-            note.setBounds (bottom);
         }
         AppContext& app;
         juce::AudioDeviceSelectorComponent selector;
@@ -1198,7 +1340,8 @@ private:
         });
         dw->setContentOwned (new CornerStripHost (new AudioSettingsPanel (*ctx, [this] { juce::MessageManager::callAsync ([this] { audioSettings.reset(); }); })), true);
         dw->setResizable (false, false);
-        dw->centreWithSize (dw->getWidth(), dw->getHeight());
+        if (auto* a = place::anchor()) place::over (*dw, a);                    // 3.64.0: over the window you clicked in (it was centred on Windows' main screen)
+        else dw->centreWithSize (dw->getWidth(), dw->getHeight());
         if (mainWindow != nullptr) makeOwnedBy (*dw, *mainWindow);
         dw->setVisible (true);
         audioSettings.reset (dw);
@@ -1218,7 +1361,17 @@ private:
             else if (key.startsWith ("edit:") || key.startsWith ("trim:"))       // (3.16.0: titled with the edit's name, kept up to date)
             {
                 if (auto* e = ctx->project.findEdit (juce::Uuid (key.fromFirstOccurrenceOf (":", false, false))))
-                    w->setName ((key.startsWith ("edit:") ? "Edit - " : "Trim - ") + e->name);
+                    w->setName ((key.startsWith ("edit:") ? "Edit - " + e->versionTitle (e->versionNumber()) : "Trim - " + e->name));     // (3.42.0: the edit window says which version: "Edit - The Lion - Edit 2 - More reverb")
+                else dead.push_back (key);
+            }
+            else if (key.startsWith ("score:"))                                   // 3.51.0: an edit's score goes when the edit goes
+            {
+                if (auto* e = ctx->project.findEdit (juce::Uuid (key.fromFirstOccurrenceOf (":", false, false)))) w->setName ("Score - " + e->name);
+                else dead.push_back (key);
+            }
+            else if (key.startsWith ("video:"))                                   // 3.68.0: and its video picture
+            {
+                if (auto* e = ctx->project.findEdit (juce::Uuid (key.fromFirstOccurrenceOf (":", false, false)))) w->setName ("Picture - " + e->name);
                 else dead.push_back (key);
             }
             else if (key.startsWith ("scope:"))
@@ -1249,6 +1402,9 @@ private:
     std::unique_ptr<RemoteControlServer> remoteServer;       // the control port for a Stream Deck (127.0.0.1 only)
     std::unique_ptr<SurfaceController> surface;              // the Avid S1 / Mackie Control surface (MIDI)
     std::unique_ptr<ToolWindowMain> mainWindow;
+   #if FERMATA_FIT_CHECK
+    std::unique_ptr<fitcheck::Driver> fitCheck;
+   #endif
     std::unique_ptr<ToolWindow::FocusKeeper> focusKeeper;
     std::map<juce::String, std::unique_ptr<ToolWindow>> windows;
     std::unique_ptr<StayOnTop> bridgeTop;                    // keeps the meter bridge in front of everything (see StayOnTop)

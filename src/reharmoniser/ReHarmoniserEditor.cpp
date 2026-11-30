@@ -1,7 +1,11 @@
 #include "ReHarmoniserEditor.h"
+#include "../core/SpectralPicture.h"        // 3.37.0: fermata's sharp (ReTouch) picture, and the count of the cores it may use
+#include "../ui/KeyMap.h"                 // 3.69.0: the ReHarmoniSer's keys can be changed (HotKeys)
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numeric>
+#include <thread>
 
 namespace rehar
 {
@@ -117,21 +121,33 @@ public:
 } // namespace
 
 // ================================================================================================== the background worker
+/** One job on a thread of its own (3.45.1). The editor keeps the job it started last and lets go of it with release() - when it starts the next job, and
+    when it closes: the work is asked to stop, what it would report is dropped, and the job deletes itself once its thread has finished (at once if it
+    has). So the main thread never waits for a job. Before, closing the window - or starting a job while one ran - waited on the main thread, up to a
+    minute, for the running job to notice that it should stop; an analysis that looks at that only now and then froze Fermata until it did (a freeze
+    report of 9 November 2026). A new job still never runs beside the one before it: its thread first waits, on its own, for that one to end. */
 class ReHarmoniserEditor::Worker : private juce::Thread
 {
 public:
-    Worker() : juce::Thread ("Re-HarmoniSer job"), gen (std::make_shared<std::atomic<int>> (0)) {}
-    ~Worker() override { cancelFlag = true; ++(*gen); stopThread (60000); }
-    void start (std::function<juce::String (Worker&)> w, std::function<void (const juce::String&)> d)
+    using Work = std::function<juce::String (Worker&)>;
+    using Done = std::function<void (const juce::String&)>;
+    /** Starts the work on a new thread, after 'previous' (the job started before it, or null) has ended. Message thread. */
+    static Worker* launch (Work w, Done d, const Worker* previous)
     {
-        cancelFlag = true; ++(*gen); stopThread (60000);
-        work = std::move (w); done = std::move (d); myGen = gen->load(); cancelFlag = false; frac = 0.0;
-        { juce::ScopedLock l (lock); stageText.clear(); }
-        startThread();
+        auto* j = new Worker (std::move (w), std::move (d), previous != nullptr ? previous->ended : nullptr);
+        j->startThread();
+        return j;
+    }
+    /** The editor lets go of the job: see the class. Message thread. */
+    void release()
+    {
+        cancelFlag = true; *wanted = false;
+        const juce::ScopedLock sl (endLock);
+        released = true;
+        if (finished || ! isThreadRunning()) deleteSoon();
     }
     void cancel() { cancelFlag = true; }
     bool cancelled() const { return cancelFlag.load(); }
-    bool running() const { return isThreadRunning(); }
     double progress() const { return frac.load(); }
     juce::String stage() const { juce::ScopedLock l (lock); return stageText; }
     Hooks hooks()
@@ -142,20 +158,40 @@ public:
         return h;
     }
 private:
+    Worker (Work w, Done d, std::shared_ptr<juce::WaitableEvent> before)
+        : juce::Thread ("Re-HarmoniSer job"), work (std::move (w)), done (std::move (d)), previous (std::move (before)) {}
+    ~Worker() override { cancelFlag = true; stopThread (10000); }        // (only once run() has returned, or never ran: see release)
     void run() override
     {
         juce::String err;
-        try { err = work (*this); }
-        catch (const Cancelled&) { err = "Cancelled."; }
-        catch (const std::exception& e) { err = e.what(); }
-        catch (...) { err = "Something went wrong."; }
-        auto g = gen; const int my = myGen; auto cb = done;
-        juce::MessageManager::callAsync ([g, my, cb, err] { if (g->load() == my && cb) cb (err); });
+        if (previous != nullptr && ! previous->wait (0))                  // the job before this one is let go but may still be stopping: it ends first -
+        {                                                                 // always, even when this one is let go too (or the one after would not wait)
+            { juce::ScopedLock l (lock); stageText = "Waiting for the last job to stop"; }
+            previous->wait (-1);
+        }
+        previous = nullptr;
+        if (cancelFlag.load()) err = "Cancelled.";
+        else
+        {
+            try { err = work (*this); }
+            catch (const Cancelled&) { err = "Cancelled."; }
+            catch (const std::exception& e) { err = e.what(); }
+            catch (...) { err = "Something went wrong."; }
+        }
+        auto w = wanted; auto cb = done;
+        juce::MessageManager::callAsync ([w, cb, err] { if (w->load() && cb) cb (err); });     // (dropped when the editor has let go of this job)
+        ended->signal();
+        const juce::ScopedLock sl (endLock);
+        finished = true;
+        if (released) deleteSoon();                                       // (the editor has let go: nothing else will)
     }
-    std::function<juce::String (Worker&)> work; std::function<void (const juce::String&)> done;
-    std::shared_ptr<std::atomic<int>> gen; int myGen = 0;
-    std::atomic<bool> cancelFlag { false }; std::atomic<double> frac { 0.0 };
+    void deleteSoon() { juce::MessageManager::callAsync ([this] { delete this; }); }
+    Work work; Done done;
+    std::shared_ptr<juce::WaitableEvent> previous, ended = std::make_shared<juce::WaitableEvent> (true);
+    std::shared_ptr<std::atomic<bool>> wanted = std::make_shared<std::atomic<bool>> (true);
+    std::atomic<bool> cancelFlag { false }, finished { false }; std::atomic<double> frac { 0.0 };
     juce::CriticalSection lock; juce::String stageText;
+    juce::CriticalSection endLock; bool released = false;                // (release() and the end of run(): whichever comes second deletes the job)
 };
 
 // ================================================================================================== the spectrogram view
@@ -216,7 +252,8 @@ class ReHarmoniserEditor::View : public juce::Component
 public:
     static constexpr int kKeys = 58, kRuler = 22;
     static constexpr double kDefaultHue = 0.083;                // the amber of the original (0..1 round the colour wheel)
-    explicit View (ReHarmoniserEditor& o) : ed (o) { setHue (kDefaultHue, false); }
+    explicit View (ReHarmoniserEditor& o) : ed (o) { setHue (kDefaultHue, false); sharpTimer.v = this; }
+    ~View() override { sharpTimer.stopTimer(); if (sharpCancel != nullptr) sharpCancel->store (true); }
     /** The colour scheme of the picture, from one hue (the wheel in the View block): quiet = nearly black with a tint of the hue, loud = the hue at full
         strength and then almost white. Any hue is possible, it moves smoothly. */
     void setHue (double hue, bool redraw = true)
@@ -293,8 +330,45 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
     ReHarmoniserEditor& ed; juce::Image image; std::array<juce::Colour, 256> lut;
-    enum class Mode { none, box, edge, keys, ruler, brush } mode = Mode::none;
-    juce::Point<int> downPos, lastStroke; double anchorT = 0, anchorM = 0, panM0 = 0, panM1 = 0; bool moved = false;
+
+    // ---- 3.37.0: the sharp picture - fermata's ReTouch picture ("reassigned": every bit of the sound moved to the moment and the pitch it belongs to,
+    //      so notes are thin lines and attacks sharp), made for exactly what is in view at the size it is shown, from the channels at the analysis rate,
+    //      added up at the See mixer's levels as the quick one is. The quick picture (made once for the whole audio) shows until it is ready.
+    struct SharpKey
+    {
+        double t0 = 0, t1 = 0, m0 = 0, m1 = 0, a4 = 0; int w = 0, h = 0, detail = 0; Vec gains; const void* src = nullptr;
+        bool operator== (const SharpKey& o) const
+        {
+            return t0 == o.t0 && t1 == o.t1 && m0 == o.m0 && m1 == o.m1 && a4 == o.a4 && w == o.w && h == o.h && detail == o.detail && gains == o.gains && src == o.src;
+        }
+    };
+    static constexpr float kSharpLift = 0.0f;     // (dB, on top of the quick picture's scale)
+    static constexpr double kSharpSoftenY = 1.0, kSharpSoftenX = 0.6;         // (pixels: see softenSharp)
+    SharpKey keyNow (juce::Rectangle<int> pl) const
+    {
+        SharpKey k; k.t0 = vt0; k.t1 = vt1; k.m0 = vm0; k.m1 = vm1; k.a4 = ed.a4; k.w = pl.getWidth(); k.h = pl.getHeight(); k.detail = ed.detailMode;
+        k.gains = ed.seeGainsLin(); k.src = ed.spec.get();
+        return k;
+    }
+    /** 3.38.0: the same view but for its time (moved along, the same span): the picture's shared columns can move with it. */
+    static bool sameButTime (const SharpKey& a, const SharpKey& b)
+    {
+        return std::abs ((a.t1 - a.t0) - (b.t1 - b.t0)) <= 1.0e-9 * (b.t1 - b.t0) && a.m0 == b.m0 && a.m1 == b.m1 && a.a4 == b.a4 && a.w == b.w && a.h == b.h
+            && a.detail == b.detail && a.gains == b.gains && a.src == b.src;
+    }
+    void carrySharp (const SharpKey& key);
+    void startSharp();
+    td::DetailPicture sharp, sharpRaw; SharpKey sharpKey, wantKey; bool haveSharp = false;     // (sharpRaw: before softenSharp - 3.38.0, so a strip can join it)
+    int staleC0 = 0, staleC1 = 0;                // 3.38.0: the sharp picture's columns still to make (the quick picture shows there meanwhile)
+    std::shared_ptr<std::atomic<bool>> sharpCancel;
+    struct SharpTimer : juce::Timer { View* v = nullptr; void timerCallback() override { stopTimer(); if (v != nullptr) v->startSharp(); } } sharpTimer;
+
+    enum class Mode { none, box, edge, keys, ruler, rulerPan, brush } mode = Mode::none;
+    juce::Point<int> downPos, lastStroke; double anchorT = 0, anchorM = 0, panM0 = 0, panM1 = 0, panT0 = 0, panT1 = 0; bool moved = false;
+    /** 3.43.0: on the playhead's white triangle in the ruler (it drags the playhead; the rest of the ruler drags the view along). */
+    bool onCueHandle (int x) const { return ed.cueT >= vt0 && ed.cueT <= vt1 && std::abs (x - tX (ed.cueT)) <= 7; }
+    /** 3.43.0: zoomed in, so there is somewhere to move along to. */
+    bool canPanTime() const { return vt1 - vt0 < juce::jmax (0.1, ed.dur) - 1.0e-6; }
     /** The box's edge handles: which edge(s) of the note box the mouse is on (bit 1 left, 2 right, 4 top, 8 bottom), or 0. */
     int edgeAt (juce::Point<int> p) const;
     int edgeDrag = 0;                             // the edge(s) being dragged
@@ -308,6 +382,28 @@ void ReHarmoniserEditor::View::rebuildImage (juce::Rectangle<int> pl)
     const auto& mx = *ed.mix;
     image = juce::Image (juce::Image::RGB, W, H, false);
     juce::Image::BitmapData bd (image, juce::Image::BitmapData::writeOnly);
+    const float add = (float) (gainDb / 70.0 * 255.0);
+    // 3.37.0: the sharp picture of exactly this view, when it is ready (on the same scale as the quick one: 0..255 over the 70 dB below its top)
+    const auto key = keyNow (pl);
+    if (haveSharp && ! (sharpKey == key) && sameButTime (sharpKey, key)) carrySharp (key);      // 3.38.0: moved along - the shared columns go with it
+    const bool useSharp = haveSharp && sharpKey == key && sharp.valid() && sharp.w == W && sharp.h == H;
+    const bool complete = useSharp && staleC1 <= staleC0;
+    if (useSharp)
+    {
+        const float lo = (float) (ed.refDb - 70.0);
+        for (int y = 0; y < H; ++y)
+        {
+            const float* row = sharp.db.data() + (size_t) y * (size_t) W;
+            for (int x = 0; x < W; ++x)
+            {
+                if (x >= staleC0 && x < staleC1) continue;                         // (still to make: the quick picture, below)
+                const float v = (row[x] + kSharpLift - lo) / 70.0f * 255.0f;
+                bd.setPixelColour (x, y, lut[(size_t) juce::jlimit (0, 255, (int) ((juce::jlimit (0.0f, 255.0f, v) - 128.0f) * (float) contrast + 128.0f + add))]);
+            }
+        }
+        if (complete) return;
+    }
+    if (! complete && ! (wantKey == key)) { wantKey = key; sharpTimer.startTimer (180); }        // (asked for once the view has stopped moving)
     std::vector<int> b0 ((size_t) H); std::vector<float> fr ((size_t) H);
     for (int y = 0; y < H; ++y)
     {
@@ -316,9 +412,9 @@ void ReHarmoniserEditor::View::rebuildImage (juce::Rectangle<int> pl)
         if (bp < 0.0 || bp >= (double) mx.nb - 1.0) { b0[(size_t) y] = -1; continue; }
         b0[(size_t) y] = (int) bp; fr[(size_t) y] = (float) (bp - std::floor (bp));
     }
-    const float add = (float) (gainDb / 70.0 * 255.0);
     for (int x = 0; x < W; ++x)
     {
+        if (useSharp && ! (x >= staleC0 && x < staleC1)) continue;                 // (3.38.0: the sharp picture is there)
         const double t = vt0 + ((double) x + 0.5) / (double) W * (vt1 - vt0);
         const size_t f = (size_t) juce::jlimit (0, (int) mx.nf - 1, (int) (t / mx.hopSec));
         const uint8_t* col = mx.v.data() + f * mx.nb;
@@ -330,6 +426,119 @@ void ReHarmoniserEditor::View::rebuildImage (juce::Rectangle<int> pl)
             bd.setPixelColour (x, y, lut[(size_t) juce::jlimit (0, 255, (int) ((v - 128.0f) * (float) contrast + 128.0f + add))]);
         }
     }
+}
+
+/** 3.37.0: the sharp picture softened a little (its energy spread over a pixel or two, more up and down than across). It is made one pixel per point,
+    and with 15 to 25 rows to a semitone here its lines would be one row thin - too faint to read at a glance (the ReTouch window's pitch scale has a
+    few rows to a semitone). Low down the analysis points are several rows apart, and an attack would show as a row of beads: there it is spread over
+    a part of that gap ('binHz' apart, the picture's pitch scale even semitones from fLo to fHi). The pitch still shows to a few cents. */
+static void softenSharp (td::DetailPicture& p, double binHz, double sigmaY, double sigmaX)
+{
+    const int W = p.w, H = p.h;
+    std::vector<float> a ((size_t) W * (size_t) H), b (a.size());
+    for (size_t i = 0; i < a.size(); ++i) a[i] = p.db[i] <= -199.0f ? 0.0f : std::pow (10.0f, p.db[i] / 10.0f);
+    auto kernel = [] (double sigma)                                              // (a Gaussian, summing to 1)
+    {
+        const int r = juce::jmax (1, (int) std::ceil (3.0 * sigma));
+        std::vector<float> k ((size_t) (2 * r + 1)); float sum = 0.0f;
+        for (int i = -r; i <= r; ++i) { k[(size_t) (i + r)] = (float) std::exp (-0.5 * i * i / (sigma * sigma)); sum += k[(size_t) (i + r)]; }
+        for (auto& v : k) v /= sum;
+        return k;
+    };
+    const double lnSpan = std::log (juce::jmax (1.0001, p.axis.fHi / p.axis.fLo));
+    for (int y = 0; y < H; ++y)                                                  // up and down: each row its own spread
+    {
+        const double hz = p.axis.fLo * std::exp ((1.0 - (double) y / (double) juce::jmax (1, H - 1)) * lnSpan);
+        const double rowsPerBin = binHz * (double) (H - 1) / (hz * lnSpan);
+        const auto ky = kernel (juce::jlimit (sigmaY, 3.5, 0.4 * rowsPerBin));
+        const int ry = (int) ky.size() / 2;
+        for (int x = 0; x < W; ++x)
+        {
+            float v = 0.0f;
+            for (int i = -ry; i <= ry; ++i) { const int yy = juce::jlimit (0, H - 1, y + i); v += ky[(size_t) (i + ry)] * a[(size_t) yy * (size_t) W + (size_t) x]; }
+            b[(size_t) y * (size_t) W + (size_t) x] = v;
+        }
+    }
+    const auto kx = kernel (sigmaX); const int rx = (int) kx.size() / 2;
+    for (int y = 0; y < H; ++y)                                                  // across
+    {
+        const float* row = b.data() + (size_t) y * (size_t) W;
+        for (int x = 0; x < W; ++x)
+        {
+            float v = 0.0f;
+            for (int i = -rx; i <= rx; ++i) v += kx[(size_t) (i + rx)] * row[juce::jlimit (0, W - 1, x + i)];
+            p.db[(size_t) y * (size_t) W + (size_t) x] = v > 1.0e-20f ? 10.0f * std::log10 (v) : -200.0f;
+        }
+    }
+}
+
+/** 3.38.0: the view moved along (the same span): the picture's columns it shares with the new view move with it (exactly as they would be made again -
+    td::picture::firstColumn), and only the strip it uncovers is made (startSharp). */
+void ReHarmoniserEditor::View::carrySharp (const SharpKey& key)
+{
+    const int W = sharp.w, H = sharp.h;
+    const juce::int64 k = td::picture::firstColumn (key.t0, key.t1, W) - td::picture::firstColumn (sharpKey.t0, sharpKey.t1, W);
+    if (k <= -W || k >= W || ! sharpRaw.valid()) { haveSharp = false; return; }       // (nothing shared: made again)
+    if (k != 0)
+    {
+        const int n = W - (int) std::abs (k);
+        for (auto* p : { &sharp, &sharpRaw })
+            for (int r = 0; r < H; ++r)
+            {
+                float* row = p->db.data() + (size_t) r * (size_t) W;
+                if (k > 0) std::copy (row + k, row + W, row); else std::copy_backward (row, row + n, row + W);
+            }
+        if (staleC1 > staleC0) { staleC0 = juce::jlimit (0, W, staleC0 - (int) k); staleC1 = juce::jlimit (0, W, staleC1 - (int) k); }
+        const int a = k > 0 ? n : 0, b = k > 0 ? W : (int) -k;
+        if (staleC1 <= staleC0) { staleC0 = a; staleC1 = b; } else { staleC0 = juce::jmin (staleC0, a); staleC1 = juce::jmax (staleC1, b); }
+    }
+    sharp.t0 = sharpRaw.t0 = key.t0; sharp.t1 = sharpRaw.t1 = key.t1;
+    sharpKey = key;
+}
+
+void ReHarmoniserEditor::View::startSharp()
+{
+    auto sp = ed.spec;
+    const auto key = wantKey;
+    if (sp == nullptr || sp->low.empty() || sp->sr2 < 8000 || key.w < 2 || key.h < 2 || key.src != sp.get()) return;
+    // 3.38.0: only the strip a move uncovered, when the rest of the picture is this view's: it joins the picture before (made without the softening)
+    const bool part = haveSharp && sharpKey == key && sharpRaw.valid() && staleC1 > staleC0;
+    auto base = part ? std::make_shared<td::DetailPicture> (sharpRaw) : nullptr;
+    td::picture::RenderPart rp; if (part) { rp.c0 = staleC0; rp.c1 = staleC1; }
+    if (sharpCancel != nullptr) sharpCancel->store (true);
+    auto cancel = std::make_shared<std::atomic<bool>> (false); sharpCancel = cancel;
+    td::PictureAxis ax; ax.fLo = midiHz (key.m0, key.a4); ax.fHi = midiHz (key.m1, key.a4); ax.warp = 1.0; ax.mel = false;   // (even semitones, as this picture is)
+    td::PictureOptions opt; opt.sumTracks = true;
+    opt.detail = key.detail == 0 ? 0.0 : (key.detail == 2 ? 1.0 : 0.5);              // the Detail box: Pitch = a longer window, Time = a shorter one
+    for (double g : key.gains) opt.trackGain.push_back ((float) g);
+    juce::Component::SafePointer<View> self (this);
+    std::thread ([sp, key, ax, opt, cancel, self, base, rp]
+    {
+        try                                                                      // (nothing may escape a thread: out of memory leaves the quick picture)
+        {
+            auto raw = std::make_shared<td::DetailPicture> (td::picture::render (sp->low, (double) sp->sr2, key.t0, key.t1, key.w, key.h, ax, opt, [cancel] { return cancel->load(); }, {}, rp));
+            if (cancel->load() || ! raw->valid()) return;
+            if (base != nullptr)                                                 // (the strip into the picture there was)
+            {
+                const int c0 = raw->c0, c1 = raw->c1 < 0 ? raw->w : raw->c1;
+                for (int r = 0; r < raw->h; ++r)
+                    std::copy (raw->db.begin() + (std::ptrdiff_t) ((size_t) r * (size_t) raw->w + (size_t) c0), raw->db.begin() + (std::ptrdiff_t) ((size_t) r * (size_t) raw->w + (size_t) c1),
+                               base->db.begin() + (std::ptrdiff_t) ((size_t) r * (size_t) raw->w + (size_t) c0));
+                raw = base; raw->c0 = 0; raw->c1 = -1;
+            }
+            auto pic = std::make_shared<td::DetailPicture> (*raw);
+            const double binHz = (double) sp->sr2 / (double) td::picture::fftSize (td::picture::windowSigma ((double) sp->sr2, key.t1 - key.t0, key.w, opt));
+            softenSharp (*pic, binHz, kSharpSoftenY, kSharpSoftenX);
+            if (cancel->load()) return;
+            juce::MessageManager::callAsync ([self, pic, raw, key]
+            {
+                if (self == nullptr || ! (self->wantKey == key)) return;                // (the view has moved on since)
+                self->sharp = std::move (*pic); self->sharpRaw = std::move (*raw); self->sharpKey = key; self->haveSharp = true;
+                self->staleC0 = self->staleC1 = 0; self->dirty = true; self->repaint();
+            });
+        }
+        catch (...) {}
+    }).detach();
 }
 
 void ReHarmoniserEditor::View::paint (juce::Graphics& g)
@@ -345,6 +554,22 @@ void ReHarmoniserEditor::View::paint (juce::Graphics& g)
     {
         if (dirty || image.getWidth() != pl.getWidth() || image.getHeight() != pl.getHeight()) rebuildImage (pl);
         if (image.isValid()) { juce::Graphics::ScopedSaveState ssv (g); g.setOpacity ((float) opacity); g.drawImageAt (image, pl.getX(), pl.getY()); }
+        if (ed.host.heardGain)
+        {   // 3.41.0, an OUT / IN stream: what of this take is heard - a green layer as strong as the take's own fade at each moment (one column per
+            // pixel; neighbouring columns of the same strength are filled together)
+            constexpr float kStrongest = 0.24f;
+            constexpr int kSteps = 48;
+            const auto green = juce::Colour (0xff2fd36a);
+            int runStart = pl.getX(), runLevel = -1;
+            auto fillRun = [&] (int x1) { if (runLevel > 0 && x1 > runStart) { g.setColour (green.withAlpha (kStrongest * (float) runLevel / (float) kSteps)); g.fillRect (runStart, pl.getY(), x1 - runStart, pl.getHeight()); } };
+            for (int x = pl.getX(); x < pl.getRight(); ++x)
+            {
+                const double t = vt0 + ((double) (x - pl.getX()) + 0.5) / juce::jmax (1, pl.getWidth()) * (vt1 - vt0);
+                const int level = (int) std::lround (juce::jlimit (0.0f, 1.0f, ed.host.heardGain (t)) * (float) kSteps);
+                if (level != runLevel) { fillRun (x); runStart = x; runLevel = level; }
+            }
+            fillRun (pl.getRight());
+        }
     }
     {
         juce::Graphics::ScopedSaveState ss (g);
@@ -486,7 +711,12 @@ void ReHarmoniserEditor::View::mouseDown (const juce::MouseEvent& e)
 {
     downPos = e.getPosition(); moved = false; ed.grabKeyboardFocus();
     if (e.x < kKeys && e.y >= kRuler) { mode = Mode::keys; panM0 = vm0; panM1 = vm1; anchorM = yM (e.y); return; }
-    if (e.y < kRuler) { mode = Mode::ruler; ed.cueT = juce::jlimit (0.0, ed.dur, xT (e.x)); repaint(); return; }
+    if (e.y < kRuler)
+    {   // 3.43.0: zoomed in, the ruler is a handle on the view: drag it to move along (the picture follows the mouse); a click without moving puts the
+        // playhead there (on the mouse-up). The playhead's own triangle still drags the playhead, and so does the whole ruler when everything is in view.
+        if (canPanTime() && ! onCueHandle (e.x)) { mode = Mode::rulerPan; panT0 = vt0; panT1 = vt1; setMouseCursor (juce::MouseCursor::DraggingHandCursor); return; }
+        mode = Mode::ruler; ed.cueT = juce::jlimit (0.0, ed.dur, xT (e.x)); repaint(); return;
+    }
     if (ed.brushMode() && ed.mix != nullptr)
     {
         mode = Mode::brush; ed.strokeBegin(); lastStroke = e.getPosition();
@@ -529,6 +759,11 @@ void ReHarmoniserEditor::View::mouseDrag (const juce::MouseEvent& e)
         vm0 = panM0 + dm; vm1 = panM1 + dm; clampView();
     }
     else if (mode == Mode::ruler) { ed.cueT = juce::jlimit (0.0, ed.dur, xT (e.x)); repaint(); }
+    else if (mode == Mode::rulerPan && moved)
+    {   // the picture follows the mouse: drag right to go back in time, left to go on (as the keys move the pitch)
+        const double dt = (double) (e.x - downPos.x) / juce::jmax (1, plot().getWidth()) * (panT1 - panT0);
+        vt0 = panT0 - dt; vt1 = panT1 - dt; clampView();
+    }
     else if (mode == Mode::brush)
     {
         if (e.getPosition().getDistanceFrom (lastStroke) >= 3) { lastStroke = e.getPosition(); ed.strokePoint (juce::jlimit (0.0, ed.dur, xT (e.x)), midiHz (yM (e.y), ed.a4)); }
@@ -551,6 +786,11 @@ void ReHarmoniserEditor::View::mouseDrag (const juce::MouseEvent& e)
 void ReHarmoniserEditor::View::mouseMove (const juce::MouseEvent& e)
 {
     if (mode != Mode::none) return;
+    if (e.y < kRuler)                                             // 3.43.0: the ruler: a hand where it moves the view along, arrows on the playhead's triangle
+    {
+        setMouseCursor (onCueHandle (e.x) ? juce::MouseCursor::LeftRightResizeCursor : canPanTime() ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
+        return;
+    }
     int cur = 0;
     if (hasSel && ed.cand.has && ! ed.brushMode()) cur = edgeAt (e.getPosition());
     setMouseCursor (cur == 0 ? (e.x < kKeys && e.y >= kRuler ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::NormalCursor)
@@ -565,12 +805,15 @@ void ReHarmoniserEditor::View::mouseUp (const juce::MouseEvent& e)
         if (ed.host.playTone) ed.host.playTone (midiHz (m, ed.a4), ed.keyRow.s.getValue());
     }
     else if (mode == Mode::brush) ed.strokeEnd();
+    else if (mode == Mode::rulerPan && ! moved) { ed.cueT = juce::jlimit (0.0, ed.dur, xT (e.x)); repaint(); }                  // 3.43.0: a click on the ruler (no drag) puts the playhead there
     else if (mode == Mode::box && ! moved && e.x >= kKeys) { ed.cueT = juce::jlimit (0.0, ed.dur, xT (e.x)); repaint(); }       // a click puts the playhead there
     else if ((mode == Mode::box || mode == Mode::edge) && moved && hasSel)
     {
         ed.selectBox (juce::jmin (sT0, sT1), juce::jmax (sT0, sT1), midiHz (juce::jmin (sM0, sM1), ed.a4), midiHz (juce::jmax (sM0, sM1), ed.a4));
     }
+    const bool wasPan = mode == Mode::rulerPan;
     mode = Mode::none; edgeDrag = 0;
+    if (wasPan) mouseMove (e);                                     // (the hand again, or the arrows if it was let go over the playhead's triangle)
 }
 
 void ReHarmoniserEditor::View::mouseDoubleClick (const juce::MouseEvent& e)
@@ -723,9 +966,9 @@ struct ReHarmoniserEditor::Section
 // ================================================================================================== the editor
 ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
 {
+    td::keymap::KeyMap::setSection (*this, "ReHarmoniSer");      // 3.69.0: its keys are the "ReHarmoniSer" list's (HotKeysLines.h, KeyMap.h)
     look = std::make_unique<SageLook>(); setLookAndFeel (look.get());
     setWantsKeyboardFocus (true);
-    worker = std::make_unique<Worker>();
     view = std::make_unique<View> (*this); addAndMakeVisible (*view);
     editsList = std::make_unique<EditsList> (*this); editsView.setViewedComponent (editsList.get(), false); editsView.setScrollBarsShown (true, false);
     addAndMakeVisible (editsView);
@@ -733,7 +976,7 @@ ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
     styleLabel (status, cAmber, 13.0f); status.setFont (lcdFont (12.5f)); status.setColour (juce::Label::backgroundColourId, cBg); status.setJustificationType (juce::Justification::centredLeft); addAndMakeVisible (status);
     styleLabel (noteInfo, cAmber, 12.0f); noteInfo.setFont (lcdFont (12.0f)); noteInfo.setColour (juce::Label::backgroundColourId, cBg); noteInfo.setJustificationType (juce::Justification::topLeft); noteInfo.setMinimumHorizontalScale (0.7f); addAndMakeVisible (noteInfo);
     styleLabel (tipLabel, cText, 12.0f); tipLabel.setJustificationType (juce::Justification::topLeft); addChildComponent (tipLabel);
-    for (auto* b : { &startBtn, &endBtn, &isoBtn, &playBtn, &stopBtn, &loopBtn, &originalBtn, &cancelBtn, &downBtn, &upBtn, &remeasureBtn, &tipUse, &tipIgnore, &detectBtn, &auditionBtn, &applyBtn, &deselectBtn, &clearBtn, &undoBtn, &redoBtn,
+    for (auto* b : { &startBtn, &endBtn, &isoBtn, &playBtn, &stopBtn, &loopBtn, &originalBtn, &cancelBtn, &downBtn, &upBtn, &remeasureBtn, &togetherBtn, &tipUse, &tipIgnore, &detectBtn, &auditionBtn, &applyBtn, &deselectBtn, &clearBtn, &undoBtn, &redoBtn,
                      &zoomTIn, &zoomTOut, &zoomPIn, &zoomPOut, &loopClearBtn }) { styleButton (*b); addAndMakeVisible (b); }
     styleButton (writeBtn, juce::Colour (0xff1f7a46)); addAndMakeVisible (writeBtn);
     styleButton (applyBtn, juce::Colour (0xff8a5a10)); styleButton (playBtn, juce::Colour (0xff8a5a10));
@@ -741,7 +984,7 @@ ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
     tipUse.setVisible (false); tipIgnore.setVisible (false);
     loopBtn.setClickingTogglesState (true); originalBtn.setClickingTogglesState (true); isoBtn.setClickingTogglesState (true);
     startBtn.setTooltip ("To the beginning: puts the playhead at the start"); endBtn.setTooltip ("To the end: puts the playhead at the end");
-    playBtn.setTooltip ("Play from the playhead (the white line: click the picture or the ruler to move it). Space does the same."); stopBtn.setTooltip ("Stop"); loopBtn.setTooltip ("Loop between the green loop markers (keys 1 and 2 set them, 5 clears them)");
+    playBtn.setTooltip ("Play from the playhead (the white line: click the picture or the ruler to move it, or drag its triangle). Space does the same. Zoomed in, drag the ruler to move along."); stopBtn.setTooltip ("Stop"); loopBtn.setTooltip ("Loop between the green loop markers (keys 1 and 2 set them, 5 clears them)");
     startBtn.onClick = [this] { cueT = 0.0; view->follow (0.0); view->repaint(); };
     endBtn.onClick = [this] { cueT = juce::jmax (0.0, dur - 0.05); view->follow (cueT); view->repaint(); };
     isoBtn.setTooltip ("Isolate: Audition and Play then give just the picked note, with some of the music before and after it (see the lead-in and tail in Note ReShape, Advanced). The rest of the sound under the note is taken away. Needs a note picked first.");
@@ -761,6 +1004,10 @@ ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
     downBtn.onClick = [this] { if (cand.has) { --cand.midi; midiLocked = true; replan(); } };
     upBtn.onClick = [this] { if (cand.has) { ++cand.midi; midiLocked = true; replan(); } };
     remeasureBtn.onClick = [this] { if (cand.has) selectBox (cand.t0, cand.t1, cand.fLo, cand.fHi); };
+    togetherBtn.setTooltip ("fermata found another voice on this note and will leave it where it is. If it is really one sound - or they should all move - "
+                            "press this: it ticks \"Tune it all together\" and measures the note again, with nothing kept apart.");
+    togetherBtn.onClick = [this] { if (cand.has && ! busy && ! params.oneVoice) oneVoiceBox.triggerClick(); };
+    togetherBtn.setVisible (false);                         // (shown by updateInfo while voices were kept apart)
     tipUse.onClick = [this] { if (cand.hint > 1) { partial = cand.hint; partialBox.setSelectedId (partial, juce::dontSendNotification); measure(); } };
     tipIgnore.onClick = [this] { cand.hint = 1; updateInfo(); };
 
@@ -815,9 +1062,12 @@ ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
     params.oneVoice = oneVoiceLast;
     oneVoiceBox.setToggleState (oneVoiceLast, juce::dontSendNotification);
     oneVoiceBox.setColour (juce::ToggleButton::textColourId, cText); oneVoiceBox.setColour (juce::ToggleButton::tickColourId, cAmber); oneVoiceBox.setWantsKeyboardFocus (false);
-    oneVoiceBox.setTooltip ("Tick when only ONE singer or instrument is on this note (a solo). Nothing is then looked for beside it, so the note can never be taken for "
-                            "two voices and half of it left behind (which sounds like a second singer a little off the first): the whole note, all its overtones "
-                            "and the room's ring-out move together. Leave it off in a choir or ensemble, where the voices beside the note must be kept apart from it.");
+    // 3.80.0 (the user, 28 November 2026: a note it split in two sounded "like two voices, one tuned and one untuned ... Can we have the ability to
+    // ignore the window trying to split the voices so it tunes all the sounds there?" - this tick box was that all along, under a name that did not say so)
+    oneVoiceBox.setTooltip ("Tick to tune EVERYTHING in the box together: fermata does not look for separate voices on the note and keeps nothing apart, so the "
+                            "whole note, all its overtones and the room's ring-out move as one. Use it for a solo, for singers in unison, for a doubled part - and "
+                            "whenever a correction sounds like two voices, one tuned and one left behind (fermata took the note for two voices and moved only one). "
+                            "Leave it off when another part is close beside the note and must stay where it is. It is also the quicker measurement.");
     oneVoiceBox.onClick = [this]
     {
         oneVoiceLast = oneVoiceBox.getToggleState();
@@ -910,7 +1160,7 @@ ReHarmoniserEditor::ReHarmoniserEditor() : bar (progressValue)
     loopBtn.onClick = [this] { looping = loopBtn.getToggleState(); };
     originalBtn.setTooltip ("Plays the audio with none of the changes. Press again to hear them. Greyed out until something has been changed.");
     originalBtn.onClick = [this] { toggleOriginal(); };
-    writeBtn.onClick = [this] { writeBack(); }; cancelBtn.onClick = [this] { if (worker->running()) worker->cancel(); if (host.cancel) host.cancel(); };
+    writeBtn.onClick = [this] { writeBack(); }; cancelBtn.onClick = [this] { if (worker != nullptr) worker->cancel(); if (host.cancel) host.cancel(); };
     writeBtn.setTooltip (host.leaveUnchangedOk ? "Puts all the corrected notes back into the clip and closes this window. In an Out / In pair, press it on a stream you did not change too: that stream is simply left as it is." : "Puts all the corrected notes back into the clip and closes this window");
     // the drop-downs do not take the keyboard when clicked (the buttons and sliders already do not): the arrows keep zooming and Enter keeps applying
     // the correction after a click on one, instead of changing the drop-down (3.1.2)
@@ -947,7 +1197,9 @@ void ReHarmoniserEditor::saveViewSettings()
 }
 
 ReHarmoniserEditor::~ReHarmoniserEditor() {
-    saveViewSettings(); setLookAndFeel (nullptr); stopTimer(); if (worker) worker->cancel(); }
+    saveViewSettings(); setLookAndFeel (nullptr); stopTimer();
+    if (worker != nullptr) { worker->release(); worker = nullptr; }      // (3.45.1: asked to stop, never waited for: see Worker)
+}
 
 int ReHarmoniserEditor::appliedCount() const { int n = 0; for (auto& e : edits) if (e.enabled) ++n; return n; }
 bool ReHarmoniserEditor::hasAppliedChanges() const { return appliedCount() > 0; }
@@ -973,15 +1225,18 @@ void ReHarmoniserEditor::setStatus (const juce::String& m, bool error)
 
 void ReHarmoniserEditor::startJob (const juce::String& stage, std::function<juce::String (Worker&)> work, std::function<void (const juce::String&)> done)
 {
+    setParallelThreads (td::workers::threadsFor (1 << 20));                    // 3.37.0: every core fermata may use (those not kept for its audio) - it stopped at 8
     busy = true; progressValue = 0.0; bar.setVisible (true); setStatus (stage); updateButtons();
     juce::Component::SafePointer<ReHarmoniserEditor> self (this);
-    worker->start (std::move (work), [self, done] (const juce::String& err)
+    auto* previous = worker;
+    worker = Worker::launch (std::move (work), [self, done] (const juce::String& err)
     {
         if (self == nullptr) return;
         self->busy = false; self->bar.setVisible (false);
         if (done) done (err);
         self->updateButtons();
-    });
+    }, previous);
+    if (previous != nullptr) previous->release();                       // (it ends on its own; the new job starts once it has)
 }
 
 // ---------------------------------------------------------------------------------------------------- loading and analysis
@@ -1019,7 +1274,7 @@ void ReHarmoniserEditor::startAnalysis()
         if (err.isEmpty()) { spec = *specOut; if (seeDirty) seeDirtyAt = 0; }
         if (err.isNotEmpty()) { setStatus (err == "Cancelled." ? err : "Could not analyse the audio: " + err, err != "Cancelled."); view->repaint(); return; }
         mix = result->first; refDb = result->second; view->dirty = true; view->repaint();
-        setStatus ("Drag a box round a note on the picture (time across, pitch up). Space plays; click the ruler to put the playhead.");
+        setStatus ("Drag a box round a note on the picture (time across, pitch up). Space plays; click the ruler to put the playhead, drag it to move along when zoomed in.");
         updateInfo();
     });
 }
@@ -1085,7 +1340,7 @@ void ReHarmoniserEditor::measure()
         cand.has = true; inHistory = true; syncSliders(); inHistory = false; hist.clear(); hist.push_back ({ params }); histPos = 0;
         replan(); view->setSelection (cand.t0, cand.t1, midiOf (cand.fLo * partial, a4), midiOf (cand.fHi * partial, a4));
         view->showNote (cand.t0, cand.t1, cand.f0.empty() ? cand.fLo : median (cand.f0));
-        auditionStale = true; openSection (1); setStatus (juce::String ("Measured") + (! lookForOthers ? " (One voice only: the whole note moves, all its overtones and its room's ring-out with it)"
+        auditionStale = true; openSection (1); setStatus (juce::String ("Measured") + (! lookForOthers ? " (all tuned together: the whole note moves, all its overtones and its room's ring-out with it)"
                                                                                   : res->nb.empty() ? " (no other voice beside it: the whole note moves, its room's ring-out with it)" : " (" + juce::String ((int) res->nb.size()) + (res->nb.size() == 1 ? " other voice" : " other voices") + " found beside it, they will be left as they are)") + ". Change Move whole note or Snap to note, then Audition (it gets ready; press Space to listen) and Apply correction.");
     });
 }
@@ -1105,15 +1360,16 @@ void ReHarmoniserEditor::updateInfo()
     if (! fromBox.hasKeyboardFocus (false) && ! toBox.hasKeyboardFocus (false))
     { fromBox.setText (cand.has ? juce::String (cand.t0, 2) : juce::String(), false); toBox.setText (cand.has ? juce::String (cand.t1, 2) : juce::String(), false); }
     setBtn.setEnabled (cand.has && ! busy);
+    togetherBtn.setVisible (orig != nullptr && ! measuring && cand.has && ! params.oneVoice && ! cand.nb.empty());      // 3.80.0: only while voices were kept apart
     if (orig == nullptr) { noteInfo.setText ("", juce::dontSendNotification); return; }
     if (measuring) { noteInfo.setText ("Measuring the note...", juce::dontSendNotification); return; }
     if (! cand.has) { noteInfo.setText ("Drag a box round a note\non the picture.", juce::dontSendNotification); return; }
     const double med = median (cand.plan.c), after = median (cand.plan.planned);
     Vec wob = cand.plan.wob; double wmax = 0; for (double v : wob) wmax = juce::jmax (wmax, std::abs (v));
     juce::String t = noteName (cand.midi) + "  " + juce::String (midiHz (cand.midi, a4), 1) + " Hz   (" + fmtTime (cand.t0) + " - " + fmtTime (cand.t1) + ")\n"
-                   + "Sung " + juce::String (med, 1) + " c   Wobble +/-" + juce::String (wmax, 0) + " c\n"
+                   + "Sung " + juce::String (med, 1) + " c   Wobble +/-" + juce::String ((int) std::lround (wmax)) + " c\n"       // (3.80.0: juce::String (x, 0) is "as many places as it takes" - it read "+/-51.1485 c")
                    + "Planned " + juce::String (after, 1) + " c   (A4 " + juce::String (a4, 1) + " Hz)\n"
-                   + (params.oneVoice ? juce::String ("One voice only: the whole note and its room move together")
+                   + (params.oneVoice ? juce::String ("All tuned together: the whole note and its room move as one")
                       : cand.nb.empty() ? juce::String ("On its own: the whole note and its room move together")
                                       : juce::String ((int) cand.nb.size()) + (cand.nb.size() == 1 ? " voice beside it, kept apart" : " voices beside it, kept apart"));
     if (cand.plan.warning.size() > 0) t += "\n" + juce::String (cand.plan.warning);
@@ -1496,8 +1752,6 @@ void ReHarmoniserEditor::clearChanges()
     if (cand.has) { hist.clear(); hist.push_back ({ params }); histPos = 0; replan(); } else updateButtons();
 }
 
-void ReHarmoniserEditor::pushHistory() {}
-
 void ReHarmoniserEditor::undoStep()
 {
     if (cand.has && histPos > 0)
@@ -1719,7 +1973,7 @@ void ReHarmoniserEditor::updateButtons()
     deselectBtn.setEnabled (cand.has); clearBtn.setEnabled (cand.has);
     undoBtn.setEnabled (idle && ((cand.has && histPos > 0) || (! cand.has && ! edits.empty())));
     redoBtn.setEnabled (idle && ((cand.has && histPos + 1 < hist.size()) || (! cand.has && ! undone.empty())));
-    detectBtn.setEnabled (idle && haveAudio); remeasureBtn.setEnabled (idle && cand.has); upBtn.setEnabled (cand.has); downBtn.setEnabled (cand.has);
+    detectBtn.setEnabled (idle && haveAudio); remeasureBtn.setEnabled (idle && cand.has); togetherBtn.setEnabled (idle && cand.has); upBtn.setEnabled (cand.has); downBtn.setEnabled (cand.has);
     writeBtn.setEnabled (idle && haveAudio);
 }
 
@@ -1759,7 +2013,9 @@ void ReHarmoniserEditor::resized()
     noteInfo.setBounds (s.removeFromTop (textHeight (noteInfo, s.getWidth(), 58)));
     { const bool tip = tipLabel.isVisible(); auto b = s.removeFromTop (tip ? 44 : 0);
       if (tip) { tipLabel.setBounds (b.removeFromTop (18)); tipUse.setBounds (b.removeFromLeft (110).reduced (0, 1)); b.removeFromLeft (6); tipIgnore.setBounds (b.removeFromLeft (80).reduced (0, 1)); } }
-    s.removeFromTop (4); remeasureBtn.setBounds (s.removeFromTop (26).removeFromLeft (130)); s.removeFromTop (6);
+    s.removeFromTop (4);
+    { auto b = s.removeFromTop (26); remeasureBtn.setBounds (b.removeFromLeft (130)); b.removeFromLeft (6); togetherBtn.setBounds (b.removeFromLeft (juce::jmin (150, b.getWidth()))); }      // (3.80.0)
+    s.removeFromTop (6);
     ruleYs.push_back (s.getY()); s.removeFromTop (2);
     // the View block at the bottom
     {
@@ -1910,7 +2166,7 @@ bool ReHarmoniserEditor::keyPressed (const juce::KeyPress& k)
 void ReHarmoniserEditor::timerCallback()
 {
     if (seeDirty && ! busy && spec != nullptr && juce::Time::getMillisecondCounter() - seeDirtyAt > 350) recombine();
-    if (busy) { progressValue = worker->progress(); const auto st = worker->stage(); if (st.isNotEmpty()) status.setText (st + "...", juce::dontSendNotification); }
+    if (busy && worker != nullptr) { progressValue = worker->progress(); const auto st = worker->stage(); if (st.isNotEmpty()) status.setText (st + "...", juce::dontSendNotification); }
     const double p = host.playPosition ? host.playPosition() : -1.0;
     if (p != playT)
     {
