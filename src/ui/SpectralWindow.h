@@ -11,6 +11,7 @@
 #include "../core/SpectralPicture.h"
 #include "../core/BoxEdges.h"
 #include "../core/Workers.h"
+#include "../core/PictureChannels.h"
 #include "../core/Consonants.h"
 #include "../core/ConsonantData.h"
 #include "../core/Tuning.h"
@@ -117,6 +118,10 @@ protected:
         running = true;
     }
     virtual void jobEnded (const juce::String&) {}
+public:
+    /** For tools/fit-check only (never used by the program): a window's own check of itself - what it did goes to the log. */
+    virtual void checkStep (const juce::String&) {}
+protected:
     AudioJob& job = *new AudioJob();                                   // (handed back with release() in the destructor: it may outlive this window)
     bool running = false;
     double progressValue = 0.0; juce::ProgressBar bar; juce::Label status;
@@ -137,10 +142,15 @@ struct RepairContext
     std::function<std::vector<std::vector<float>> (AudioJob&)> load;                     // job thread: one mono vector per track, 'length' samples
     std::function<juce::String (const std::vector<RepairOp>&, AudioJob&)> prepare;      // job thread: makes the repaired files with ALL these changes, covering the whole loaded area; nothing is changed yet
     std::function<bool()> apply;                                                        // message thread: puts the prepared files in place (so playing / the edit window use them)
+    std::function<juce::String()> whyNotApplied;                                        // 4.2.27 (optional): after apply said no, why - in plain words, shown in the window
     std::function<void()> unapply, discard, accept, stop;                               // message thread: back to the original / delete the prepared files / keep what is in place / stop playing
     std::function<void (double fromSec, double toSec, bool loop)> play;                 // message thread: plays from..to (seconds from the start of the area), optionally looped
     std::function<void (bool)> setLooping, hold;                                        // message thread
     std::function<double()> position;                                                   // message thread: seconds from the start of the area, or < 0 when this is not playing
+    /** 4.2.25, Play band (asked for on 18 December 2026: "a button that plays just the audio at the frequencies selected"): message thread. running
+        false - the NEXT play() is heard through loHz .. hiHz only (0, 0: the whole sound, and a band no play has taken is taken back); running true -
+        the band of the play that is running changes to this one (the box dragged while it plays). Null: this window cannot do it, and has no button. */
+    std::function<void (double loHz, double hiHz, bool running)> band;
     std::function<void (std::function<bool()>)> pairWritten;                            // one stream window of an OUT / IN pair: 'Write back' only makes this stream ready (the pair puts both into the edit together)
     std::vector<denoise::Profile> roomMono;                                             // the project's room tone for each picture track (the mono mix; an invalid profile = none for that track)
     juce::String roomSource;                                                            // where the project's room tone came from ("" = none learned)
@@ -156,6 +166,78 @@ struct RepairContext
     // ---- 3.35.0: a program that keeps the fixes its own way (fermata:Live's Fixer: a fix version - the recording and the project are never changed) ----
     juce::String acceptText, acceptTip;                                                 // the keep button's name and tooltip ("" = fermata's "Write back to file")
     std::function<juce::String()> mayAccept;                                            // message thread, before keeping: "" = go ahead, else why not (shown; the window stays open)
+    // ---- 4.2.21: the channels in the picture (the Channels button). Which of 'trackIds' are left out when the window opens, and where a new choice
+    //      is kept (fermata: with the project; a program that keeps none leaves both empty - the window then opens with every channel) ----
+    std::vector<juce::Uuid> pictureOff;
+    std::function<void (const std::vector<juce::Uuid>& off)> keepPictureOff;            // message thread
+};
+
+/** Where the Channels button stands in the strip under a picture: right of the colour roll and its longest name (pixels from the picture's left). */
+constexpr int kPictureChannelsX = 262;
+
+/** The list behind the Channels button of the picture windows (ReTouch, Noise mode): every track the window was opened on, with a tick. Unticked:
+    not in the picture - nothing else changes (every track is still heard, and a fix goes to every track). "Only": that one alone. "All": every
+    one again. The last tick cannot be taken off. What was chosen is handed on a moment after the last click, and when the list closes. */
+class PictureChannelsPanel : public juce::Component, private juce::Timer
+{
+public:
+    std::function<void (const std::vector<char>&)> onChange;
+    PictureChannelsPanel (const juce::StringArray& names, std::vector<char> on) : mask (std::move (on))
+    {
+        title.setText ("Channels in the picture", juce::dontSendNotification); title.setFont (juce::FontOptions (15.0f, juce::Font::bold));
+        note.setText ("Untick a track to leave it out of the picture: fewer tracks, a quicker picture. Every track is still heard, and a fix still goes to every track.", juce::dontSendNotification);
+        note.setFont (juce::FontOptions (12.0f)); note.setMinimumHorizontalScale (1.0f); note.setJustificationType (juce::Justification::topLeft);
+        count.setFont (juce::FontOptions (12.0f)); count.setJustificationType (juce::Justification::centredRight);
+        allBtn.setTooltip ("Every track in the picture again.");
+        allBtn.onClick = [this] { for (size_t i = 0; i < mask.size(); ++i) { mask[i] = 1; rows[i]->tick.setToggleState (true, juce::dontSendNotification); } changed(); };
+        for (auto* c : std::initializer_list<juce::Component*> { &title, &note, &count, &allBtn, &list }) addAndMakeVisible (c);
+        for (size_t i = 0; i < mask.size(); ++i)
+        {
+            auto r = std::make_unique<Row>();
+            r->tick.setButtonText ((int) i < names.size() && names[(int) i].isNotEmpty() ? names[(int) i] : "Track " + juce::String ((int) i + 1));
+            r->tick.setToggleState (mask[i] != 0, juce::dontSendNotification);
+            r->tick.onClick = [this, i]
+            {
+                mask[i] = rows[i]->tick.getToggleState() ? 1 : 0;
+                if (pictureChannelCount (mask) == 0) { mask[i] = 1; rows[i]->tick.setToggleState (true, juce::dontSendNotification); count.setText ("One channel at least stays in.", juce::dontSendNotification); return; }
+                changed();
+            };
+            r->only.setTooltip ("Only this track in the picture.");
+            r->only.onClick = [this, i] { for (size_t k = 0; k < mask.size(); ++k) { mask[k] = k == i ? 1 : 0; rows[k]->tick.setToggleState (k == i, juce::dontSendNotification); } changed(); };
+            holder.addAndMakeVisible (r->tick); holder.addAndMakeVisible (r->only);
+            rows.push_back (std::move (r));
+        }
+        list.setViewedComponent (&holder, false); list.setScrollBarsShown (true, false);
+        showCount();
+        setSize (392, kTop + juce::jmin ((int) rows.size(), 14) * kRowH + 8);
+    }
+    ~PictureChannelsPanel() override { if (isTimerRunning()) { stopTimer(); if (onChange) onChange (mask); } }      // (closed before the moment was up)
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (10, 8);
+        { auto t = r.removeFromTop (22); allBtn.setBounds (t.removeFromRight (52)); t.removeFromRight (6); count.setBounds (t.removeFromRight (128)); title.setBounds (t); }
+        r.removeFromTop (2); note.setBounds (r.removeFromTop (34)); r.removeFromTop (4);       // (kTop: 8 + 22 + 2 + 34 + 4)
+        list.setBounds (r);
+        const int w = r.getWidth() - ((int) rows.size() * kRowH > r.getHeight() ? list.getScrollBarThickness() : 0);
+        holder.setSize (w, (int) rows.size() * kRowH);
+        for (size_t i = 0; i < rows.size(); ++i)
+        {
+            juce::Rectangle<int> row (0, (int) i * kRowH, w, kRowH);
+            rows[i]->only.setBounds (row.removeFromRight (48).reduced (0, 2)); row.removeFromRight (4);
+            rows[i]->tick.setBounds (row);
+        }
+    }
+    const std::vector<char>& chosen() const { return mask; }
+    /** For tools/fit-check only: unticks or ticks row i, as a click would. */
+    void checkClick (int i, bool only) { if (i >= 0 && i < (int) rows.size()) { if (only) rows[(size_t) i]->only.triggerClick(); else rows[(size_t) i]->tick.triggerClick(); } }
+private:
+    static constexpr int kRowH = 24, kTop = 70;
+    struct Row { juce::ToggleButton tick; juce::TextButton only { "Only" }; };
+    void showCount() { count.setText (juce::String (pictureChannelCount (mask)) + " of " + juce::String ((int) mask.size()) + " in the picture", juce::dontSendNotification); }
+    void changed() { showCount(); startTimer (450); }
+    void timerCallback() override { stopTimer(); if (onChange) onChange (mask); }
+    std::vector<char> mask; std::vector<std::unique_ptr<Row>> rows;
+    juce::Label title, note, count; juce::TextButton allBtn { "All" }; juce::Viewport list; juce::Component holder;
 };
 
 
@@ -389,6 +471,9 @@ public:
         only drawn: clicks go to the picture as always. */
     struct TimeMark { double t = 0.0; juce::String label; juce::Colour colour { 0xffffd24a }; bool strong = false; };
     void setTimeMarks (std::vector<TimeMark> m) { timeMarks = std::move (m); repaint(); }
+    /** 4.2.13: stretches of time shown as bands down the picture (the Spectrogram Editing window's "possibly clipped samples"). */
+    struct TimeSpan { double a = 0.0, b = 0.0; juce::Colour colour { 0xffff4a3a }; };
+    void setTimeSpans (std::vector<TimeSpan> s) { timeSpans = std::move (s); repaint(); }
     /** 3.75.0: the page moved and zoomed to show [t0, t0 + span] (kept inside the sound). */
     void showSpan (double t0, double span) { setWindow (t0, span); }
 
@@ -639,6 +724,13 @@ public:
                 if (tool == Tool::time) r = juce::Rectangle<int> (r.getX(), plot.getY(), r.getWidth(), plot.getHeight());
                 g.setColour (drawAdd ? juce::Colour (0xffffd24a) : juce::Colour (0xffff5a4a)); g.drawRect (r, 2);
                 if (! drawAdd) { g.setColour (juce::Colour (0x55ff5a4a)); g.fillRect (r); }
+            }
+            for (auto& sp : timeSpans)                                                // 4.2.13: the stretches marked along the picture (possibly clipped samples)
+            {
+                if (sp.b < vt0 || sp.a > vt1 || duration <= 0.0) continue;
+                const int x0 = tToX (juce::jmax (sp.a, vt0), plot), x1 = juce::jmax (x0 + 2, tToX (juce::jmin (sp.b, vt1), plot));
+                g.setColour (sp.colour.withAlpha (0.26f)); g.fillRect (x0, plot.getY(), x1 - x0, plot.getHeight());
+                g.setColour (sp.colour); g.fillRect (x0, plot.getY(), x1 - x0, 3); g.fillRect (x0, plot.getBottom() - 3, x1 - x0, 3);
             }
             for (auto& mk : timeMarks)                                                // 3.75.0: the moments marked along the picture (the Spectrogram Editing window's highest peaks): their lines ...
             {
@@ -1093,6 +1185,7 @@ private:
     struct Stroke { std::vector<Dab> dabs; bool add = true; int seq = 0; };
     std::vector<Stroke> strokes;
     std::vector<TimeMark> timeMarks;                            // 3.75.0 (setTimeMarks)
+    std::vector<TimeSpan> timeSpans;                            // 4.2.13 (setTimeSpans)
     std::vector<int> boxSeq;                                    // the order each box was drawn in, beside the strokes' (a later take-out takes from what came before)
     int nextSeq = 1;
     std::vector<juce::Point<int>> paintPts;                     // the stroke being painted, on the screen (drawn as it goes; the shape is made when the button comes up)
@@ -2038,6 +2131,26 @@ private:
 class RepairDialog : public JobDialogBase
 {
 public:
+    /** For the small-screen check (tools/fit-check, 4.2.18): "fix" makes a ReTouch fix on a box in the middle of the picture, so that a fix's own
+        path - the mend on every track, the part of the overview picture made again, its line in the log - is run and the window looked at after it. */
+    void checkStep (const juce::String& what) override
+    {
+        if (what == "channels") { if (scanned && ! running) checkChannels (0); return; }      // (4.2.21: the channels in the picture, through a fix, Undo, Redo and Show before)
+        if (what == "band-level") { if (scanned && ! running) checkBandLevel (0); return; }   // (4.2.25: Play band, and the consonant in the box quieter)
+        if (what == "fix-write")                                                              // (4.2.26: a fix, then Write back - the window closes itself; what became of the
+        {                                                                                     //  audio it was opened on is looked at by whoever asked: tools/fit-check's retouch-overdub)
+            if (! scanned || running) { juce::Logger::writeToLog ("check: fix and write back - the window was not ready - WRONG"); return; }
+            FixSpec fx; fx.kind = FixSpec::Kind::Patch; fx.f0 = 800.0; fx.f1 = 3000.0;
+            const auto len = (juce::int64) std::llround (seconds() * ctx.rate);
+            startFix (fx, len * 2 / 5, len * 3 / 5);
+            checkWhenIdle ([this] { finish(); });
+            return;
+        }
+        if (what != "fix" || ! scanned || running) return;
+        FixSpec fx; fx.kind = FixSpec::Kind::Patch; fx.f0 = 800.0; fx.f1 = 3000.0;
+        const auto len = (juce::int64) std::llround (seconds() * ctx.rate);
+        startFix (fx, len * 2 / 5, len * 3 / 5);
+    }
     explicit RepairDialog (RepairContext c) : ctx (std::move (c))
     {
         keymap::KeyMap::setSection (*this, "ReTouch, DeClick & Denoise (Spectral Repair)");      // 3.69.0: its keys are the "ReTouch, DeClick & Denoise (Spectral Repair)" list's (HotKeysLines.h, KeyMap.h)
@@ -2111,6 +2224,9 @@ public:
         multiBtn.setTooltip ("Attenuate works with a long window for the bass and a short one for the top and joins them smoothly, so both low notes and clicks are matched well.");
         specBtn.setTooltip ("How the picture is drawn: sharpness, colours, and the levels shown.");
         specBtn.onClick = [this] { openSpectroSettings(); };
+        chanBtn.setTooltip ("Which tracks make the picture. With many tracks, leave some out and the picture is made and redrawn much sooner. Only the picture changes: every track is still heard, and a fix still goes to every track.");
+        chanBtn.onClick = [this] { openChannels(); };
+        addChildComponent (chanBtn); chanBtn.setWantsKeyboardFocus (false);
         methodBox.onChange = [this] { refreshControls(); invalidate(); };
         bandsBox.onChange = [this] { invalidate(); };
         multiBtn.onClick = [this] { invalidate(); };
@@ -2137,6 +2253,13 @@ public:
         playBtn.onClick = [this] { playPressed(); };
         stopBtn.onClick = [this] { if (ctx.stop) ctx.stop(); };
         loopBtn.onClick = [this] { if (! isPlayingNow()) return; if (loopBtn.getToggleState()) playPressed(); else if (ctx.setLooping) ctx.setLooping (false); };
+        // 4.2.25: Play band - what is played is heard through the box's pitch range only
+        bandBtn.setClickingTogglesState (true); bandBtn.setColour (juce::TextButton::buttonOnColourId, theme::accent); bandBtn.setWantsKeyboardFocus (false);
+        bandBtn.setTooltip ("Play band: plays what is in view, but only the pitch range of the box - everything above and below it is filtered out (a box from 500 Hz to 1 kHz: only that band is heard). "
+                            "It stays on, lit, for every play from this window until you press it again; drag the box while it plays and the band follows. It only changes what you hear: "
+                            "the audio and the fixes are not touched. Key: F");
+        bandBtn.onClick = [this] { bandPressed(); };
+        addChildComponent (bandBtn); bandBtn.setVisible (ctx.band != nullptr);
         hearBox.onChange = [this] { if (isPlayingNow()) playPressed(); };
         ticker.owner = this; ticker.startTimerHz (30);
         if (ctx.hold) ctx.hold (true);
@@ -2172,7 +2295,7 @@ public:
         close.setTooltip ("Closes the window and puts everything back as it was (nothing is kept).");
         revertBtn.setTooltip ("Takes the last fix off again. Press it again to take off the one before.");
         compareBtn.setTooltip ("Switches the picture between the original and the repaired sound.");
-        view.onSelection = [this] { refreshControls(); invalidate(); };
+        view.onSelection = [this] { refreshControls(); invalidate(); if (bandOn() && isPlayingNow()) ctx.band (view.selF0(), view.selF1(), true); };      // (4.2.25: the band that is playing follows the box)
         setupTabs();
         setupConsonants();
         loadControls();
@@ -2188,29 +2311,39 @@ public:
         setWantsKeyboardFocus (true);                                              // Space plays / stops, whatever was clicked last
         for (auto* ch : getChildren()) if (dynamic_cast<juce::Button*> (ch) != nullptr || dynamic_cast<juce::ComboBox*> (ch) != nullptr) ch->setWantsKeyboardFocus (false);
         juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<RepairDialog> (this)] { if (safe != nullptr) safe->grabKeyboardFocus(); });
-        status.setText ("Scanning all the tracks...", juce::dontSendNotification);
+        status.setText ("Scanning all the tracks...  (" + workers::coresLine() + ")", juce::dontSendNotification);      // (4.2.18: how many processors the work has, and why not more)
         auto load = ctx.load; double rate = ctx.rate; double secs = (double) ctx.length / ctx.rate;
         juce::Component::SafePointer<RepairDialog> self (this);
         auto spec = std::make_shared<MergedSpectrogram>();
         origTracks = std::make_shared<std::vector<std::vector<float>>>();
         auto keep = origTracks;
         const int detailN = detailSize();
-        runJob ([load, rate, spec, keep, detailN] (AudioJob& j) -> juce::String
+        auto mask = std::make_shared<std::vector<char>>();                       // 4.2.21: the channels in the picture (those left out last time are out again)
+        const auto ids = ctx.trackIds; const auto off = ctx.pictureOff;
+        runJob ([load, rate, spec, keep, detailN, mask, ids, off] (AudioJob& j) -> juce::String
                 {
+                    const auto tRead = juce::Time::getHighResolutionTicks();
                     auto tracks = load (j);
                     if (j.cancelled()) return "Cancelled.";
                     if (tracks.empty()) return "There is no audio here.";
-                    *spec = SpectralRepair::spectrogram (tracks, rate, 1600, detailN);
+                    const auto readText = workers::secondsSince (tRead); const auto tPic = juce::Time::getHighResolutionTicks();
+                    *mask = pictureChannels (tracks.size(), ids, off);
+                    *spec = SpectralRepair::spectrogram (tracks, rate, 1600, detailN, nullptr, 0, -1, -1, mask.get());
+                    workers::logTiming ("the picture window opened (" + juce::String ((int) tracks.size()) + " tracks x " + juce::String ((double) tracks[0].size() / rate, 1) + " s, "
+                                        + juce::String (pictureChannelCount (*mask)) + " in the picture)",      // (4.2.18; 4.2.21: how many make the picture)
+                                        workers::threadsFor (juce::jmax (1, spec->frames)), "the audio read in " + readText + ", the picture " + workers::secondsSince (tPic));
                     *keep = std::move (tracks);
                     return spec->frames > 0 ? juce::String() : juce::String ("The marked area is too short to show (it needs at least about 0.05 s).");
                 },
-                [self, spec, secs] (const juce::String& err)
+                [self, spec, secs, mask] (const juce::String& err)
                 {
                     if (self == nullptr) return;
                     if (err.isNotEmpty()) { self->status.setText (err, juce::dontSendNotification); return; }
+                    self->inPic = *mask; self->origGen = self->picGen;
                     self->origSpec = std::make_shared<MergedSpectrogram> (*spec);
                     self->view.setData (std::move (*spec), secs);
-                    self->status.setText ("Press Space (or Play) to listen to what is in view (left / right arrows zoom in time, down / up zoom in / out in pitch, click the ruler to place the playhead, drag it to move; R = ReTouch, D = De-click). Drag a box around the noise (drag its edges or corners to resize it), set the controls, then press ReTouch (or De-click), then Play to listen. Undo if it did not work; or draw a box round the next problem and ReTouch / De-click again (the earlier fixes stay). Write back to file when you are happy.  Double-click the picture to clear the box.", juce::dontSendNotification);
+                    self->status.setText (self->someLeftOut() ? "The picture is made from " + self->channelsText() + " - the Channels button. Every track is heard, and a fix goes to every track. Press Space (or Play) to listen; drag a box and press R, D, G..."
+                                          : "Press Space (or Play) to listen to what is in view (left / right arrows zoom in time, down / up zoom in / out in pitch, click the ruler to place the playhead, drag it to move; R = ReTouch, D = De-click). Drag a box around the noise (drag its edges or corners to resize it), set the controls, then press ReTouch (or De-click), then Play to listen. Undo if it did not work; or draw a box round the next problem and ReTouch / De-click again (the earlier fixes stay). Write back to file when you are happy.  Double-click the picture to clear the box.", juce::dontSendNotification);
                     self->scanned = true; self->refreshControls();
                 });
     }
@@ -2226,7 +2359,7 @@ public:
         if (p.containsKey (prefKey ("multi"))) multiBtn.setToggleState (p.getBoolValue (prefKey ("multi")), juce::dontSendNotification);
         if (p.containsKey (prefKey ("link"))) linkBtn.setToggleState (p.getBoolValue (prefKey ("link")), juce::dontSendNotification);
         if (p.containsKey (prefKey ("roll"))) view.setRoll (p.getDoubleValue (prefKey ("roll")));
-        num ("consLevel", level);
+        num ("consLevel", level); num ("consBoxLevel", boxLevel);
         if (p.containsKey (prefKey ("humHard"))) humPanel.setHardness (p.getDoubleValue (prefKey ("humHard")));
         tab = juce::jlimit (0, (int) kTabCount - 1, p.getIntValue (prefKey ("tab"), kTabTouch)); lightTab();
         const int sc = scaleBox.getSelectedId();
@@ -2240,7 +2373,7 @@ public:
         p.setValue (prefKey ("method"), methodBox.getSelectedId()); p.setValue (prefKey ("bands"), bandsBox.getSelectedId()); p.setValue (prefKey ("dir"), dirBox.getSelectedId());
         p.setValue (prefKey ("scale"), scaleBox.getSelectedId()); p.setValue (prefKey ("detail"), detailBox.getSelectedId());
         p.setValue (prefKey ("multi"), multiBtn.getToggleState()); p.setValue (prefKey ("link"), linkBtn.getToggleState()); p.setValue (prefKey ("roll"), view.rollValue()); p.setValue (prefKey ("tab"), tab);
-        p.setValue (prefKey ("consLevel"), level.getValue());
+        p.setValue (prefKey ("consLevel"), level.getValue()); p.setValue (prefKey ("consBoxLevel"), boxLevel.getValue());
         p.setValue (prefKey ("humHard"), humPanel.hardness());
     }
     /** Closing (Cancel, the X or Escape) with fixes made but not written back asks first (they used to go without a word - Escape is easily pressed).
@@ -2275,7 +2408,7 @@ public:
     static constexpr int sliderW = 140;                                           // a slider with its number: short on purpose
     static constexpr int kChoicesW = 184 + 8 + 180 + 8 + 108 + 8 + 142 + 8 + 112;                       // the five choices of ReTouch in a row
     static constexpr int kAmountsW = (58 + sliderW) + kCapGap + (116 + sliderW) + kCapGap + (100 + sliderW) + 3 * 26 + kCapGap + 16 + kActionW;   // its three sliders (L C R after the last) and the button in a row
-    static constexpr int kListenW = 70 + 6 + 60 + 6 + 64 + 12 + 62 + 170, kBarMinW = 90, kFixesW = 120 + 8 + 70 + 6 + 64 + 8 + 176 + 8 + 96;      // (3.81.0: + Redo)
+    static constexpr int kListenW = 70 + 6 + 60 + 6 + 64 + 6 + 92 + 12 + 62 + 170, kBarMinW = 90, kFixesW = 120 + 8 + 70 + 6 + 64 + 8 + 176 + 8 + 96;      // (3.81.0: + Redo)
     int tab = kTabTouch;
     juce::TextButton tabBtn[kTabCount];
     juce::Label gainHint;
@@ -2304,7 +2437,7 @@ public:
             case kTabGain:    return { &gainBtn, &gainHint, &gainCap, &gainSlider };
             case kTabClick:   return { &sensCap, &sens, &declickBtn };
             case kTabConsonant: return { &copyBtn, &copyMoveBtn, &consHint, &consCap, &consBox, &renameBtn, &forgetBtn, &levelCap, &level,
-                                         &nudgeCap, &nudgeL5, &nudgeL1, &nudgeRead, &nudgeR1, &nudgeR5, &pasteBtn };
+                                         &nudgeCap, &nudgeL5, &nudgeL1, &nudgeRead, &nudgeR1, &nudgeR5, &pasteBtn, &boxLevelCap, &boxLevel, &boxLevelBtn };
             case kTabHum:     return { &humPanel, &dehumBtn };
             default:          return { &amountCap, &amount, &residualCap, &residual, &roomBtn, &roomCap, &denoiseBtn, &quietBox };
         }
@@ -2395,7 +2528,10 @@ public:
             case kTabConsonant:
             {   // copy; the kept ones; then the level, the nudge and Paste (in the action corner)
                 auto r0 = rowOf (in, 0);
-                putLeft (r0, copyBtn, 150); putLeft (r0, copyMoveBtn, 150, 12); consHint.setBounds (r0);
+                putLeft (r0, copyBtn, 150); putLeft (r0, copyMoveBtn, 150, 12);
+                boxLevelCap.setBounds (r0.removeFromLeft (66)); boxLevel.setBounds (r0.removeFromLeft (sliderW)); r0.removeFromLeft (6);      // 4.2.25: the consonant in the box quieter / louder
+                putLeft (r0, boxLevelBtn, 124, 12);
+                consHint.setBounds (r0);
                 auto r1 = rowOf (in, 1);
                 consCap.setBounds (r1.removeFromLeft (44)); r1.removeFromLeft (4);
                 forgetBtn.setBounds (r1.removeFromRight (70)); r1.removeFromRight (6); renameBtn.setBounds (r1.removeFromRight (84)); r1.removeFromRight (8);
@@ -2449,7 +2585,8 @@ public:
         if (trRows == 1) placeFixes (row.removeFromRight (kFixesW));
         playBtn.setBounds (row.removeFromLeft (70)); row.removeFromLeft (6);
         stopBtn.setBounds (row.removeFromLeft (60)); row.removeFromLeft (6);
-        loopBtn.setBounds (row.removeFromLeft (64)); row.removeFromLeft (12);
+        loopBtn.setBounds (row.removeFromLeft (64)); row.removeFromLeft (ctx.band != nullptr ? 6 : 12);
+        if (ctx.band != nullptr) { bandBtn.setBounds (row.removeFromLeft (92)); row.removeFromLeft (12); }      // (4.2.25)
         hearCap.setBounds (row.removeFromLeft (62)); hearBox.setBounds (row.removeFromLeft (170)); row.removeFromLeft (8);
         bar.setBounds (row.withTrimmedRight (trRows == 1 ? 16 : 0).reduced (0, 3));                      // (the progress bar of a scan or a fix, shown only while it runs)
         if (trRows == 2) placeFixes ({ area.getX(), row.getBottom() + kRowGap, area.getWidth(), kTransportH });
@@ -2476,6 +2613,9 @@ public:
         { auto sr = r.removeFromBottom (22); toolsBar.setBounds (sr.removeFromRight (juce::jmin (SelectToolsBar::kWidth, sr.getWidth() / 2))); status.setBounds (sr.reduced (2, 0)); }     // (3.33.0: the tools under Spectrogram settings)
         { auto ir = r.removeFromBottom (22); specBtn.setBounds (ir.removeFromRight (150)); ir.removeFromRight (6); scaleBox.setBounds (ir.removeFromRight (300)); ir.removeFromRight (6); detailBox.setBounds (ir.removeFromRight (280)); info.setBounds (ir.reduced (2, 0)); }     // (3.71.0: 280 - its longest choice was squeezed at 210)
         view.setBounds (r);
+        // 4.2.21: the channels in the picture - under the picture, beside its colour roll (the rows below have no room to spare at the size the
+        // window opens at; the right of this strip is the read-out of what is under the mouse)
+        if (chanBtn.isVisible()) { chanBtn.setBounds (r.getX() + kPictureChannelsX, r.getBottom() - 26, 136, 22); chanBtn.toFront (false); }
         repaint (bottom.expanded (2));
     }
 protected:
@@ -2536,6 +2676,12 @@ protected:
         if ((k.getTextCharacter() == 'c' || k.getTextCharacter() == 'C') && ! k.getModifiers().isAnyModifierKeyDown())      // C: the Consonants tab
         {
             selectTab (kTabConsonant);
+            return true;
+        }
+        if ((k.getTextCharacter() == 'f' || k.getTextCharacter() == 'F') && ! k.getModifiers().isAnyModifierKeyDown() && ctx.band != nullptr)      // 4.2.25: F - Play band (the box's frequencies only; B is the brush)
+        {
+            bandBtn.setToggleState (! bandBtn.getToggleState(), juce::dontSendNotification);
+            bandPressed();
             return true;
         }
         if ((k.getTextCharacter() == 'p' || k.getTextCharacter() == 'P') && ! k.getModifiers().isAnyModifierKeyDown())      // P: paste the chosen consonant at the playhead
@@ -2620,24 +2766,46 @@ private:
     /** What is played: the part of the picture that is in view (zoom in to hear less, out to hear more), not just the box. */
     void playRange()
     {
+        const bool band = bandOn();                                              // 4.2.25: Play band - this play through the box's pitch range only
+        if (band) ctx.band (view.selF0(), view.selF1(), false);
         if (ctx.play) ctx.play (view.playFrom(), juce::jmin (seconds(), view.visT1()), loopBtn.getToggleState());
+        if (ctx.band) ctx.band (0.0, 0.0, false);                                // (a band that no play took - nothing started - is not left for whatever plays next)
+    }
+    /** 4.2.25: Play band is lit and there is a box whose pitch range it can play. */
+    bool bandOn() const { return ctx.band != nullptr && bandBtn.getToggleState() && view.hasSelection() && view.selF1() > view.selF0(); }
+    juce::String bandNote() const
+    {
+        return bandOn() ? " PLAY BAND: only " + juce::String ((int) std::lround (view.selF0())) + " - " + juce::String ((int) std::lround (view.selF1())) + " Hz is heard (press Play band again for the whole sound)." : juce::String();
+    }
+    /** The Play band button (key F). Lit: what is in view plays at once, through the box's band. Unlit: the whole sound again (a play that is running starts again whole). */
+    void bandPressed()
+    {
+        if (! scanned || running) { bandBtn.setToggleState (false, juce::dontSendNotification); return; }
+        if (bandBtn.getToggleState() && ! view.hasSelection())
+        {
+            bandBtn.setToggleState (false, juce::dontSendNotification);
+            status.setText ("Draw a box first: Play band plays only the pitch range of the box (from its bottom edge to its top edge).", juce::dontSendNotification);
+            return;
+        }
+        if (bandBtn.getToggleState() || isPlayingNow()) playPressed();
+        else status.setText ("Play band is off: Play plays the whole sound.", juce::dontSendNotification);
     }
     void playOriginal()
     {
         if (applied) { if (ctx.stop) ctx.stop(); if (ctx.unapply) ctx.unapply(); applied = false; }
         playRange();
-        status.setText ("Playing the ORIGINAL sound, the part you can see. The playhead is on the picture.", juce::dontSendNotification);
+        status.setText ("Playing the ORIGINAL sound, the part you can see. The playhead is on the picture." + bandNote(), juce::dontSendNotification);
         refreshControls();
     }
     void playRepaired()
     {
         if (! applied)
         {
-            if (! ctx.apply || ! ctx.apply()) { status.setText ("The audio changed while the repair was being made, so it cannot be played. Press Fix again.", juce::dontSendNotification); prepared = false; preparedOps = 0; refreshControls(); return; }
+            if (! ctx.apply || ! ctx.apply()) { status.setText (notApplied ("so it cannot be played", "Press Fix again."), juce::dontSendNotification); prepared = false; preparedOps = 0; refreshControls(); return; }
             applied = true;
         }
         playRange();
-        status.setText ("Playing the REPAIRED sound (through the repair). " + keepName() + " keeps it, Undo takes the last fix off, or draw another box and ReTouch / De-click again.", juce::dontSendNotification);
+        status.setText ("Playing the REPAIRED sound (through the repair). " + keepName() + " keeps it, Undo takes the last fix off, or draw another box and ReTouch / De-click again." + bandNote(), juce::dontSendNotification);
         refreshControls();
     }
     void startRepairedPlayback()
@@ -2693,7 +2861,7 @@ private:
         else info.setText (juce::String ("Nothing selected")
                            + (committed.empty() ? juce::String() : juce::String ("      ") + juce::String ((int) history.size()) + " fix(es) made"), juce::dontSendNotification);
         const bool ready = scanned && ! running;
-        playBtn.setEnabled (ready); stopBtn.setEnabled (ready); loopBtn.setEnabled (ready); hearBox.setEnabled (ready);
+        playBtn.setEnabled (ready); stopBtn.setEnabled (ready); loopBtn.setEnabled (ready); hearBox.setEnabled (ready); bandBtn.setEnabled (ready);
         previewBtn.setEnabled (ready && view.hasSelection()); declickBtn.setEnabled (ready); gainBtn.setEnabled (ready && view.hasSelection());
         denoiseBtn.setEnabled (ready && view.hasSelection() && haveRoomTone()); roomBtn.setEnabled (ready && view.hasSelection());
         dehumBtn.setEnabled (ready && humPanel.anyOn()); humPanel.setReady (ready, view.hasSelection());                     // 3.44.0
@@ -2702,10 +2870,19 @@ private:
         revertBtn.setEnabled (ready && ! history.empty());
         redoBtn.setEnabled (ready && ! undone.empty());
         compareBtn.setEnabled (ready && ! history.empty());
+        {   // 4.2.21: the channels in the picture - there to choose from once the audio is read, with more than one track
+            const bool show = scanned && inPic.size() > 1;
+            if (show != chanBtn.isVisible()) { chanBtn.setVisible (show); resized(); }
+            chanBtn.setEnabled (ready);
+            const int on = pictureChannelCount (inPic), n = (int) inPic.size();
+            nameChanBtn();
+            if (on >= n) chanBtn.removeColour (juce::TextButton::buttonColourId); else chanBtn.setColour (juce::TextButton::buttonColourId, theme::accent);     // (lit: not every track is in the picture)
+        }
         compareBtn.setButtonText (showingAfter ? "Show before" : "Show fixed");
         refreshConsonantList();
         const bool canCopy = ready && view.hasSelection() && ctx.readChannels != nullptr && ctx.keepConsonant != nullptr;
         copyBtn.setEnabled (canCopy); copyMoveBtn.setEnabled (canCopy);
+        boxLevelBtn.setEnabled (ready && view.hasSelection());                     // (4.2.25: nothing is kept, so fermata:Live's Fixer has it too)
         const bool haveSel = selectedConsonant() != nullptr;
         consBox.setEnabled (! consList.empty()); renameBtn.setEnabled (haveSel && ctx.renameConsonant != nullptr); forgetBtn.setEnabled (haveSel && ctx.forgetConsonant != nullptr);
         pasteBtn.setEnabled (ready && haveSel);
@@ -2863,15 +3040,21 @@ private:
         const auto trackIds = ctx.trackIds;
         struct Out { MergedSpectrogram spec; std::shared_ptr<std::vector<std::vector<float>>> tracks; std::vector<RepairOp> ops; SpectralRepair::DeclickReport rep { 0, 0, 0, 0 }; };
         auto out = std::make_shared<Out>();
-        status.setText (spec.kind == FixSpec::Kind::Denoise ? "Denoising the box..." : spec.kind == FixSpec::Kind::Paste ? "Pasting the consonant..." : spec.kind == FixSpec::Kind::Dehum ? "Taking the hums out..." : "Fixing...", juce::dontSendNotification);
+        status.setText (juce::String (spec.kind == FixSpec::Kind::Denoise ? "Denoising the box..." : spec.kind == FixSpec::Kind::Paste ? "Pasting the consonant..." : spec.kind == FixSpec::Kind::Dehum ? "Taking the hums out..." : "Fixing...")
+                        + "  (" + workers::coresLine() + ")", juce::dontSendNotification);      // (4.2.18)
         previewBtn.setEnabled (false); declickBtn.setEnabled (false); denoiseBtn.setEnabled (false); dehumBtn.setEnabled (false); finishBtn.setEnabled (false); revertBtn.setEnabled (false); compareBtn.setEnabled (false);
         juce::Component::SafePointer<RepairDialog> self (this);
         const int detailN = detailSize();
         auto roomMono = std::make_shared<std::vector<denoise::Profile>> (ctx.roomMono);
         auto firstTracks = history.empty() ? origTracks : history.front().tracks;   // the sound as it was loaded, before any of these fixes
-        runJob ([src, firstTracks, out, group, spec, rate, detailN, roomMono, trackIds] (AudioJob& j) -> juce::String
+        std::shared_ptr<const MergedSpectrogram> before = origGen == picGen ? origSpec : nullptr;     // 4.2.18: the picture of 'src' - what the fix leaves alone is copied from it (4.2.21: if it is of the channels chosen now)
+        const auto mask = picMask();                                                // 4.2.21: the fix is made on EVERY track; its picture from the channels in the picture
+        runJob ([src, before, firstTracks, out, group, spec, rate, detailN, roomMono, trackIds, mask] (AudioJob& j) -> juce::String
                 {
+                    const auto tAll = juce::Time::getHighResolutionTicks();                      // 4.2.18: how long each part takes goes to the log
+                    int usedThreads = 1;
                     auto tracks = std::make_shared<std::vector<std::vector<float>>> (*src);       // from the last accepted state
+                    const auto copyText = workers::secondsSince (tAll); const auto tMend = juce::Time::getHighResolutionTicks();
                     // a denoise: each picture track's room tone - the box of this picture, learned from the track as it was loaded (as the files are, when they are
                     // written: once a fix had denoised the room tone itself, the picture learned a profile far too low from it), or the project's for that track
                     std::vector<std::shared_ptr<const std::vector<denoise::Profile>>> dnProf;
@@ -2920,6 +3103,7 @@ private:
                         // 3.30.0: the tracks side by side, on as many threads as the machine has to spare (each track's audio, settings and declick report are its own)
                         std::atomic<int> doneTracks { 0 }; std::mutex repLock;
                         const int threads = workers::threadsForMemory ((int) tracks->size(), (t1 - t0 + (juce::int64) (20.0 * rate)) * 40);     // (3.30.1: within the memory)
+                        usedThreads = juce::jmax (usedThreads, threads);
                         const auto err = workers::forEach ((int) tracks->size(), [&] (int ti) -> juce::String
                         {
                             const size_t i = (size_t) ti;
@@ -2937,8 +3121,43 @@ private:
                         fix.pasteChannels = nullptr;                                                  // (nor is the one track's part of a pasted consonant: each file gets its own)
                         out->ops[gi].spec = fix;
                     }
-                    out->spec = SpectralRepair::spectrogram (*tracks, rate, 1600, detailN);
+                    const auto mendText = workers::secondsSince (tMend); const auto tPic = juce::Time::getHighResolutionTicks();
+                    // 4.2.18 (asked for on 15 December 2026: the fix tools "really slow" on 48 tracks - "The fix itself is the longest"): the overview
+                    // picture used to be made again whole after every fix, on one thread - on 48 tracks that, not the mend, was the wait. Now only the
+                    // columns the fix can have changed are made again (SpectralRepair::spectrogram): which samples differ from the sound it was made
+                    // on is LOOKED AT, track by track - not worked out from the box - so the picture is exactly the one a whole new one would be.
+                    juce::int64 changedFrom = std::numeric_limits<juce::int64>::max(), changedTo = -1;
+                    {
+                        std::mutex lock;
+                        const auto err = workers::forEach ((int) tracks->size(), [&] (int ti) -> juce::String
+                        {
+                            const auto& a = (*src)[(size_t) ti]; const auto& b = (*tracks)[(size_t) ti];
+                            juce::int64 from = 0, to = (juce::int64) juce::jmax (a.size(), b.size());      // (another length: all of it)
+                            if (a.size() == b.size())
+                            {
+                                const size_t n = a.size(); size_t lo = 0, hi = n;
+                                while (lo < n && a[lo] == b[lo]) ++lo;
+                                if (lo == n) return {};                                                    // (this track is as it was)
+                                while (hi > lo && a[hi - 1] == b[hi - 1]) --hi;
+                                from = (juce::int64) lo; to = (juce::int64) hi;
+                            }
+                            std::lock_guard<std::mutex> g (lock);
+                            changedFrom = juce::jmin (changedFrom, from); changedTo = juce::jmax (changedTo, to);
+                            return {};
+                        }, [&j] { return j.cancelled(); });
+                        if (err.isNotEmpty()) return err;
+                    }
+                    out->spec = SpectralRepair::spectrogram (*tracks, rate, 1600, detailN, before.get(), changedFrom, changedTo, -1, mask.get());
                     out->tracks = tracks;
+                    {
+                        const char* kinds[] = { "Pitch", "ReTouch", "De-click", "ReHarmonise", "Denoise", "Paste", "De-hum" };
+                        const int k = juce::jlimit (0, 6, (int) spec.kind);
+                        workers::logTiming (juce::String (kinds[k]) + " (" + juce::String ((int) tracks->size()) + " tracks x " + juce::String (tracks->empty() ? 0.0 : (double) (*tracks)[0].size() / rate, 1) + " s, "
+                                            + juce::String ((int) group.size()) + (group.size() == 1 ? " box)" : " boxes)"), usedThreads,
+                                            "the tracks copied " + copyText + ", the mend " + mendText + ", the picture " + workers::secondsSince (tPic)
+                                            + (changedTo > changedFrom ? " (the sound changed from " + juce::String ((double) changedFrom / rate, 3) + " to " + juce::String ((double) changedTo / rate, 3) + " s)" : juce::String (" (nothing changed)"))
+                                            + "; " + workers::secondsSince (tAll) + " in all");
+                    }
                     return {};
                 },
                 [self, out] (const juce::String& err)
@@ -2949,14 +3168,14 @@ private:
                     double from = 1.0e30, to = -1.0e30;                                  // 3.38.0: where the sound changed (the boxes, feathering included, and a fix's cross-fades)
                     for (auto& o : out->ops) { from = juce::jmin (from, (double) o.t0 / self->ctx.rate); to = juce::jmax (to, (double) o.t1 / self->ctx.rate); }
                     from -= 0.05; to += 0.05;
-                    const bool shownCurrent = self->showingAfter || self->history.empty();      // (the picture showed the sound this fix was made on - not Compare's "before")
-                    self->history.push_back ({ self->origTracks, self->origSpec, (int) out->ops.size(), from, to });
+                    const bool shownCurrent = (self->showingAfter || self->history.empty()) && self->origGen == self->picGen;      // (the picture showed the sound this fix was made on - not Compare's "before"; 4.2.21: and its channels)
+                    self->history.push_back ({ self->origTracks, self->origSpec, (int) out->ops.size(), from, to, self->origGen });
                     self->undone.clear();                                                // (3.81.0: a new fix - what Undo took off before it cannot come back on top of it)
                     self->pvSpec = out->ops.back().spec;                                 // (with the lost samples found on all the tracks)
                     for (auto& o : out->ops) self->committed.push_back (o);
                     const auto& fixRef = out->ops.back().spec;
                     self->origTracks = out->tracks;
-                    self->origSpec = std::make_shared<MergedSpectrogram> (out->spec);
+                    self->origSpec = std::make_shared<MergedSpectrogram> (out->spec); self->origGen = self->picGen;
                     self->view.setData (std::move (out->spec), self->seconds(), true, shownCurrent ? from : 0.0, shownCurrent ? to : -1.0);   // (else: where the last fix was too)
                     self->showingAfter = true;
                     self->dropPendingPrepared();
@@ -3019,13 +3238,15 @@ private:
         auto out = std::make_shared<MergedSpectrogram>();
         status.setText ("Redrawing with another low-end detail...", juce::dontSendNotification);
         juce::Component::SafePointer<RepairDialog> self (this);
-        runJob ([src, out, rate, n] (AudioJob&) -> juce::String { *out = SpectralRepair::spectrogram (*src, rate, 1600, n); return {}; },
-                [self, out] (const juce::String& err)
+        const int gen = ++picGen;                                                // (4.2.21: the pictures kept for Undo, Redo and Show before are of the other detail - made again when they are shown; they used to be shown as they were)
+        const auto mask = picMask();
+        runJob ([src, out, rate, n, mask] (AudioJob&) -> juce::String { *out = SpectralRepair::spectrogram (*src, rate, 1600, n, nullptr, 0, -1, -1, mask.get()); return {}; },
+                [self, out, gen] (const juce::String& err)
                 {
                     if (self == nullptr) return;
                     if (err.isEmpty() && out->frames > 0)
                     {
-                        self->origSpec = std::make_shared<MergedSpectrogram> (*out);
+                        self->origSpec = std::make_shared<MergedSpectrogram> (*out); self->origGen = gen;
                         self->view.setData (std::move (*out), self->seconds(), true);
                         self->showingAfter = true;
                         self->status.setText ("Redrawn. Blended: fine bass below, sharp clicks above. Choose \"off\" for the sharpest timing everywhere.", juce::dontSendNotification);
@@ -3040,12 +3261,18 @@ private:
         return origTracks;
     }
     /** Makes the sharp picture of what is in view on its own thread (the previous request, if still running, is dropped). */
-    void startDetail (const PictureRequest& rq)
+    void startDetail (const PictureRequest& asked)
     {
         auto tr = shownTracks(); if (tr == nullptr || tr->empty()) return;
         if (detailCancel != nullptr) detailCancel->store (true);
         auto cancel = std::make_shared<std::atomic<bool>> (false); detailCancel = cancel;
         const double rate = ctx.rate; juce::Component::SafePointer<RepairDialog> self (this);
+        auto rq = asked;
+        if (someLeftOut() && inPic.size() == tr->size())                         // 4.2.21: a track left out is not read at all (picture::render skips a level of 0)
+        {
+            rq.opt.trackGain.assign (inPic.size(), 0.0f);
+            for (size_t i = 0; i < inPic.size(); ++i) if (inPic[i] != 0) rq.opt.trackGain[i] = 1.0f;
+        }
         std::thread ([tr, rq, rate, cancel, self]
         {
             try                                                                  // (nothing may escape a thread: out of memory leaves the quick picture, nothing worse)
@@ -3062,7 +3289,10 @@ private:
     void openSpectroSettings();
     void toggleCompare()
     {
-        if (history.empty() || origSpec == nullptr || history.back().spec == nullptr) return;
+        if (history.empty() || origSpec == nullptr || history.back().spec == nullptr || running) return;
+        // 4.2.21: the picture about to be shown was made from other channels (or with another low-end detail): made again first, then shown
+        if (showingAfter && history.back().gen != picGen && history.back().tracks != nullptr && ! history.back().tracks->empty()) { remakePicture (history.back().tracks, [this] { toggleCompare(); }); return; }
+        if (! showingAfter && origGen != picGen && origTracks != nullptr && ! origTracks->empty()) { remakePicture (origTracks, [this] { toggleCompare(); }); return; }
         showingAfter = ! showingAfter;
         view.setData (showingAfter ? *origSpec : *history.back().spec, seconds(), true, history.back().from, history.back().to);
         status.setText (showingAfter ? "Showing the fixed sound." : "Showing the sound before the last fix.", juce::dontSendNotification);
@@ -3072,17 +3302,19 @@ private:
     void revert()
     {
         if (history.empty() || running) return;
+        if (history.back().gen != picGen && history.back().tracks != nullptr && ! history.back().tracks->empty()) { remakePicture (history.back().tracks, [this] { revert(); }); return; }     // (4.2.21: its picture is of other channels: made again first)
         if (ctx.stop) ctx.stop();
         if (humPanel.hasScanned()) humPanel.setStatus ("Undo: the sound is as it was before the last fix. Press Find hums again to see the hums as they are now.");     // (3.44.0: the list may be stale)
         const int n = juce::jmax (1, history.back().ops);
         {   // 3.81.0: kept for Redo - the sound and picture with this fix, and its changes in their order
-            Undone u; u.tracks = origTracks; u.spec = origSpec; u.from = history.back().from; u.to = history.back().to;
+            Undone u; u.tracks = origTracks; u.spec = origSpec; u.gen = origGen; u.from = history.back().from; u.to = history.back().to;
             const size_t take = juce::jmin ((size_t) n, committed.size());
             u.ops.assign (committed.end() - (std::ptrdiff_t) take, committed.end());
             undone.push_back (std::move (u));
         }
-        origTracks = history.back().tracks; origSpec = history.back().spec;
-        const double from = showingAfter ? history.back().from : 0.0, to = showingAfter ? history.back().to : -1.0;     // (showing the sound before it already: anywhere)
+        const bool sameChannels = origGen == picGen;                             // (4.2.21: the picture in view is of the channels chosen now - else all of it is new)
+        origTracks = history.back().tracks; origSpec = history.back().spec; origGen = history.back().gen;
+        const double from = showingAfter && sameChannels ? history.back().from : 0.0, to = showingAfter && sameChannels ? history.back().to : -1.0;     // (showing the sound before it already: anywhere)
         history.pop_back();
         for (int k = 0; k < n && ! committed.empty(); ++k) committed.pop_back();
         dropPendingPrepared();
@@ -3097,15 +3329,17 @@ private:
     void redo()
     {
         if (undone.empty() || running || origSpec == nullptr) return;
+        if (undone.back().tracks != nullptr && ! undone.back().tracks->empty() && undone.back().gen != picGen) { remakePicture (undone.back().tracks, [this] { redo(); }); return; }     // (4.2.21: its picture is of other channels: made again first)
         if (ctx.stop) ctx.stop();
         auto u = std::move (undone.back()); undone.pop_back();
         if (u.tracks == nullptr || u.spec == nullptr) return;
-        history.push_back ({ origTracks, origSpec, juce::jmax (1, (int) u.ops.size()), u.from, u.to });
+        const bool sameChannels = origGen == picGen && showingAfter;             // (4.2.21: the picture in view is this sound's, of the channels chosen now - else all of it is new)
+        history.push_back ({ origTracks, origSpec, juce::jmax (1, (int) u.ops.size()), u.from, u.to, origGen });
         for (auto& o : u.ops) committed.push_back (o);
-        origTracks = u.tracks; origSpec = u.spec;
+        origTracks = u.tracks; origSpec = u.spec; origGen = u.gen;
         dropPendingPrepared();
         showingAfter = true;
-        view.setData (*origSpec, seconds(), true, u.from, u.to);
+        view.setData (*origSpec, seconds(), true, sameChannels ? u.from : 0.0, sameChannels ? u.to : -1.0);
         if (humPanel.hasScanned()) humPanel.setStatus ("Redo: the fix is back. Press Find hums again to see the hums as they are now.");
         status.setText ("Fix " + juce::String ((int) history.size()) + " is back (Redo). Press Play to listen; Undo takes it off again.", juce::dontSendNotification);
         refreshControls();
@@ -3148,12 +3382,21 @@ private:
         }
         if (! applied)
         {
-            if (! ctx.apply || ! ctx.apply()) { status.setText ("The audio changed while the repair was being made, so nothing was changed. Please try again.", juce::dontSendNotification); prepared = false; preparedOps = 0; refreshControls(); return; }
+            if (! ctx.apply || ! ctx.apply()) { status.setText (notApplied ("so nothing was changed", "Please try again."), juce::dontSendNotification); prepared = false; preparedOps = 0; refreshControls(); return; }
             applied = true;
         }
         if (ctx.accept) ctx.accept();
         accepted = true;
         closeDialogOf (this);
+    }
+    /** 4.2.27 (asked for on 19 December 2026, of "The audio changed while the repair was being made, so nothing was changed. Please try again." -
+        "What is this warning?"): the repaired audio was refused, and why. The window used to give one reason for all of them; the edit now says
+        which (ctx.whyNotApplied). Without one (fermata:Live's Fixer): the old words. */
+    juce::String notApplied (const juce::String& what, const juce::String& next) const
+    {
+        const auto why = ctx.whyNotApplied ? ctx.whyNotApplied() : juce::String();
+        if (why.isEmpty()) return "The audio changed while the repair was being made, " + what + ". " + next;
+        return "The repaired audio could not be put into the edit, " + what + ": " + why + ". " + next;
     }
     RepairContext ctx;
     InfoNote intro; juce::Label info, sensCap, strengthCap, surroundCap, weightCap, amountCap, residualCap, roomCap;
@@ -3204,6 +3447,7 @@ private:
     juce::Slider gainSlider; juce::Label gainCap;                                                             // 3.29.0: the Gain tab's amount, in the panel (G applies it at once)
     juce::TextButton playBtn { "Play" }, stopBtn { "Stop" };
     juce::ToggleButton loopBtn { "Loop" };
+    juce::TextButton bandBtn { "Play band" };                      // 4.2.25: lit - every play from this window through the box's pitch range only
     juce::Label hearCap; juce::ComboBox hearBox;
     bool prepared = false, applied = false, accepted = false, changedWhileRunning = false;
     size_t preparedOps = 0;                                        // how many changes the prepared files contain
@@ -3212,12 +3456,255 @@ private:
     juce::TextButton gainBtn { "Gain [G]" };
     bool gainNext = false; double gainNextDb = 0.0;                // the next fix is a gain change of the box (set by the Gain pop-up)
     struct Step { std::shared_ptr<std::vector<std::vector<float>>> tracks; std::shared_ptr<MergedSpectrogram> spec; int ops = 1;      // ops: how many changes the step made (3.29.0: one per rectangle of the selection)
-                  double from = 0.0, to = -1.0; };      // 3.38.0: the seconds its sound changed in (to < from: anywhere), so the sharp picture is made again only there
+                  double from = 0.0, to = -1.0;         // 3.38.0: the seconds its sound changed in (to < from: anywhere), so the sharp picture is made again only there
+                  int gen = 0; };                       // 4.2.21: which choice of channels (picGen) its picture was made with
     std::vector<Step> history;                                     // the state before each fix, for Undo
     // 3.81.0 (asked for on 29 November 2026: "a 'ReDo' button in all the Retouch style windows ... next to the undo button"): what Undo took off, newest
     // last - the sound and the picture WITH the fix, and its changes - so Redo puts it back as it was, without making it again. Emptied by a new fix.
-    struct Undone { std::shared_ptr<std::vector<std::vector<float>>> tracks; std::shared_ptr<MergedSpectrogram> spec; std::vector<RepairOp> ops; double from = 0.0, to = -1.0; };
+    struct Undone { std::shared_ptr<std::vector<std::vector<float>>> tracks; std::shared_ptr<MergedSpectrogram> spec; std::vector<RepairOp> ops; double from = 0.0, to = -1.0; int gen = 0; };
     std::vector<Undone> undone;
+
+    // ---- 4.2.21: the channels in the picture (asked for on 15 December 2026, working on some 48 tracks: "allow the user to select whatever channels
+    //      they like to contribute to the spectrogram, meaning they can simply turn some off"). Only the PICTURE is made from fewer tracks - the
+    //      overview and the sharp one: the sound in memory, what is heard, what the tools measure (lost samples, hums, the room tone, which side a
+    //      stray consonant is on) and every fix are of all the tracks, as the answer of 16 December says ("It should go to every track that was
+    //      selected"). A picture kept for Undo, Redo or Show before that was made with another choice is made again when it is next shown.
+    std::vector<char> inPic;                                       // one per track: 1 = in the picture (set when the audio has been read)
+    int picGen = 0, origGen = 0;                                   // the choice's number (a new one for every change of it, and of the low-end detail), and the one origSpec was made with
+    std::shared_ptr<std::vector<char>> pendingPic;                 // chosen while a job ran: taken up when it ends
+    juce::TextButton chanBtn { "Channels: all" };
+    void nameChanBtn()
+    {
+        const int on = pictureChannelCount (inPic), n = (int) inPic.size();
+        chanBtn.setButtonText (on >= n ? "Channels: all " + juce::String (n) : "Channels: " + juce::String (on) + " of " + juce::String (n));
+    }
+    bool someLeftOut() const { return pictureChannelCount (inPic) < (int) inPic.size(); }
+    std::shared_ptr<const std::vector<char>> picMask() const { return someLeftOut() ? std::make_shared<const std::vector<char>> (inPic) : nullptr; }
+    juce::StringArray channelNames() const
+    {
+        juce::StringArray n;
+        for (size_t i = 0; i < inPic.size(); ++i) n.add (i < ctx.trackNames.size() && ctx.trackNames[i].isNotEmpty() ? ctx.trackNames[i] : "Track " + juce::String ((int) i + 1));
+        return n;
+    }
+    juce::String channelsText() const { return pictureChannelsText (inPic, channelNames()); }
+    void openChannels()
+    {
+        if (! scanned || inPic.size() < 2) return;
+        auto panel = std::make_unique<PictureChannelsPanel> (channelNames(), pendingPic != nullptr && pendingPic->size() == inPic.size() ? *pendingPic : inPic);
+        juce::Component::SafePointer<RepairDialog> self (this);
+        panel->onChange = [self] (const std::vector<char>& m) { if (self != nullptr) self->setPictureChannels (m); };
+        juce::CallOutBox::launchAsynchronously (std::move (panel), chanBtn.getScreenBounds(), nullptr);
+    }
+    /** A job ended: a choice of channels made while it ran is taken up now (after what the job itself does when it ends). */
+    void jobEnded (const juce::String&) override
+    {
+        if (pendingPic == nullptr) return;
+        juce::MessageManager::callAsync ([self = juce::Component::SafePointer<RepairDialog> (this)]
+        {
+            if (self == nullptr || self->running || self->pendingPic == nullptr) return;
+            auto m = std::move (*self->pendingPic); self->pendingPic = nullptr;
+            self->setPictureChannels (std::move (m));
+        });
+    }
+public:
+    /** The channels ticked in the list: the picture is made again from them. Nothing else changes. */
+    void setPictureChannels (std::vector<char> m)
+    {
+        if (m.size() != inPic.size() || pictureChannelCount (m) == 0) return;
+        if (! scanned || running || origTracks == nullptr) { pendingPic = std::make_shared<std::vector<char>> (std::move (m)); return; }
+        pendingPic = nullptr;
+        if (m == inPic) return;
+        inPic = std::move (m); ++picGen;
+        if (ctx.keepPictureOff)
+        {
+            std::vector<juce::Uuid> off;
+            for (size_t i = 0; i < inPic.size() && i < ctx.trackIds.size(); ++i) if (inPic[i] == 0) off.push_back (ctx.trackIds[i]);
+            ctx.keepPictureOff (off);
+        }
+        remakePicture (origTracks, [this]
+        {
+            showingAfter = true;
+            view.setData (*origSpec, seconds(), true);
+            status.setText ("The picture is now made from " + channelsText() + ". Every track is still heard, and a fix still goes to every track.", juce::dontSendNotification);
+            refreshControls();
+        });
+    }
+    const std::vector<char>& pictureChannelsNow() const { return inPic; }
+private:
+    /** The picture of 'tr' - the sound as it is, or as it was before or after a fix - made from the channels chosen now and put wherever that sound's
+        picture is kept; then 'then'. (Nothing is shown here: 'then' does that.) */
+    void remakePicture (std::shared_ptr<std::vector<std::vector<float>>> tr, std::function<void()> then)
+    {
+        if (tr == nullptr || tr->empty() || running) return;
+        auto out = std::make_shared<MergedSpectrogram>(); const double rate = ctx.rate; const int n = detailSize(), gen = picGen;
+        const auto mask = picMask(); const int count = pictureChannelCount (inPic);
+        status.setText ("Making the picture from " + channelsText() + "...  (" + workers::coresLine() + ")", juce::dontSendNotification);
+        juce::Component::SafePointer<RepairDialog> self (this);
+        runJob ([tr, out, rate, n, mask, count] (AudioJob&) -> juce::String
+                {
+                    const auto t = juce::Time::getHighResolutionTicks();
+                    *out = SpectralRepair::spectrogram (*tr, rate, 1600, n, nullptr, 0, -1, -1, mask.get());
+                    workers::logTiming ("the picture made again (" + juce::String (count) + " of " + juce::String ((int) tr->size()) + " tracks x " + juce::String ((double) (*tr)[0].size() / rate, 1) + " s)",
+                                        workers::threadsFor (juce::jmax (1, out->frames)), "the picture " + workers::secondsSince (t));
+                    return {};
+                },
+                [self, tr, out, gen, then] (const juce::String& err)
+                {
+                    if (self == nullptr) return;
+                    if (err.isNotEmpty() || out->frames <= 0) { self->status.setText (err.isNotEmpty() ? err : juce::String ("The picture could not be made."), juce::dontSendNotification); self->refreshControls(); return; }
+                    auto sp = std::make_shared<MergedSpectrogram> (std::move (*out));
+                    if (self->origTracks == tr) { self->origSpec = sp; self->origGen = gen; }
+                    for (auto& h : self->history) if (h.tracks == tr) { h.spec = sp; h.gen = gen; }
+                    for (auto& u : self->undone) if (u.tracks == tr) { u.spec = sp; u.gen = gen; }
+                    if (then) then();
+                });
+        refreshControls();
+    }
+    // ---- for tools/fit-check only: the channels in the picture checked against a picture made afresh, step by step (each waits for the job before it)
+    bool pictureIsOf (const std::shared_ptr<std::vector<std::vector<float>>>& tr, const std::shared_ptr<MergedSpectrogram>& sp, const std::vector<char>& mask) const
+    {
+        if (tr == nullptr || sp == nullptr) return false;
+        const auto fresh = SpectralRepair::spectrogram (*tr, ctx.rate, 1600, detailSize(), nullptr, 0, -1, -1, &mask);
+        return fresh.frames == sp->frames && fresh.db.size() == sp->db.size() && fresh.lowDb.size() == sp->lowDb.size()
+            && std::memcmp (fresh.db.data(), sp->db.data(), fresh.db.size() * sizeof (float)) == 0
+            && (fresh.lowDb.empty() || std::memcmp (fresh.lowDb.data(), sp->lowDb.data(), fresh.lowDb.size() * sizeof (float)) == 0);
+    }
+    void checkWhenIdle (std::function<void()> next)
+    {
+        juce::Timer::callAfterDelay (40, [self = juce::Component::SafePointer<RepairDialog> (this), next]
+        {
+            if (self == nullptr) return;
+            if (self->running || self->pendingPic != nullptr) self->checkWhenIdle (next); else next();
+        });
+    }
+    /** For the small-screen check (4.2.25). Play band: what the button asks of the program - with stand-ins for the player, since nothing can be
+        heard there - with no box, with a box, with the box moved while it "plays", and switched off. Then the consonant's level: a box from 2 kHz
+        up in the middle of the picture, "In the box" at -6 dB, Change its level pressed - a fix like the others, the sound changed only round the
+        box, Undo takes it off. */
+    void checkBandLevel (int step)
+    {
+        auto log = [] (const juce::String& t, bool ok) { juce::Logger::writeToLog ("check: play band and consonant level - " + t + (ok ? ": as it should be" : ": WRONG")); };
+        auto next = [this, step] { checkWhenIdle ([this, step] { checkBandLevel (step + 1); }); };
+        const double len = seconds(), top = juce::jmin (16000.0, ctx.rate * 0.45);
+        switch (step)
+        {
+            case 0:
+            {
+                struct Said { juce::StringArray lines; bool playing = false; };
+                auto said = std::make_shared<Said>();
+                const auto play0 = ctx.play; const auto band0 = ctx.band; const auto pos0 = ctx.position; const auto stop0 = ctx.stop;
+                const bool had = ctx.band != nullptr;
+                ctx.band = [said] (double lo, double hi, bool running) { said->lines.add ((running ? "now " : "next ") + juce::String ((int) std::lround (lo)) + "-" + juce::String ((int) std::lround (hi))); };
+                ctx.play = [said] (double, double, bool) { said->lines.add ("play"); said->playing = true; };
+                ctx.stop = [said] { said->playing = false; };
+                ctx.position = [said] { return said->playing ? 0.5 : -1.0; };
+                view.clearSelection();
+                bandBtn.setToggleState (true, juce::dontSendNotification); bandPressed();
+                log (juce::String ("the button is ") + (had ? "there" : "NOT there") + "; pressed with no box: nothing is played and it is not lit", had && said->lines.isEmpty() && ! bandBtn.getToggleState());
+                view.selectBox (len * 0.4, len * 0.6, 500.0, 1000.0);
+                said->lines.clear();
+                bandBtn.setToggleState (true, juce::dontSendNotification); bandPressed();
+                log ("pressed with a box from 500 Hz to 1 kHz: " + said->lines.joinIntoString (", "),
+                     said->lines == juce::StringArray { "next 500-1000", "play", "next 0-0" } && bandBtn.getToggleState() && status.getText().contains ("500 - 1000 Hz"));
+                said->lines.clear();
+                view.selectBox (len * 0.4, len * 0.6, 2000.0, 4000.0);                    // the box moved while it plays: the band follows
+                log ("the box moved to 2 - 4 kHz while it plays: " + said->lines.joinIntoString (", "), said->lines.contains ("now 2000-4000") && ! said->lines.contains ("play"));
+                said->lines.clear();
+                playPressed();                                                             // Play (or Space) while it is lit: the band again
+                log ("Play while it is lit: " + said->lines.joinIntoString (", "), said->lines == juce::StringArray { "next 2000-4000", "play", "next 0-0" });
+                said->lines.clear();
+                bandBtn.setToggleState (false, juce::dontSendNotification); bandPressed();
+                log ("pressed again while it plays: " + said->lines.joinIntoString (", ") + " - the whole sound", said->lines == juce::StringArray { "play", "next 0-0" } && ! bandBtn.getToggleState());
+                ctx.play = play0; ctx.band = band0; ctx.position = pos0; ctx.stop = stop0;
+                // the consonant's level
+                selectTab (kTabConsonant);
+                view.selectBox (len * 0.45, len * 0.55, 2000.0, top);
+                boxLevel.setValue (-6.0, juce::dontSendNotification);
+                refreshControls();
+                log (juce::String ("the Consonants tab: \"In the box\" at ") + juce::String (boxLevel.getValue(), 1) + " dB, Change its level " + (boxLevelBtn.isEnabled() ? "ready" : "NOT ready") + ", its controls inside the panel",
+                     boxLevelBtn.isShowing() && boxLevelBtn.isEnabled() && boxLevel.isShowing() && contentR.contains (boxLevelBtn.getBounds()) && contentR.contains (boxLevel.getBounds())
+                     && ! boxLevelBtn.getBounds().intersects (copyMoveBtn.getBounds()) && boxLevelBtn.getWidth() >= 110);
+                changeConsonantLevel();
+                next(); break;
+            }
+            case 1:
+            {
+                const bool made = ! history.empty() && history.back().tracks != nullptr && origTracks != nullptr && history.back().tracks->size() == origTracks->size() && ! committed.empty();
+                bool every = made, outside = true; double most = 0.0;
+                if (made)
+                {
+                    const auto a = (juce::int64) std::llround ((len * 0.45 - 0.3) * ctx.rate), b = (juce::int64) std::llround ((len * 0.55 + 0.3) * ctx.rate);
+                    for (size_t i = 0; i < origTracks->size(); ++i)
+                    {
+                        const auto& now = (*origTracks)[i]; const auto& was = (*history.back().tracks)[i];
+                        bool changed = false;
+                        for (size_t n = 0; n < now.size() && n < was.size(); ++n)
+                            if (now[n] != was[n]) { changed = true; most = juce::jmax (most, (double) std::abs (now[n] - was[n])); if ((juce::int64) n < a || (juce::int64) n >= b) outside = false; }
+                        every = every && changed;
+                    }
+                }
+                const bool spec = made && committed.back().spec.repair.consonant && std::abs (committed.back().spec.repair.consonantKeep - consonants::levelGain (-6.0)) < 1.0e-9;
+                log (juce::String ("Change its level at -6 dB: a fix was made (") + (spec ? "the consonant's, with half of it put back" : "NOT the consonant's level") + "), the sound changed on "
+                     + (every ? "every track" : "NOT every track") + " by up to " + juce::String (most, 4) + ", and " + (outside ? "nowhere" : "ALSO") + " away from the box",
+                     made && spec && every && outside && most > 0.0 && status.getText().contains ("-6 dB"));
+                revert(); next(); break;
+            }
+            case 2:
+                log ("Undo: the sound as it was", history.empty());
+                selectTab (kTabConsonant); view.selectBox (len * 0.45, len * 0.55, 2000.0, top);      // (left on the Consonants tab with its box, for the picture)
+                break;
+            default: break;
+        }
+    }
+    void checkChannels (int step)
+    {
+        auto log = [] (const juce::String& t, bool ok) { juce::Logger::writeToLog ("check: channels - " + t + (ok ? ": as it should be" : ": WRONG")); };
+        const size_t n = inPic.size();
+        if (n < 2) { juce::Logger::writeToLog ("check: channels - WRONG: fewer than two tracks here"); return; }
+        auto only = [n] (size_t k) { std::vector<char> m (n, (char) 0); m[k] = 1; return m; };
+        const std::vector<char> all (n, (char) 1);
+        auto next = [this, step] { checkWhenIdle ([this, step] { checkChannels (step + 1); }); };
+        switch (step)
+        {
+            case 0:
+                log ("opened with " + channelsText() + ", the button \"" + chanBtn.getButtonText() + "\"", chanBtn.isVisible() && pictureIsOf (origTracks, origSpec, inPic));
+                setPictureChannels (all); next(); break;                          // (whatever was remembered: from every track first)
+            case 1:
+                setPictureChannels (only (0)); next(); break;
+            case 2:
+                log ("only the first ticked: the picture is of " + channelsText(), inPic == only (0) && pictureIsOf (origTracks, origSpec, inPic) && ! pictureIsOf (origTracks, origSpec, all) && origGen == picGen);
+                checkStep ("fix"); next(); break;
+            case 3:
+            {
+                bool every = ! history.empty() && history.back().tracks != nullptr && history.back().tracks->size() == origTracks->size();
+                for (size_t i = 0; every && i < origTracks->size(); ++i) every = (*origTracks)[i] != (*history.back().tracks)[i];
+                log (juce::String ("a fix with one channel in the picture: the sound changed on ") + (every ? "every track" : "NOT every track") + ", the picture is of the first channel as it is now",
+                     every && pictureIsOf (origTracks, origSpec, inPic));
+                setPictureChannels (all); next(); break;
+            }
+            case 4:
+                log ("every channel ticked again: the picture is of every track", pictureIsOf (origTracks, origSpec, all) && ! someLeftOut());
+                revert(); next(); break;                                          // (the picture kept for Undo is of one channel: made again first)
+            case 5:
+                log ("Undo: the sound before the fix, its picture of every track", history.empty() && undone.size() == 1 && pictureIsOf (origTracks, origSpec, all) && origGen == picGen);
+                setPictureChannels (only (1)); next(); break;
+            case 6:
+                redo(); next(); break;                                            // (the picture kept for Redo is of every track: made again first)
+            case 7:
+                log ("only the second ticked, then Redo: the fix is back, its picture of " + channelsText(), history.size() == 1 && undone.empty() && pictureIsOf (origTracks, origSpec, only (1)));
+                setPictureChannels (only (0)); next(); break;
+            case 8:
+                toggleCompare(); next(); break;                                   // (the picture of the sound before is of the second channel: made again first)
+            case 9:
+                log ("only the first ticked, then Show before: the picture of the sound before the fix, of " + channelsText(),
+                     ! showingAfter && ! history.empty() && pictureIsOf (history.back().tracks, history.back().spec, only (0)) && history.back().gen == picGen);
+                toggleCompare(); next(); break;
+            case 10:
+                log ("... and the fixed sound again, the button \"" + chanBtn.getButtonText() + "\"", showingAfter && pictureIsOf (origTracks, origSpec, only (0)) && chanBtn.getButtonText() == "Channels: 1 of " + juce::String ((int) n));
+                break;
+            default: break;
+        }
+    }
     juce::TextButton redoBtn { "Redo" };
     bool scanned = false, showingAfter = false;
     std::shared_ptr<std::vector<std::vector<float>>> origTracks;
@@ -3231,6 +3718,7 @@ private:
     juce::Label consHint, consCap, levelCap, nudgeCap, nudgeRead;
     juce::ComboBox consBox;
     juce::Slider level;
+    juce::Label boxLevelCap; juce::Slider boxLevel; juce::TextButton boxLevelBtn { "Change its level" };      // 4.2.25: the consonant in the box quieter or louder
     std::vector<ConsonantDef> consList;                            // the project's kept consonants, as the list shows them
     juce::String consListKey;                                      // (what the list was made from: it is made again only when that changes)
     juce::Uuid consSel;                                            // the one chosen in the list
@@ -3280,6 +3768,17 @@ private:
         };
         nb (nudgeL5, -5, "The consonant just pasted 5 ms earlier (Shift + comma)."); nb (nudgeL1, -1, "The consonant just pasted 1 ms earlier (comma).");
         nb (nudgeR1, 1, "The consonant just pasted 1 ms later (full stop)."); nb (nudgeR5, 5, "The consonant just pasted 5 ms later (Shift + full stop).");
+        // 4.2.25: the consonant in the box quieter or louder (consonants::levelSpec)
+        label (boxLevelCap, "In the box");
+        boxLevel.setSliderStyle (juce::Slider::LinearHorizontal); boxLevel.setRange (consonants::kLevelMinDb, consonants::kLevelMaxDb, 0.5); boxLevel.setValue (-6.0, juce::dontSendNotification); boxLevel.setScrollWheelEnabled (false);
+        boxLevel.setTextBoxStyle (juce::Slider::TextBoxRight, false, 60, 22); boxLevel.setTextValueSuffix (" dB"); boxLevel.setDoubleClickReturnValue (true, -6.0);
+        boxLevel.setTooltip ("How much quieter (-) or louder (+) the consonant in the box becomes when you press Change its level. Only the consonant moves: the vowel and the room under it, and "
+                            "everything else in the box, stay as they are. Double-click: -6 dB.");
+        boxLevelBtn.setTooltip ("Makes the consonant in the box quieter or louder by the amount set, on EVERY track and channel, each by the same amount (an 's' that sticks out at the end of a phrase, say). "
+                               "It is the consonant the stray-consonant ReTouch finds in the box - what Copy consonant would keep - put back at that level; the rest of the box is not touched "
+                               "(Gain would turn the whole box down). Draw the box round the consonant from about 2 kHz up. Like the other fixes: Play to listen, Undo takes it off.");
+        boxLevelBtn.onClick = [this] { changeConsonantLevel(); };
+        addChildComponent (boxLevel); addChildComponent (boxLevelBtn); boxLevelBtn.setWantsKeyboardFocus (false);
         copyBtn.onClick = [this] { copyConsonant (false); };
         copyMoveBtn.onClick = [this] { copyConsonant (true); };
         renameBtn.onClick = [this] { renamePressed(); };
@@ -3287,6 +3786,20 @@ private:
         pasteBtn.onClick = [this] { pasteConsonant(); };
         pasteBtn.setColour (juce::TextButton::buttonColourId, theme::accent);
         for (auto* c : std::initializer_list<juce::Component*> { &copyBtn, &copyMoveBtn, &renameBtn, &forgetBtn, &pasteBtn, &consBox }) { addChildComponent (c); c->setWantsKeyboardFocus (false); }
+    }
+    /** 4.2.25 (asked for on 18 December 2026: "lower/boost the volume of the selected consonant across the multitrack ... the 's' at the end of the piece is
+        too loud, I want to quieten it without it doing the whole selected square, just quietening the consonant inside it"): the consonant the stray-consonant
+        ReTouch finds in the box, put back so many dB quieter or louder on every track (consonants::levelSpec). A fix like the others: Play, Undo, write back. */
+    void changeConsonantLevel()
+    {
+        if (! scanned || running || ! view.hasSelection()) return;
+        const double db = boxLevel.getValue();
+        if (std::abs (db) < 0.05) { status.setText ("0 dB changes nothing: set how much quieter (-) or louder (+) the consonant in the box should be.", juce::dontSendNotification); return; }
+        juce::int64 t0 = 0, t1 = 0;
+        const auto spec = consonants::levelSpec (buildSpec (t0, t1, 0), db);
+        if (t1 - t0 < (juce::int64) (0.005 * ctx.rate)) { status.setText ("The box is too short to hold a consonant.", juce::dontSendNotification); return; }
+        nextNote = "The consonant in the box is " + consonants::levelText (db) + " on every track; the rest of the box is as it was. ";
+        startFix (spec, t0, t1);
     }
     const ConsonantDef* selectedConsonant() const { for (auto& c : consList) if (c.id == consSel) return &c; return nullptr; }
     bool lastIsPaste() const { return ! committed.empty() && committed.back().spec.kind == FixSpec::Kind::Paste; }

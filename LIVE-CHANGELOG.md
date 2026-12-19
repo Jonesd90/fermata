@@ -8,6 +8,238 @@ fermata:Live is the live-concert recorder that goes with fermata (see `docs/LIVE
 
 A line that starts with **Shared:** is a change to the code fermata shares (see `COMPATIBILITY.md`), so fermata's next build mentions it too.
 
+## 0.10.56
+Built 19 December 2026 (the conversation for both programs), with fermata 4.2.27. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/AudioOps.h`, `.cpp` - `PieceResult::sourceStartsLater` / `sourceEndsSooner`, set by `fixPiece` when the source
+  file holds less than was asked for. `src/core/EditFix.h` - `applyRegionJob` takes a repaired file that stops where its source does
+  (an edit's fix in fermata), and words its refusals for people. `src/ui/SpectralWindow.h` - `RepairContext::whyNotApplied`, optional:
+  the Fixer sets none, so its message is as it was. Nothing new is saved.
+
+## 0.10.55
+Built 19 December 2026 (the conversation for both programs), with fermata 4.2.26. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/Mixer.h` - `MixerState::asleep`: a mixer read with its plug-ins kept as saved and not started. `src/core/Project.h`,
+  `.cpp` - `Project::lazyEditMixers`, which a program switches on to have an Edit's mixer read that way (fermata does, to open big
+  projects sooner; fermata:Live does not, so every mixer it reads starts its plug-ins as before), `waitingPlugins`, `wakeMixer`; a mix
+  applied to a sleeping mixer starts nothing; `pluginsMissingFrom` counts what a sleeping mixer keeps as saved. Nothing new is saved.
+  `src/ui/SpectralWindow.h` - one more step for the off-screen window check (`"fix-write"`), never used by a program.
+
+## 0.10.54
+Built 18 December 2026 (the conversation for both programs), with fermata 4.2.25.
+
+- **The Fixer's Consonants tab has "In the box" and Change its level**: the consonant in the box so many dB quieter or louder on
+  every track - only the consonant, not the vowel under it or the rest of the box. It comes with the window fermata:Live shares with
+  fermata (below); a fix like the Fixer's others. (Copying consonants is still fermata's.)
+- **Shared:** `src/ui/SpectralWindow.h` - the Consonants tab's level controls (above); the Play band button and `RepairContext::band`,
+  which the Fixer leaves empty, so it has no such button (its player is its own, not fermata's engine). `src/core/SpectralRepair.h`,
+  `src/core/AudioOps.cpp`, `src/core/Consonants.h` - the consonant put back at a level (`RepairParams::consonantKeep`, `levelSpec`).
+  `src/core/PlayBand.h` (new) and `src/core/AudioEngine.h`, `.cpp` - a play heard through a band (`setNextPlayBand`; never applied while
+  anything records, and only where it is asked for: fermata:Live never asks). `src/core/Edit.h`, `src/core/Project.cpp`,
+  `src/core/EditVersions.h`, `src/core/Retime.cpp` - a volume change of an edit can have points drawn by hand (`"shapes"` inside an
+  entry of `"volumeAreas"`, written only for one). fermata:Live makes no edits: its recorder and its player are as they were.
+
+## 0.10.53
+Built 18 December 2026 (the conversation for both programs), with fermata 4.2.24. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/Playback.h`, `.cpp` and `src/core/AudioEngine.h` - a play from memory at any speed, forwards or backwards
+  (fermata's shuttle dial: `ShuttleAudio`, `PlaybackSession::setShuttle`, `AudioEngine::setShuttleSpeed`); `src/core/Project.h`,
+  `.cpp` - `Project::writeBackEdit` (fermata's Trim window writes its copy of an edit back), and the list of what an undo keeps as a
+  function of its own; `src/core/StripOrder.h` - a main Ext Bus can be moved among a mixer's strips; `src/core/TrimCopy.h` and
+  `src/core/Shuttle.h` (new); `src/core/MasterDef.h`, `.cpp` and `src/core/MasterExport.h`, `.cpp` - the listening copy with all the
+  pieces in it can have a name of the user's own (`"formName"` in the project's export settings, written only when there is one).
+  fermata:Live starts no shuttle and writes back no copy: its recorder and its player are as they were.
+
+## 0.10.52
+Built 18 December 2026 (the conversation for both programs), with fermata 4.2.23. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/AudioEngine.h`, `.cpp` - a quick stop of what plays that any thread may ask for (`askQuickStop`; refused while
+  a take records, and ignored by the audio thread then); `src/core/SpacePresses.h`, `src/core/KeyWatch.h` (new) and the watcher's
+  Windows calls in `src/core/CoreReservation.cpp` - fermata's Space, watched from a thread of its own; `src/ui/WaveColor.h` - a file's
+  size is asked of the disk at most once in ten seconds, not at every redraw. fermata:Live starts no watcher and never asks for a
+  quick stop: its recorder is as it was.
+
+## 0.10.51
+Built 16 December 2026 (the conversation for both programs), with fermata 4.2.21.
+
+- **The Fixer's ReTouch window has a Channels button** (it is fermata's window): which of its tracks make the picture - untick some and
+  the picture is made and redrawn sooner. Every track is still heard, and a fix still goes to every track. The Fixer keeps no choice:
+  every track is in the picture each time the window opens.
+- **Shared:** `src/core/PictureChannels.h` (new) - the channels in a picture window's picture; `src/core/SpectralRepair.h` - the picture
+  of some of the tracks (`spectrogram`'s `use`); `src/ui/SpectralWindow.h` - `RepairContext::pictureOff` / `keepPictureOff`, the
+  list (`PictureChannelsPanel`), `JobDialogBase::checkStep`.
+
+## 0.10.50
+Built 15 December 2026 (the conversation for both programs), with fermata 4.2.20. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/Edit.h` - a join whose fades meet across a space between its two pieces is committed like any other; a take put
+  into an edit is joined with equal-power fades on both sides; `src/core/Retime.cpp` - the ReTimEr carries markers, bar marks, comment
+  flags and volume areas with their music; `src/core/CoreReservation.h`, `.cpp`, `src/core/Workers.h` - Pre holds the cores kept for
+  fermata's audio, and why they are held is known. fermata:Live has no edits and keeps no cores.
+
+## 0.10.49
+Built 15 December 2026 (the conversation for both programs), with fermata 4.2.19. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/Edit.h` - `EditDef::trimOverdub` (the start or the end of an overdub trimmed in fermata's edit window);
+  `src/core/Project.h`, `.cpp` - a change can be told to the windows without being a step of the undo history (`changedNoStep`, for
+  fermata's trim editor), and undo / redo make a step of such changes first. fermata:Live has no overdubs and no trim editor, and
+  nothing in it calls the new function.
+
+## 0.10.48
+Built 15 December 2026 (the conversation for both programs), with fermata 4.2.18. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/CoreReservation.h`, `.cpp` - the cores kept for fermata's audio can be kept only while they are needed
+  (`CoreReservationSettings::when`, `CoreReservation::setNeeded`); fermata:Live keeps none, and nobody tells it otherwise.
+  `src/core/Workers.h` - offline work on up to 32 threads (it was 16), its helper threads a step below normal priority, and timing lines
+  for the log; `src/core/SpectralRepair.h` - fermata's ReTouch picture on several threads; `src/core/AudioOps.cpp` - a timing line.
+
+## 0.10.47
+Built 14 December 2026 (the conversation for both programs), with fermata 4.2.17. Nothing of fermata:Live's own changed.
+
+- **Shared:** `src/core/Edit.h`, `src/core/EditVersions.h`, `src/core/Playback.cpp`, `src/core/Project.cpp` - fermata's long fades (the
+  fade at the end or the start of an edit, across its joins: a volume area with `fade` set) and a volume change made from its full-level
+  part with the fades outside it. fermata:Live makes neither, so nothing it records or plays changes.
+
+## 0.10.46
+Built 14 December 2026 (the conversation for both programs), with fermata 4.2.16. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/Edit.h` - a piece put in place of a marked part (fermata's Find other versions) is joined with equal-power fades
+  on both sides of both joins; `src/core/Retime.h`, `src/core/Retime.cpp` - two functions for fermata's Find other versions (a version made to fit the
+  marked part's length) and one more setting of a retime request, which leaves a request that does not give it exactly as it was.
+  fermata:Live does not use the ReTimEr.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.45
+Built 9 December 2026 (the conversation for both programs), with fermata 4.2.15. Nothing of fermata:Live's own changed.
+- **Shared:** `src/ui/HotKeysLines.h` - two more lines in fermata's sections of the list of keys (F12 for its help window; selecting an Int
+  Bus in its mixer). fermata:Live's HotKeys window does not show those sections.
+- To test: fermata:Live opens, records and plays as before; its HotKeys window is as it was.
+
+## 0.10.44
+Built 9 December 2026 (the conversation for both programs), with fermata 4.2.14. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/Edit.h` - `EditDef::setFadeLength` (new: a fade given a length, for fermata's trim editor); `src/core/Mixer.h`,
+  `src/core/Project.cpp` - a mixer's pinned strips (fermata's mixer window: strips kept in sight at its left or right) are saved with the
+  mixer and read back; a project that has none is written exactly as before; `src/ui/HotKeysLines.h` - lines for fermata's trim window and
+  mixer in the list of keys. fermata:Live uses none of it; a project with pinned strips opens in it as any other.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.43
+Built 8 December 2026 (the conversation for both programs), with fermata 4.2.13. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/PitchPipe.h` (fermata's pitch pipe: its keyboard sound is a worked-out piano note; the click's hi-hat may be up to
+  20 dB above the beat), `src/core/Project.h`, `src/core/Project.cpp` (a new project's click sound is "Click"; the hi-hat's level is read up
+  to +20), `src/core/TempoMap.h` (the same range), `src/core/WaveStats.h` (where the loudest and quietest windows and the clipped samples
+  are), `src/ui/SpectralWindow.h` (the spectrogram can mark stretches of time: `setTimeSpans`; nothing is marked unless asked).
+  fermata:Live has no pitch pipe, click or figures window, so nothing in it looks or sounds different.
+- To test: fermata:Live opens, records and plays as before; its ReTouch window (the Fixer) shows its spectrogram as before.
+
+## 0.10.42
+Built 8 December 2026 (the conversation for both programs), with fermata 4.2.12. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/TakeMatch.h`, `src/core/TakeMatch.cpp` - the search for a passage in a take (`findVersions`) takes an optional tempo
+  range, for fermata's "already used" overlay; with none given it is 0.8 to 1.25 as before. fermata:Live does not use the search.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.41
+Built 8 December 2026 (the conversation for both programs), with fermata 4.2.11. Nothing of fermata:Live's own changed.
+- **Shared:** bar marks (fermata's new bars lane; `src/core/BarMarks.h`, and in `Takes.h`, `Edit.h`, `EditVersions.h`, `Project.cpp`): a take
+  and an edit may have a list `barMarks` in the project's files. fermata:Live reads them and writes them back as they were; it shows none.
+  `src/ui/HotKeysLines.h` has fermata's new lines (key 9 in its take and edit windows).
+- To test: fermata:Live opens, records and plays as before; a project with bar marks made in fermata still has them after fermata:Live saved it.
+
+## 0.10.40
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.10. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/Project.h`, `src/core/Project.cpp` - the undo history: a take window's marks 1 / 2 (fermata's keys 1 and 2) are part
+  of undo and redo, as steps of their own that are not counted among the 30. fermata:Live sets no such marks; its undo works as before.
+- To test: fermata:Live opens, records and plays as before; Ctrl+Z and Ctrl+Y as before.
+
+## 0.10.39
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.9. Nothing of fermata:Live's own changed.
+- **Shared:** `src/ui/Uikit.h` - a new key picture (`Icon::Used`, for fermata's take window), added at the end of the list.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.38
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.8.
+- **Waveforms are drawn faster** (4 to 40 times, the wider the more): the outline's little rectangles were handed to the drawing in a way that
+  compared each with every other. The picture is the same, pixel for pixel.
+- **Shared:** `src/ui/WaveDraw.h` (the above), `src/ui/WaveThumb.h` and `src/ui/WaveStore.h` (fermata fetches and writes its outlines in the
+  background: `loadInBackground`, `writer`, the pool's quick readers, `loadThumbnailInBackground`, `saveThumbnailInBackground`; the saver writes
+  in the background). fermata:Live's take view loads its outlines as before.
+- To test: fermata:Live opens, records and plays as before; its waveforms look the same.
+
+## 0.10.37
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.6. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/MusicFind.h` - `analyseFiles` asks a function whether to wait (it took a flag). fermata:Live does not use the finder.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.36
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.4. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/MusicFind.h` - fermata's music finder brings 48 / 96 / 192 kHz tracks down to 16 kHz with a filter of its own (Decimator),
+  and `analyseFiles` can be made to wait (pause). fermata:Live does not use the finder.
+- To test: fermata:Live opens, records and plays as before.
+
+## 0.10.35
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.3. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/Project.cpp` - a project whose files are found in its own folder but not where they were saved (it was moved or copied)
+  is marked as changed when it is read, and its next save writes every window file again with the files' places as they are now. Before, every
+  opening of such a project asked the disc about every file.
+- To test: a project copied to another folder opens in fermata:Live with its own recordings, and after a save opens as quickly as any other.
+
+## 0.10.34
+Built 7 December 2026 (the conversation for both programs), with fermata 4.2.2. Nothing of fermata:Live's own changed.
+- **Shared:** `src/core/Edit.h` - EditDef::commitJoin no longer moves the edges of two pieces that overlap by more than their crossfade (a layer,
+  not a join); every other join as before. `src/core/Aaf.h/.cpp` - AafPiece::overdubs and aafLayers (fermata's AAF import; fermata:Live does not use
+  them).
+- To test: an edit made in fermata, trimmed in its Trim window, opens and plays in fermata:Live as before.
+
+## 0.10.33
+Built 6 December 2026 (the conversation for both programs), with fermata 4.2.1. Nothing of fermata:Live's own changed.
+- **Shared:** `src/ui/Uikit.h` - the small drawn toggles (fermata:Live's take window uses LoopButton) can have a name written under their
+  picture (`setWords`); fermata:Live gives them none, so they look as before. `buttonNamesShown()` is the switch fermata's picture buttons
+  used through IconButton::showNames(). Four new pictures in `Icon`, added at the end.
+- To test: fermata:Live's take window's loop button looks and works as before.
+
+## 0.10.32
+Built 6 December 2026 (the conversation for both programs), with fermata 4.2.0. Nothing of fermata:Live's own changed.
+- **Shared:** fermata's music finder and Complete Session Takes export are in the shared core: `src/core/MusicFind.h` and
+  `src/core/SessionTakes.h` (new, header only; fermata:Live uses neither), `TakeGroup::musicState / musicIn / musicOut / musicByHand` and
+  `TakeWindowDef::findMusic` in `src/core/Takes.h`, saved in the take window's file as each take's `music` and the window's `findMusic` (only
+  when set). fermata:Live reads them and writes them back unchanged.
+- **Shared:** `grid::flow` (src/ui/Uikit.h) takes one more argument, with a default that leaves every use as it was; the picture buttons'
+  names (`IconButton`) are drawn in buttons 30 high or more (34). fermata:Live's buttons have no names in them, so nothing shows there.
+- To test: a project whose takes have had their music found in fermata still has it after fermata:Live has opened and saved that project.
+
+## 0.10.31
+Built 6 December 2026 (the conversation for both programs), with fermata 4.1.0. Nothing of fermata:Live's own changed but one line of text.
+- **Shared:** the bounce folder is **"_Bounced Media"** (`Project::bouncedFolder()`), so that it is first in File Explorer: fermata:Live's Bounce
+  out writes there in a new project. A project that has "Bounced Media" goes on using it until fermata renames it (fermata asks when it opens
+  the project; fermata:Live does not ask and does not rename). After the rename, what the project's files say is in "Bounced Media" is found in
+  "_Bounced Media" when they are read - in both programs.
+- **Shared:** `EditDef` gained `insertSample` (fermata's INSERT flag can be anywhere, not only on a join), saved with the edit only when set;
+  `EditDef::insertRegion` leaves the insert point at the end of the piece put in (it went back to the end of the edit); `Project::moveTracks`
+  is new (fermata's Project designer). fermata:Live has no edit window: it reads `insertSample` and writes it back unchanged.
+- To test: Bounce out in a new project writes into "_Bounced Media"; in a project recorded before, into its "Bounced Media" as before.
+
+## 0.10.30
+Built 6 December 2026 (the conversation for both programs), with fermata 4.0.0. Nothing of fermata:Live's own changed.
+- **Shared:** fermata's tempo map click is in the shared core: `src/core/TempoMap.h` (new: the map, its file, a take window's settings for it),
+  `MapClick` and its place in `AuxSounds` in `src/core/PitchPipe.h` (silent until it is started; fermata:Live never starts it),
+  `TakeWindowDef::tempoClick` in `src/core/Takes.h` and `Project::tempoMapsFolder()`. A take window's file gained the key `tempoClick`, written
+  only when it is set: fermata:Live reads it and writes it back unchanged.
+- **Shared:** `src/core/Project.h/.cpp` has three new functions fermata uses after a crash (`backupTakeWindows`, `takesOnlyInBackup`,
+  `adoptBackupTakes`), and `recoverTakeNotes` keeps a take's notes file while a newer backup is waiting to be asked about. fermata:Live writes
+  no backup, so none of it runs there.
+- To test: a recording made in fermata:Live opens in fermata as before, and a project whose take window has a tempo map in fermata still has
+  it after fermata:Live has opened and saved that project.
+
+## 0.10.29
+Built 4 December 2026 (the conversation for both programs), with fermata 3.91.0. Nothing of fermata:Live's own changed.
+- **Shared:** the project's saving code (`src/core/Project.h/.cpp`) can now write a save into a backup folder (`prepareBackupSave`; a save
+  job carries `pathsFrom` and `backup`; the "unsaved" marks also set `backupDirty`). fermata uses it for its automatic saves. fermata:Live
+  never calls it: it saves the project itself, when it always did. To test: a recording made in fermata:Live opens in fermata as before.
+
+## 0.10.28
+Built 4 December 2026 (the conversation for both programs), with fermata 3.90.0. Nothing of fermata:Live's own changed.
+- **Shared:** the Display Organiser's list of the program's own layouts (`LayoutDef::builtIns`, `src/core/ScreenLayout.h`) has one more,
+  "Edit above take". fermata:Live has no edit windows, so nothing changes in what it does; it is rebuilt with the shared code.
+
 ## 0.10.27
 Built 30 November 2026 (the conversation for both programs), with fermata 3.84.0. Nothing of fermata:Live's own changed.
 - **Shared:** an edit carries one more view setting, `EditDef::showFxJoins` (fermata's edit window: show or hide the joins offline

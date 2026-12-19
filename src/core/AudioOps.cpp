@@ -249,7 +249,8 @@ bool spliceFile (juce::AudioFormatManager& fm, const juce::File& src, const juce
         if (! readRange (*rs, pos, n, a)) { error = "Could not read the audio."; w.reset(); dest.deleteFile(); return false; }
         if (pos + n > s0 && pos < s1)
         {
-            readRange (*rr, pos - s0, n, b);
+            // (3.46.1: a corrected file that cannot be read here is an error - it used to be passed over, and silence went into the new file in its place)
+            if (! readRange (*rr, pos - s0, n, b)) { error = "Could not read the corrected file " + repl.getFileName() + "."; w.reset(); dest.deleteFile(); return false; }
             for (juce::int64 i = 0; i < n; ++i)
             {
                 const auto t = pos + i;
@@ -366,8 +367,69 @@ void resolvePaste (FixSpec& spec, const juce::Uuid& track)
         spec.pasteChannels = std::shared_ptr<const std::vector<std::vector<float>>> (spec.paste, t);     // (aliases the consonant: no copy, kept alive with it)
 }
 
+/** 3.33.0: keeps only the part of a fix that a soft selection lets through: 'after' = before + mask x (after - before), worked out in a short-time spectrum
+    (a Hann window, three quarters overlapped, which adds up exactly: where the mask is 1 everywhere the fix is kept to the sample). Each channel on its own. */
+static void keepMasked (const std::vector<std::vector<float>>& before, std::vector<std::vector<float>>& after, double sr, long s0, long s1, const FixSpec& spec)
+{
+    const auto& m = *spec.mask;
+    const int N = sr > 64000.0 ? 4096 : 2048, hop = N / 4, bins = N / 2 + 1;
+    std::vector<double> w ((size_t) N);
+    for (int k = 0; k < N; ++k) w[(size_t) k] = 0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * (double) k / (double) N);     // (periodic: the overlaps add up to 1.5)
+    std::vector<double> frame ((size_t) N), back ((size_t) N); std::vector<std::complex<double>> X ((size_t) bins);
+    std::vector<float> gain ((size_t) bins);
+    for (size_t c = 0; c < after.size() && c < before.size(); ++c)
+    {
+        auto& y = after[c]; const auto& x = before[c];
+        const long L = (long) juce::jmin (y.size(), x.size());
+        const long lo = juce::jmax (0L, s0 - N), hi = juce::jmin (L, s1 + N);           // (a fix changes its box and a little round it: its own fades)
+        if (hi - lo < 2) continue;
+        std::vector<double> d ((size_t) (hi - lo)), out ((size_t) (hi - lo), 0.0);
+        bool any = false;
+        for (long n = lo; n < hi; ++n) { d[(size_t) (n - lo)] = (double) y[(size_t) n] - (double) x[(size_t) n]; any = any || d[(size_t) (n - lo)] != 0.0; }
+        if (! any) continue;
+        for (long fs = lo - N + hop; fs < hi; fs += hop)
+        {
+            bool live = false;
+            for (int k = 0; k < N; ++k) { const long n = fs + k; frame[(size_t) k] = n >= lo && n < hi ? d[(size_t) (n - lo)] * w[(size_t) k] : 0.0; live = live || frame[(size_t) k] != 0.0; }
+            if (! live) continue;
+            const double tc = ((double) (fs + N / 2 - s0) + (double) spec.maskLead) / sr;        // the middle of the frame, in the mask's time
+            bool none = true;
+            for (int b = 0; b < bins; ++b) { gain[(size_t) b] = m.at (tc, (double) b * sr / (double) N); none = none && gain[(size_t) b] <= 0.0f; }
+            if (none) continue;
+            denoise::detail::realForward (frame.data(), N, X.data());
+            for (int b = 0; b < bins; ++b) X[(size_t) b] *= (double) gain[(size_t) b];
+            denoise::detail::realInverse (X.data(), N, back.data());
+            for (int k = 0; k < N; ++k) { const long n = fs + k; if (n >= lo && n < hi) out[(size_t) (n - lo)] += back[(size_t) k] * w[(size_t) k] / 1.5; }
+        }
+        for (long n = lo; n < hi; ++n) y[(size_t) n] = (float) ((double) x[(size_t) n] + out[(size_t) (n - lo)]);
+    }
+}
+
 void applyFix (std::vector<std::vector<float>>& chans, double sr, long s0, long s1, const FixSpec& spec, long xfade)
 {
+    if (spec.mask != nullptr && spec.mask->valid() && (spec.kind == FixSpec::Kind::Patch || spec.kind == FixSpec::Kind::Denoise || spec.kind == FixSpec::Kind::Dehum)
+        && (spec.lostKnown ? spec.lost.empty() : ! findsLost (spec, sr, s0, s1)))
+    {   // 3.33.0: a soft selection - the fix on its box, then only what the mask lets through (not with lost samples to put back: they move the timing)
+        const auto before = chans;
+        FixSpec plain = spec; plain.mask = nullptr;
+        applyFix (chans, sr, s0, s1, plain, xfade);
+        keepMasked (before, chans, sr, s0, s1, spec);
+        return;
+    }
+    if (spec.kind == FixSpec::Kind::Patch && spec.repair.mode == RepairMode::Attenuate && spec.repair.consonant && spec.repair.consonantKeep > 0.0)
+    {   // 4.2.25 (asked for on 18 December 2026: "use the 'Consonants' engine ... to lower/boost the volume of the selected consonant across the multitrack ...
+        // the 's' at the end of the piece is too loud, I want to quieten it without it doing the whole selected square, just quietening the consonant inside
+        // it"): the consonant in the box quieter or louder. The stray-consonant ReTouch takes it out at full strength - what it takes out IS the consonant (what
+        // Copy consonant keeps: consonants::extract) - and that much of it goes back: so many times what was taken out. The vowel and the room under it are
+        // what the ReTouch left, as they were; where the ReTouch changed nothing (outside its box) nothing changes here. Nothing is moved in time.
+        const auto before = chans;
+        FixSpec out = spec; out.repair.consonantKeep = 0.0; out.repair.strength = 1.0; out.lostKnown = true; out.lost.clear();
+        applyFix (chans, sr, s0, s1, out, xfade);
+        const float g = (float) spec.repair.consonantKeep;
+        for (size_t c = 0; c < chans.size() && c < before.size(); ++c)
+            for (size_t n = 0; n < chans[c].size() && n < before[c].size(); ++n) chans[c][n] += g * (before[c][n] - chans[c][n]);
+        return;
+    }
     if (spec.kind == FixSpec::Kind::Paste)                                      // a kept consonant, added on top from s0 (s0 may be outside the audio: only the overlap)
     {
         juce::ignoreUnused (s1, xfade);
@@ -408,6 +470,7 @@ void applyFix (std::vector<std::vector<float>>& chans, double sr, long s0, long 
             case FixSpec::Kind::Denoise:
                 if (spec.dnProfiles != nullptr && ! spec.dnProfiles->empty()) denoiseBox (x, sr, a, b, spec.f0, spec.f1, spec, (*spec.dnProfiles)[juce::jmin (ci, spec.dnProfiles->size() - 1)]);
                 break;
+            case FixSpec::Kind::Dehum: dehum::remove (x, sr, a, b, spec.hum); break;       // 3.44.0 (its own 50 ms fades at the box's edges; two seconds round the box settle its filters)
             case FixSpec::Kind::Pitch:
             {
                 const long ctx = (long) (0.4 * sr);                                    // sound around the part, so the shift is clean right to its edges
@@ -442,7 +505,7 @@ void applyFix (std::vector<std::vector<float>>& chans, double sr, long s0, long 
 
 static juce::int64 marginFor (const FixSpec& spec, double sr, double patchSeconds, double otherSeconds)
 {
-    return (juce::int64) ((spec.kind == FixSpec::Kind::Patch || spec.kind == FixSpec::Kind::Denoise ? patchSeconds : otherSeconds) * sr);
+    return (juce::int64) ((spec.kind == FixSpec::Kind::Patch || spec.kind == FixSpec::Kind::Denoise || spec.kind == FixSpec::Kind::Dehum ? patchSeconds : otherSeconds) * sr);
 }
 
 
@@ -491,7 +554,9 @@ juce::File fixWholeFile (juce::AudioFormatManager& fm, const juce::File& source,
     for (juce::int64 pos = 0; pos < len; pos += block)
     {
         const auto cnt = juce::jmin (block, len - pos);
-        readRange (*reader, pos, cnt, blk);
+        // (3.46.1: a block of the take's file that cannot be read stops the fix with an error - it used to be passed over, and the new file had
+        // silence there while the fix was reported as made)
+        if (! readRange (*reader, pos, cnt, blk)) { error = "Cannot read " + source.getFileName(); w.reset(); dest.deleteFile(); return {}; }
         for (juce::int64 n = juce::jmax (pos, lo); n < juce::jmin (pos + cnt, hi); ++n)
             for (int c = 0; c < nc; ++c) blk[(size_t) c][(size_t) (n - pos)] = seg[(size_t) c][(size_t) (n - r0)];
         std::vector<const float*> ptrs; for (auto& c : blk) ptrs.push_back (c.data());
@@ -516,6 +581,7 @@ PieceResult fixPiece (juce::AudioFormatManager& fm, const juce::File& source, ju
     if (reader == nullptr) { error = "Cannot read " + source.getFileName(); return res; }
     const double sr = reader->sampleRate;
     const juce::int64 fileEnd = fileStart + reader->lengthInSamples;
+    const bool startsLater = outFrom < fileStart, endsSooner = outTo > fileEnd;           // (4.2.27: the source has less than was asked for - PieceResult)
     outFrom = juce::jmax (fileStart, outFrom); outTo = juce::jmin (fileEnd, outTo);
     if (outTo - outFrom < 16) { error = "Nothing to process in " + source.getFileName(); return res; }
     std::vector<FixOp> ops; juce::int64 margin = 0;
@@ -540,6 +606,7 @@ PieceResult fixPiece (juce::AudioFormatManager& fm, const juce::File& source, ju
     for (auto& c : seg) out.emplace_back (c.begin() + (outFrom - r0), c.begin() + (outTo - r0));
     if (! writeWav (dest, out, sr)) { error = "Cannot write " + dest.getFileName(); return res; }
     res.file = dest; res.from = outFrom; res.to = outTo; res.ok = true;
+    res.sourceStartsLater = startsLater; res.sourceEndsSooner = endsSooner;
     return res;
 }
 
@@ -560,6 +627,7 @@ TakeFixResult fixTakeFiles (juce::AudioFormatManager& fm, const std::vector<juce
     // (3.30.1: no more threads than the memory allows - about 40 bytes a sample a channel for the stretch read and worked on, two channels at most in a take file)
     juce::int64 span = 0; for (auto& o : ops) span = juce::jmax (span, o.s1 - o.s0);
     const int threads = workers::threadsForMemory ((int) sources.size(), 2 * (span + (juce::int64) (16.0 * 96000.0)) * 40);
+    const auto began = juce::Time::getHighResolutionTicks();                 // (4.2.18: how long the files took goes to the log)
     r.error = workers::forEach ((int) sources.size(), [&] (int i) -> juce::String
     {
         juce::String err;
@@ -572,6 +640,8 @@ TakeFixResult fixTakeFiles (juce::AudioFormatManager& fm, const std::vector<juce
         if (job != nullptr) job->setProgress ((float) (done.fetch_add (1) + 1) / (float) juce::jmax ((size_t) 1, sources.size()));
         return {};
     }, [job] { return job != nullptr && job->cancelled(); }, threads);
+    workers::logTiming ("a take's files written whole (" + juce::String ((int) sources.size()) + (sources.size() == 1 ? " file, " : " files, ") + juce::String ((int) ops.size())
+                        + (ops.size() == 1 ? " change)" : " changes)"), threads, workers::secondsSince (began) + (r.error.isNotEmpty() ? "  (" + r.error + ")" : juce::String()));
     for (auto& f : made) if (f != juce::File()) r.newFiles.push_back (f);
     if (r.error.isNotEmpty()) { for (auto& f : r.newFiles) f.deleteFile(); r.newFiles.clear(); }
     return r;

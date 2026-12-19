@@ -131,6 +131,36 @@ copies it like everything else, which is fine.
   disk - a file it cannot read is read from its `.bak`, but neither is moved or copied (`filesync::readJsonWithBackup`'s `repair`). fermata:Live's
   Fixer sets it: a read that fell between the Primary's two renames of a save would otherwise put the previous save back. fermata does not set it.
 
+- **The automatic backup** (fermata 3.91.0, still contract 3): fermata's automatic saves go into the folder `Automatic backup` inside the project
+  folder (`Project::prepareBackupSave`): the project file and the window files, at the same paths from there, written by the same writer. The
+  project's own files are then written only by a save the person asks for. fermata:Live does not write a backup - it saves the project itself,
+  as it always did - and nothing reads the folder but fermata's offer after a start that follows no proper close (`Project::backupIsNewer`,
+  `putBackupInPlace`).
+
+- **Tempo maps** (fermata 4.0.0, fermata:Live 0.10.30, still contract 3): a project may have a folder `Tempo maps` holding `<name>.fmtempo`
+  files (JSON, `"format": "Fermata tempo map"`, `"version": 1`; `TempoMapDef` in `src/core/TempoMap.h`), and a take window's file may have the
+  key `tempoClick` (`TempoClickDef`: which map, from which bar to which, the click's sound, level and outputs). Both are new and optional: a
+  project without them reads as before, and an older fermata ignores them. fermata:Live does not use the maps; it reads `tempoClick` with the
+  take window and writes it back unchanged.
+
+- **The bounce folder's name and the free insert point** (fermata 4.1.0, fermata:Live 0.10.31, still contract 3): a project's bounce folder is
+  `_Bounced Media` (it was `Bounced Media`). Both programs use `Project::bouncedFolder()`, which gives the old folder for a project that has it
+  and has not been renamed; only fermata renames (it asks). Paths saved as inside `Bounced Media` are read as inside `_Bounced Media` once the
+  old folder is gone and the new one is there. An edit's file may have `insertSample` (a sample position; absent = the insert point is at
+  `insertIndex`, as before): fermata:Live keeps it. An older fermata ignores `insertSample` and looks for bounces in `Bounced Media` (it makes
+  that folder again, empty, beside the renamed one: harmless).
+
+- **Bar marks** (fermata 4.2.11, fermata:Live 0.10.41, still contract 3; `src/core/BarMarks.h`): a take in a take window's file and an edit
+  (in its `.fmedit` file, and each of its frozen versions) may have `barMarks`, a list of `{ "id", "t": seconds, "bar": number, "repeat":
+  which time through (only when set) }` - on a take, seconds from its start; on an edit, seconds on its timeline. Optional; fermata:Live
+  reads and keeps them (it has no bars lane); an older fermata or fermata:Live ignores them and drops them when it saves that window. A take
+  being recorded keeps them in its take-notes file too.
+
+- **Where the music is** (fermata 4.2.0, fermata:Live 0.10.32, still contract 3): a take in a take window's file may have `music`
+  (`{ "state": 1 or 2, "in": samples, "out": samples, "hand": true }` - 1: the music is [in, out) of the take, 2: none in it; absent: not looked
+  at yet) and the window `findMusic`. Both optional; fermata:Live keeps them; an older fermata ignores them (and drops them when it saves that
+  window - the finder then looks again). A project may have a folder `Complete Session Takes` of exported files: nothing reads it.
+
 ## Still to decide
 
 - **A project open in two programs at once.** Nothing stops fermata and fermata:Live from opening the same project together today, and their saves
@@ -344,3 +374,55 @@ copies it like everything else, which is fine.
   - Still contract 3 (fermata 3.84.0, fermata:Live 0.10.27): in an edit, `"showFxJoins": false` (only when off) - fermata's edit window
     hides the joins offline fixes made (`EditDef::showFxJoins`, `isHiddenJoin`). A view key like `"showMarkers"`: in `kEditViewKeys`
     (saved, never an undo step). Missing = shown, as before; an older program ignores it and drops it when it saves.
+  - Still contract 3 (fermata 4.2.21, fermata:Live 0.10.51): three keys more in a project file's `"windowBounds"` (a map of window
+    key to text, which every version reads and writes whole, so an older program keeps them as they are): `"picturechannels:off"` - the
+    ids of the tracks left out of the ReTouch and Noise mode pictures; `"seemixer:hidden"` and `"seemixer:alone"` - the ReHarmoniSer's
+    See mixer (a track's id, a colon, the channel's number). Missing = every channel in the picture, as before. Shared code:
+    `src/core/PictureChannels.h` (new: `pictureChannels`, `pictureChannelsText`, `picchan::merged`); `SpectralRepair::spectrogram`'s
+    `use` (`src/core/SpectralRepair.h`); in `src/ui/SpectralWindow.h` `RepairContext::pictureOff` / `keepPictureOff` (a program that
+    keeps no choice leaves both empty - fermata:Live's Fixer does), `PictureChannelsPanel`, and `JobDialogBase::checkStep`.
+  - Still contract 3 (fermata 4.2.23, fermata:Live 0.10.52): one more kind of key in a project file's `"windowBounds"`,
+    `"wavecolour:<window id>"` = `"1"` - that take or edit window shows its waveforms in colour (missing: it does not). Shared code:
+    `AudioEngine::askQuickStop` / `quickStopPending` / `playedForMs` (`src/core/AudioEngine.h`, `.cpp`: any thread may ask what plays to
+    fall silent; refused while a take records); `src/core/SpacePresses.h` and `src/core/KeyWatch.h` (new), with `keywatch::tick`,
+    `messageTick` and `keyIsDown` defined in `src/core/CoreReservation.cpp`; `WaveColorCache::sizeOf` (`src/ui/WaveColor.h`).
+    fermata:Live uses none of the new calls.
+  - Still contract 3 (fermata 4.2.24, fermata:Live 0.10.53): one new key in a project file, in `"mastering"`'s export settings beside
+    `"formSingle"`: `"formName"` - the user's own name for the one listening copy with all the pieces in it (`MasteringDef` `vm.formName`;
+    `listeningCopyFileBase` in `src/core/MasterExport.h` makes the file's name of it). Written only when there is one, so a project
+    without it is written - and hashed for the history - exactly as before; missing = the file is named after the album or the project,
+    as it always was. An older program ignores the key and drops it when it saves. Shared code besides: `ShuttleAudio` and
+    `PlaybackSession::setShuttle` / `setShuttleSpeed` / `isShuttle` (`src/core/Playback.h`, `.cpp`: a session that plays its stretch from
+    memory at any speed, forwards or backwards - a session without it is exactly as it was); `AudioEngine::isShuttling` /
+    `setShuttleSpeed` (`src/core/AudioEngine.h`); `Project::writeBackEdit` (`src/core/Project.h`, `.cpp`), with the list of what an undo
+    keeps moved into `keepOutsideUndo` (the same lines, now called from two places); `src/core/TrimCopy.h` and `src/core/Shuttle.h` (new,
+    headers only); in `src/core/StripOrder.h` an Ext Bus that is a mixer's main output is `movable` - a project in which one was given a
+    place (`stripPlaces`) while it was not main, and then made main, now shows it at that place (it showed it at its usual place).
+    fermata:Live uses none of the new calls.
+  - Still contract 3 (fermata 4.2.25, fermata:Live 0.10.54): one new key in a project file, inside an entry of an edit's
+    `"volumeAreas"`: `"shapes"` - a volume change DRAWN BY HAND: for each of its tracks (`"track"`) its `"points"`, each `"at"` (samples
+    on the edit's timeline), `"db"` and `"key"` (which point it is: the same number on every track for a point the tracks got together).
+    Written only for a drawn change, so an edit without one is written - and hashed for the history - exactly as before. The entry's
+    `"from"`, `"to"`, `"fadeIn"`, `"fadeOut"` and `"tracks"` are still written beside it (the span of the points, the fades the change
+    last had as a plain one, the level each track's points reach): a program from before reads those, plays that plain shape, and drops
+    the points when it saves. Shared code: `VolumeArea::Point`, `shapes`, `makeDrawn`, `pointsOf`, `addPoint`, `addPointAll`,
+    `movePoint`, `removePoint`, `makePlain`, `mapPoints`, `fit`, `tidy`, `AreaGain::pts` / `shift` (`src/core/Edit.h`; `touches`,
+    `setDb`, `isEmpty`, `gainFor` and `EditDef::areaGainAt` / `rippleAfter` know a drawn change); `Riders` (`src/core/EditVersions.h`)
+    and `retime` (`src/core/Retime.cpp`) carry each point with its music. Nothing saved: `RepairParams::consonantKeep`
+    (`src/core/SpectralRepair.h`), honoured by `audioops::applyFix` (`src/core/AudioOps.cpp`), with `consonants::levelSpec`, `levelGain`,
+    `levelText` (`src/core/Consonants.h`); `src/core/PlayBand.h` (new, header only) and `AudioEngine::setNextPlayBand`,
+    `changePlayBand`, `playBandOn` (`src/core/AudioEngine.h`, `.cpp`: applied to the outputs only for the play that asked, never while a
+    take records); in `src/ui/SpectralWindow.h` `RepairContext::band` (null: no Play band button - fermata:Live's Fixer leaves it so),
+    and the Consonants tab's "In the box" level, which every program that shows the window gets.
+  - Still contract 3 (fermata 4.2.26, fermata:Live 0.10.55): nothing new is saved or read. `MixerState::asleep` (`src/core/Mixer.h`) and
+    `Project::lazyEditMixers` (`src/core/Project.h`; false unless a program sets it - fermata does, fermata:Live does not): with it on,
+    `Project::fromVar` reads an Edit's mixer with its plug-ins kept as saved (`InsertSlot::savedDescription` / `savedState`, the way a
+    plug-in that could not be started has always been kept) and starts none; `Project::wakeMixer` starts them later, at the engine's
+    rate. A sleeping mixer is written by `toVar` exactly as it was read, so a project opened and saved by fermata 4.2.26 without its
+    edits being used is the same file an older fermata, or fermata:Live, wrote and reads. `Project::applyMix` into a sleeping mixer
+    starts nothing; `Project::pluginsMissingFrom` counts a sleeping mixer's saved plug-ins as expected of a render. A render copy
+    (`cloneForRender`) is never read asleep. `src/ui/SpectralWindow.h`: `RepairDialog::checkStep ("fix-write")`, for tools/fit-check only.
+  - Still contract 3 (fermata 4.2.27, fermata:Live 0.10.56): nothing new is saved or read. `audioops::PieceResult` has two more members
+    (`sourceStartsLater`, `sourceEndsSooner`, false unless `fixPiece` sets them), which `applyRegionJob` (`src/core/EditFix.h`) reads: a
+    repaired file that stops where its source file does is taken (silence beyond it, as before the fix). `RepairContext` (`src/ui/SpectralWindow.h`)
+    has `whyNotApplied`, optional; a program that leaves it empty gets the window's old message.

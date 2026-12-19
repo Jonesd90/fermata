@@ -4,15 +4,42 @@
 #include "PitchShift.h"
 #include "SpectralRepair.h"
 #include "Denoise.h"
+#include "DeHum.h"
 #include "ConsonantData.h"
 #include <unordered_map>
 
 namespace td
 {
+/** 3.33.0: a soft selection - a shape painted with the brush, or any selection with feathering - for a Patch (ReTouch, Gain) or a Denoise. The fix is made on
+    its box as always ([s0, s1) and f0 .. f1: the box round the shape, the feathering included), then only the part of the change the mask lets through is kept,
+    pitch by pitch, in a short-time spectrum: the sound = before + mask x (after - before) - so where the mask is 1 the fix is as it would have been, where it
+    is 0 nothing changes, and between (the feathering) it fades from one to the other. A grid over time (seconds from the mask's start) and pitch (log2 of the
+    frequency), 0 .. 1, read between its points; beyond its ends its first and last points hold (the shapes the picture makes have nothing at their edges, so
+    nothing is let through there - and a mask of 1 everywhere is exactly the fix, its own short fades just outside the box included). */
+struct SoftMask
+{
+    double seconds = 0.0;                 // how long the grid is
+    double lf0 = 0.0, lf1 = 0.0;          // log2 (Hz) of its bottom and top rows
+    int nt = 0, nf = 0;                   // its points in time and in pitch
+    std::vector<float> v;                 // nt * nf values, time by time: v[t * nf + f]
+    bool valid() const noexcept { return nt > 1 && nf > 1 && v.size() == (size_t) nt * (size_t) nf && seconds > 0.0 && lf1 > lf0; }
+    float at (double t, double hz) const noexcept
+    {
+        if (! valid()) return 0.0f;
+        const double x = juce::jlimit (0.0, 1.0, t / seconds) * (double) (nt - 1);
+        const double lf = hz > 0.0 ? std::log2 (hz) : lf0;
+        const double y = juce::jlimit (0.0, 1.0, (lf - lf0) / (lf1 - lf0)) * (double) (nf - 1);
+        const int x0 = juce::jmin (nt - 2, (int) x), y0 = juce::jmin (nf - 2, (int) y);
+        const float fx = (float) (x - x0), fy = (float) (y - y0);
+        auto g = [this] (int a, int b) { return v[(size_t) a * (size_t) nf + (size_t) b]; };
+        return (g (x0, y0) * (1.0f - fy) + g (x0, y0 + 1) * fy) * (1.0f - fx) + (g (x0 + 1, y0) * (1.0f - fy) + g (x0 + 1, y0 + 1) * fy) * fx;
+    }
+};
+
 /** What a fix does to the audio. */
 struct FixSpec
 {
-    enum class Kind { Pitch, Patch, Declick, Reharmonise, Denoise, Paste } kind = Kind::Pitch;
+    enum class Kind { Pitch, Patch, Declick, Reharmonise, Denoise, Paste, Dehum } kind = Kind::Pitch;      // (3.44.0: Dehum)
     double cents = 0.0;                     // Pitch: +100 = one semitone up
     bool useCurve = false;                  // Pitch: follow 'curve' instead of the fixed 'cents'
     PitchCurve curve;                       // Pitch curve: cents against time (seconds); time 0 is 'curveZero' samples after the first sample of the fixed part
@@ -58,9 +85,17 @@ struct FixSpec
     std::shared_ptr<const ConsonantAudio> paste;
     double pasteGainDb = 0.0;
     std::shared_ptr<const std::vector<std::vector<float>>> pasteChannels;
+    /** 3.33.0: a soft selection (see SoftMask): null = the box as it is, hard-edged (as before). 'maskLead': how many samples of the mask lie before s0 - a fix
+        that was cut at the start of a piece of an edit begins part of the way into its mask. */
+    std::shared_ptr<const SoftMask> mask;
+    juce::int64 maskLead = 0;
+    /** 3.44.0: Dehum - the De-Hummer (DeHum.h) on the box's time span [s0, s1): the ticked hums' tones taken out of every channel, whatever the box's
+        pitch range (the hums were found in it, or typed in). */
+    dehum::Params hum;
     juce::String shortName() const
     {
         if (kind == Kind::Paste) return "consonant";
+        if (kind == Kind::Dehum) return "de-hum";
         if (kind == Kind::Pitch && useCurve) return "pitch curve";
         if (kind == Kind::Pitch) return "pitch " + juce::String (cents >= 0 ? "+" : "") + juce::String (cents, 0) + "c";
         if (kind == Kind::Reharmonise) return "reharmonised";
@@ -225,7 +260,10 @@ juce::File fixWholeFile (juce::AudioFormatManager&, const juce::File& source, ju
 juce::File fixWholeFile (juce::AudioFormatManager&, const juce::File& source, const std::vector<FixOp>& ops, const juce::File& dest, juce::String& error);
 
 /** What a fix produces for one region file: a short new file that holds the take's samples [from, to). */
-struct PieceResult { juce::File file; juce::int64 from = 0, to = 0; bool ok = false; };
+/** 4.2.27: sourceStartsLater / sourceEndsSooner - the file was asked for audio before its source file starts / after it ends, so [from, to) stops
+    where the source does. A track whose recording started later or stopped sooner than the rest: outside its file that track is silent, before
+    the fix and after it alike (playback reads silence outside a file), so a corrected file that stops there is complete (applyRegionJob). */
+struct PieceResult { juce::File file; juce::int64 from = 0, to = 0; bool ok = false; bool sourceStartsLater = false, sourceEndsSooner = false; };
 /** 'range' is in the TAKE's samples; the region file starts at 'fileStart'. 'outFrom' / 'outTo' is what is written (the fix region plus extra, clamped to the file).
     The fix is applied to [fixFrom, fixTo), or each change of the list to its own range. */
 PieceResult fixPiece (juce::AudioFormatManager&, const juce::File& source, juce::int64 fileStart,

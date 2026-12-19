@@ -19,6 +19,7 @@
 #include "../src/core/CrashReport.h"
 #include "../src/core/WavRepair.h"
 #include "../src/core/TakeWriter.h"
+#include "../src/core/SessionTakes.h"
 #include "../src/core/ProjectCopy.h"
 #include "../src/core/Ltc.h"
 #include "../src/core/Mtc.h"
@@ -68,6 +69,10 @@
 #include "../src/ui/TakeMatchService.h"
 #include "../src/ui/WaveThumb.h"
 #include "../src/ui/OnceSavedBin.h"
+#include "../src/core/PictureChannels.h"
+#include "../src/core/SpacePresses.h"
+#include "../src/core/TrimCopy.h"
+#include "../src/core/Shuttle.h"
 #include <cstdio>
 #include <thread>
 #include <set>
@@ -484,7 +489,30 @@ int main()
         CHECK (std::abs (e.regions[0].inEnd - kDefaultEdgeFade) < 1e-9 && e.regions[2].outEnd == 0.0 && std::abs (e.regions[2].outStart + kDefaultEdgeFade) < 1e-9);   // the ends of the edit get a 1 ms fade
         CHECK (std::abs (e.regions[1].inStart + 0.015) < 1e-9 && std::abs (e.regions[0].outEnd - 0.015) < 1e-9);   // default 30 ms centred crossfade
         e.insertIndex = 1; auto idx = e.insertRegion (mk (24000));
-        CHECK (idx == 1 && e.regions[2].startSample == 72000 && e.insertIndex == -1);          // inserted at the chosen join, later regions ripple
+        CHECK (idx == 1 && e.regions[2].startSample == 72000 && e.insertIndex == 2);           // inserted at the chosen join, later regions ripple; 4.1.0: the insert point is at the new piece's end
+        {   // 4.1.0: takes sent one after another follow each other from the insert point (they used to go to the end after the first)
+            EditDef s2; s2.insertRegion (mk (48000)); s2.insertRegion (mk (48000));                  // A B
+            const auto bId = s2.regions[1].id;
+            CHECK (s2.insertIndex == -1 && s2.insertPoint() == 96000);
+            s2.insertIndex = 1; CHECK (s2.insertPoint() == 48000);
+            CHECK (s2.insertRegion (mk (1000)) == 1 && s2.insertRegion (mk (2000)) == 2 && s2.insertRegion (mk (3000)) == 3);
+            CHECK (s2.regions.size() == 5 && s2.regions[1].length() == 1000 && s2.regions[2].length() == 2000 && s2.regions[3].length() == 3000 && s2.regions[4].id == bId);
+            CHECK (s2.insertIndex == 4 && s2.insertPoint() == 54000 && s2.regions[4].startSample == 54000);
+            s2.insertAtEnd(); CHECK (s2.insertRegion (mk (500)) == 5 && s2.insertIndex == -1 && s2.insertPoint() == s2.lengthSamples());      // (at the end: it stays the end)
+            // a free place inside a piece: the piece is cut in two there, and the next one follows the one put in
+            s2.insertSample = 24000; CHECK (s2.insertPoint() == 24000);
+            CHECK (s2.insertRegion (mk (700)) == 1 && s2.insertSample == -1 && s2.insertIndex == 2);
+            CHECK (s2.regions.size() == 8 && s2.regions[0].length() == 24000 && s2.regions[1].startSample == 24000 && s2.regions[1].length() == 700
+                   && s2.regions[2].startSample == 24700 && s2.regions[2].length() == 24000);
+            CHECK (s2.insertRegion (mk (300)) == 2 && s2.regions[2].length() == 300 && s2.regions[3].startSample == 25000 && s2.insertIndex == 3);
+            // the free place goes with the music, and past the end it is the end
+            s2.insertSample = 30000; s2.rippleAfter (0, 100); CHECK (s2.insertSample == 30100);
+            s2.rippleAfter (40000, 100); CHECK (s2.insertSample == 30100);
+            s2.insertSample = s2.lengthSamples() + 5; CHECK (s2.insertPoint() == s2.lengthSamples());
+            s2.clampAll(); CHECK (s2.insertSample == -1);
+            s2.insertSample = s2.lengthSamples(); const int nBefore = (int) s2.regions.size();
+            CHECK (s2.insertRegion (mk (100)) == nBefore && s2.insertIndex == -1 && s2.insertSample == -1);                                     // (at the very end: appended)
+        }
         e.removeRegion (1);
         CHECK (e.regions.size() == 3 && e.regions[1].startSample == 48000);
         auto firstId = e.regions[0].id;
@@ -1823,6 +1851,926 @@ int main()
             sf.deleteFile();
         }
         rig.inGain = 0.5f;
+    }
+
+    SECTION ("4.2.27 a corrected file that stops where its track's recording stops is put in (silence beyond, as before); one short for any other reason is refused, in plain words");
+    {
+        // Asked about on 19 December 2026 ("What is this warning?" - "The audio changed while the repair was being made, so nothing was changed"): a
+        // fix of a piece where one track's recording started later or stopped sooner than the piece used to be refused on EVERY track.
+        auto dir = tmp.getChildFile ("ShortTrack"); dir.deleteRecursively(); dir.createDirectory();
+        const juce::int64 S = 48000;
+        const auto fA = makeConstWav (dir.getChildFile ("A.wav"), 0.5, 6);            // the whole piece
+        const auto fB = makeConstWav (dir.getChildFile ("B.wav"), 0.5, 4);            // stopped 2 s sooner
+        const auto fC = makeConstWav (dir.getChildFile ("C.wav"), 0.5, 4);            // started 2 s later (fileStart 2 s)
+        Project xp; xp.tracks.clear();
+        const auto tA = xp.addTrack ("A", TrackFormat::Mono, 0).id, tB = xp.addTrack ("B", TrackFormat::Mono, 1).id, tC = xp.addTrack ("C", TrackFormat::Mono, 2).id;
+        auto& ed = xp.addEdit ("Edit", juce::Uuid::null());
+        {
+            EditRegion r; r.srcIn = 0; r.srcOut = 6 * S; r.sampleRate = 48000.0; r.sourceLength = 6 * S; r.takeName = "001 - Piece";
+            RegionFile a; a.trackId = tA; a.trackName = "A"; a.file = fA; a.numChannels = 1; r.files.push_back (a);
+            RegionFile b = a; b.trackId = tB; b.trackName = "B"; b.file = fB; r.files.push_back (b);
+            RegionFile c = a; c.trackId = tC; c.trackName = "C"; c.file = fC; c.fileStart = 2 * S; r.files.push_back (c);
+            ed.insertRegion (r);
+        }
+        auto render = [&] ()
+        {
+            PlaybackSession ps ({ 1, 1, 1 }, segmentsForEdit (xp, ed), 0, ed.lengthSamples(), 48000.0, 512);
+            CHECK (ps.open().isEmpty());
+            std::vector<juce::AudioBuffer<float>> out; for (int t = 0; t < 3; ++t) out.emplace_back (1, (int) (6 * S));
+            juce::AudioBuffer<float> scratch (kMaxTrackChannels, (int) (6 * S));
+            ps.renderNow (0, (int) (6 * S), out, scratch);
+            return out;
+        };
+        auto near = [] (const std::vector<juce::AudioBuffer<float>>& o, int track, double sec, double want) { return std::abs (o[(size_t) track].getSample (0, (int) (sec * 48000.0)) - want) < 0.002; };
+        const auto before = render();
+        CHECK (near (before, 1, 4.5, 0.0) && near (before, 2, 1.5, 0.0) && near (before, 0, 4.5, 0.5));     // (B is silent after 4 s, C before 2 s)
+
+        // what the fix code says of each file: a stretch of 0 - 6 s asked for
+        const auto& r0 = ed.regions[0];
+        std::vector<audioops::PieceResult> got;
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        for (size_t k = 0; k < 3; ++k)
+        {
+            juce::String err;
+            FixSpec spec; spec.kind = FixSpec::Kind::Declick;
+            got.push_back (audioops::fixPiece (fm, r0.files[k].file, r0.files[k].fileStart, 0, 6 * S, S, 5 * S, spec, dir.getChildFile ("fix" + juce::String ((int) k) + ".wav"), err));
+            CHECK (err.isEmpty() && got.back().ok);
+        }
+        CHECK (got[0].from == 0 && got[0].to == 6 * S && ! got[0].sourceStartsLater && ! got[0].sourceEndsSooner);
+        CHECK (got[1].from == 0 && got[1].to == 4 * S && ! got[1].sourceStartsLater && got[1].sourceEndsSooner);
+        CHECK (got[2].from == 2 * S && got[2].to == 6 * S && got[2].sourceStartsLater && ! got[2].sourceEndsSooner);
+
+        // the corrected files (a quarter, so they can be heard apart), as the fix code described them
+        const auto cA = makeConstWav (dir.getChildFile ("A fixed.wav"), 0.25, 6), cB = makeConstWav (dir.getChildFile ("B fixed.wav"), 0.25, 4), cC = makeConstWav (dir.getChildFile ("C fixed.wav"), 0.25, 4);
+        auto job = [&] (juce::int64 a, juce::int64 b, bool flagged)
+        {
+            RegionJob j; j.regionId = ed.regions[0].id; j.a = a; j.b = b; j.idx = { 0, 1, 2 };
+            const juce::File files[3] = { cA, cB, cC };
+            for (size_t k = 0; k < 3; ++k)
+            {
+                auto pr = got[k]; pr.file = files[k];
+                if (! flagged) pr.sourceStartsLater = pr.sourceEndsSooner = false;
+                j.results.push_back (pr);
+            }
+            return j;
+        };
+        const auto base = ed.regions;
+        // one file short for some other reason (not where its source stops): refused, the edit as it was, and the reason in words
+        CHECK (! applyRegionJobs (ed, base, { job (S, 5 * S, false) }, "fixed"));
+        ed.regions = base;
+        CHECK (gApplyWhy.contains ("does not reach the whole stretch") && ! gApplyWhy.contains (".."));
+        // short where the recordings stop: put in - every track corrected from 1 s to 5 s where it has audio; silent where it had none, as before
+        CHECK (applyRegionJobs (ed, base, { job (S, 5 * S, true) }, "fixed"));
+        CHECK (ed.regions.size() == 3 && ed.lengthSamples() == 6 * S);
+        if (ed.regions.size() == 3)
+        {
+            CHECK (ed.regions[1].files[0].file == cA && ed.regions[1].files[1].file == cB && ed.regions[1].files[2].file == cC);
+            CHECK (ed.regions[0].files[1].file == fB && ed.regions[2].files[2].file == fC);
+        }
+        const auto after = render();
+        CHECK (near (after, 0, 3.0, 0.25) && near (after, 1, 3.0, 0.25) && near (after, 2, 3.0, 0.25));
+        CHECK (near (after, 0, 4.5, 0.25) && near (after, 2, 4.5, 0.25) && near (after, 1, 4.5, 0.0));    // past B's end: A and C corrected, B silent as before
+        CHECK (near (after, 0, 1.5, 0.25) && near (after, 1, 1.5, 0.25) && near (after, 2, 1.5, 0.0));    // before C's start: C silent as before
+        CHECK (near (after, 0, 5.5, 0.5) && near (after, 1, 5.5, 0.0) && near (after, 2, 5.5, 0.5));      // after the fixed stretch: as it was
+        CHECK (near (after, 0, 0.5, 0.5) && near (after, 1, 0.5, 0.5) && near (after, 2, 0.5, 0.0));
+        // a fixed stretch that ends a sliver before the piece does is taken to the piece's end (where B's file stops too): no sliver of a piece is left
+        ed.regions = base;
+        CHECK (applyRegionJobs (ed, base, { job (S, 6 * S - S / 50, true) }, "fixed"));
+        CHECK (ed.regions.size() == 2 && ed.lengthSamples() == 6 * S);
+        ed.regions = base;
+    }
+
+    SECTION ("4.2.26 an Edit's mixer is read asleep and starts its plug-ins the first time it is called on: saved as read meanwhile, woken with its settings, never a change");
+    {
+        struct Kept : InsertProcessor                   // a plug-in with a name, the settings it is saved with, and one parameter
+        {
+            Kept (juce::String n, juce::String s) : nm (std::move (n)), st (std::move (s)) {}
+            void prepare (double sr, int, int) override { preparedAt = sr; }
+            void process (juce::AudioBuffer<float>& b) override { b.applyGain (0.5f); }
+            juce::String getName() const override { return nm; }
+            juce::String getDescription() const override { return "kept:" + nm; }
+            juce::String getStateBase64() const override { return st; }
+            int numParams() const override { return 1; }
+            bool paramAutomatable (int) const override { return true; }
+            float getParamNorm (int) const override { return 0.25f; }
+            juce::String nm, st; double preparedAt = 0.0;
+        };
+        auto started = std::make_shared<juce::StringArray>();           // every plug-in the factory was asked for, with the settings it was given
+        const InsertFactory factory = [started] (const juce::String& desc, const juce::String& state) -> std::unique_ptr<InsertProcessor>
+        {
+            if (! desc.startsWith ("kept:")) return nullptr;
+            const auto nm = desc.fromFirstOccurrenceOf ("kept:", false, false);
+            started->add (nm + "=" + state);
+            if (nm == "Broken") return nullptr;                         // (one that will not start)
+            return std::make_unique<Kept> (nm, state);
+        };
+        // a project as the program leaves it: a processing mixer and three Edits, each with a mixer of its own, plug-ins on the first two
+        Project q; q.insertFactory = factory;
+        q.setInputCount (1); q.setOutputCount (2); q.tracks.clear();
+        const auto tt = q.addTrack ("Violin", TrackFormat::Mono, 0).id;
+        q.retireAllMixers();
+        const auto bob = q.addBus ("Out", true).id;
+        auto& pm = q.addMixer ("Processing");
+        q.setSendLevel (pm, tt, bob, 0.0f);
+        pm.stripFor (tt)->slots[0].set (std::make_unique<Kept> ("Main", "m1"), 48000.0, 512, 2);
+        auto& twq = q.addTakeWindow ("W");
+        const auto e1 = q.addEdit ("One", twq.id).id, e2 = q.addEdit ("Two", twq.id).id, e3 = q.addEdit ("Three", twq.id).id;
+        auto* m1 = q.mixerOfEdit (e1); auto* m2 = q.mixerOfEdit (e2); auto* m3 = q.mixerOfEdit (e3);
+        CHECK (m1 != nullptr && m2 != nullptr && m3 != nullptr && ! m1->asleep);
+        if (m1 != nullptr && m2 != nullptr && m3 != nullptr)
+        {
+            m1->stripFor (tt)->slots[0].set (std::make_unique<Kept> ("Reverb", "r-settings"), 48000.0, 512, 2);
+            m1->stripFor (tt)->slots[1].set (std::make_unique<Kept> ("Comp", "c-settings"), 48000.0, 512, 2); m1->stripFor (tt)->slots[1].bypass.set (true);
+            m1->busFor (bob)->slots[0].set (std::make_unique<Kept> ("BusEq", "b-settings"), 48000.0, 512, 2);
+            m1->stripFor (tt)->sends.get (bob)->slots[0].set (std::make_unique<Kept> ("OnSend", "s-settings"), 48000.0, 512, 2);
+            m2->stripFor (tt)->slots[0].set (std::make_unique<Kept> ("Broken", "x"), 48000.0, 512, 2);
+            m2->stripFor (tt)->slots[1].set (std::make_unique<Kept> ("Delay", "d-settings"), 48000.0, 512, 2);
+            m3->stripFor (tt)->slots[0].clear (48000.0, 512, 2);                       // (the third Edit's mixer has no plug-in at all)
+            const juce::var saved = q.toVar();
+            const auto mixersAsSaved = juce::JSON::toString (saved["mixers"]);
+            auto changedHas = [] (const Project& p, const juce::Uuid& id) { for (auto& c : p.windowsChangedSinceKept()) if (c.id == id) return true; return false; };
+
+            // ---- read as the program reads it now: only the processing mixer's plug-in starts
+            started->clear();
+            Project r; r.insertFactory = factory; r.lazyEditMixers = true;
+            CHECK (r.fromVar (saved));
+            CHECK (started->size() == 1 && (*started)[0] == "Main=m1");
+            auto* rp = r.mixers.front().get(); auto* r1 = r.mixerOfEdit (e1); auto* r2 = r.mixerOfEdit (e2); auto* r3 = r.mixerOfEdit (e3);
+            CHECK (r1 != nullptr && r2 != nullptr && r3 != nullptr);
+            if (r1 != nullptr && r2 != nullptr && r3 != nullptr)
+            {
+                CHECK (! rp->asleep && r1->asleep && r2->asleep && ! r3->asleep);     // (the one with no plug-in has nothing to wait for)
+                CHECK (r.waitingPlugins (*r1) == 4 && r.waitingPlugins (*r2) == 2 && r.waitingPlugins (*rp) == 0);
+                CHECK (! r1->stripFor (tt)->slots[0].isLoaded() && r1->stripFor (tt)->slots[0].savedDescription == "kept:Reverb" && r1->stripFor (tt)->slots[0].savedState == "r-settings"
+                       && r1->stripFor (tt)->slots[1].bypass.get());
+                // asleep, it is written back exactly as it was read, and it is "as kept"
+                CHECK (juce::JSON::toString (r.toVar()["mixers"]) == mixersAsSaved);
+                r.keepAllWindows();
+                CHECK (r.windowsChangedSinceKept().empty());
+                // ---- the first Edit's mixer is called on: its four plug-ins start, each with the settings it was saved with, at the engine's rate
+                started->clear();
+                r.restoreSampleRate = 96000.0; r.restoreBlock = 256;
+                const auto w = r.wakeMixer (*r1);
+                CHECK (w.started == 4 && w.failed == 0 && ! r1->asleep && r.waitingPlugins (*r1) == 0 && started->size() == 4);
+                CHECK (started->contains ("Reverb=r-settings") && started->contains ("Comp=c-settings") && started->contains ("BusEq=b-settings") && started->contains ("OnSend=s-settings"));
+                auto* rv = dynamic_cast<Kept*> (r1->stripFor (tt)->slots[0].getProcessorUnsafe());
+                CHECK (rv != nullptr && rv->preparedAt == 96000.0 && rv->st == "r-settings" && r1->stripFor (tt)->slots[0].savedDescription.isEmpty() && r1->stripFor (tt)->slots[0].savedState.isEmpty());
+                CHECK (r1->stripFor (tt)->slots[1].isLoaded() && r1->stripFor (tt)->slots[1].bypass.get());           // (its bypass as saved)
+                CHECK (r1->busFor (bob)->slots[0].isLoaded() && r1->stripFor (tt)->sends.get (bob)->slots[0].isLoaded());
+                CHECK (r2->asleep && ! r2->stripFor (tt)->slots[1].isLoaded());                                        // the other Edit's mixer sleeps on
+                CHECK (r.windowsChangedSinceKept().empty());                                                          // starting its plug-ins is not a change of the mixer
+                CHECK (juce::JSON::toString (r.toVar()["mixers"]) == mixersAsSaved);                                  // and it is still saved as it was read
+                started->clear();
+                CHECK (r.wakeMixer (*r1).started == 0 && started->isEmpty());                                         // (awake: nothing more to start)
+                // ---- the second: one of its two will not start - it stays in its slot as saved ("not loaded"), as when a project is read
+                const auto w2 = r.wakeMixer (*r2);
+                CHECK (w2.started == 1 && w2.failed == 1 && ! r2->asleep && r.waitingPlugins (*r2) == 1 && started->contains ("Broken=x") && started->contains ("Delay=d-settings"));
+                CHECK (! r2->stripFor (tt)->slots[0].isLoaded() && r2->stripFor (tt)->slots[0].savedDescription == "kept:Broken" && r2->stripFor (tt)->slots[0].savedState == "x"
+                       && r2->stripFor (tt)->slots[1].isLoaded());
+                CHECK (r.windowsChangedSinceKept().empty() && juce::JSON::toString (r.toVar()["mixers"]) == mixersAsSaved);
+                // (awake, the mix plays without the one that would not start: a render through it is not held up for it, as before)
+                { auto copy = r.cloneForRender (48000.0, 512, { r2->id }); CHECK (r.pluginsMissingFrom (*copy, r2->id).isEmpty()); }
+            }
+
+            // ---- a render through a mixer that is still asleep: the copy starts its own from what the slots keep, the mixer itself sleeps on
+            {
+                Project t; t.insertFactory = factory; t.lazyEditMixers = true;
+                CHECK (t.fromVar (saved));
+                auto* t1 = t.mixerOfEdit (e1); auto* t2 = t.mixerOfEdit (e2);
+                started->clear();
+                {
+                    auto copy = t.cloneForRender (48000.0, 512, { t1->id });
+                    CHECK (started->size() == 4 && started->contains ("Reverb=r-settings") && started->contains ("OnSend=s-settings") && t1->asleep);
+                    const MixerState* c1 = nullptr; for (auto& m : copy->mixers) if (m->id == t1->id) c1 = m.get();
+                    CHECK (c1 != nullptr && ! c1->asleep && c1->stripPool.size() >= 1);
+                    CHECK (t.pluginsMissingFrom (*copy, t1->id).isEmpty());
+                }
+                {   // one of a sleeping mixer's plug-ins will not start in the copy: the render is told (it used to be told only of plug-ins that were running)
+                    auto copy = t.cloneForRender (48000.0, 512, { t2->id });
+                    const auto missing = t.pluginsMissingFrom (*copy, t2->id);
+                    CHECK (missing.size() == 1 && missing[0].endsWith (" on Violin") && t2->asleep);
+                    t2->stripFor (tt)->slots[0].bypass.set (true);                     // (bypassed: the mix would not hear it either)
+                    CHECK (t.pluginsMissingFrom (*copy, t2->id).isEmpty());
+                    t2->stripFor (tt)->slots[0].bypass.set (false);
+                }
+            }
+
+            // ---- a mix given to a mixer that is asleep starts nothing there: it goes into the slots as saved, and starts when the mixer is woken
+            {
+                Project s; s.insertFactory = factory; s.lazyEditMixers = true;
+                CHECK (s.fromVar (saved));
+                auto* s1 = s.mixerOfEdit (e1); auto* s2 = s.mixerOfEdit (e2);
+                s.keepAllWindows();
+                started->clear();
+                s.applyMix (*s2, s.mixSnapshot (*s.mixers.front(), true), 48000.0, 512);         // the processing mixer's mix copied to the second Edit's mixer
+                CHECK (started->isEmpty() && s2->asleep);
+                CHECK (! s2->stripFor (tt)->slots[0].isLoaded() && s2->stripFor (tt)->slots[0].savedDescription == "kept:Main" && s2->stripFor (tt)->slots[0].savedState == "m1");
+                CHECK (s2->stripFor (tt)->slots[1].savedDescription == "kept:Delay");            // (a slot the mix has empty is left, as for any mixer)
+                CHECK (changedHas (s, s2->id) && ! changedHas (s, s1->id));                      // that IS a change of that mixer ...
+                const auto w3 = s.wakeMixer (*s2);
+                CHECK (w3.started == 2 && w3.failed == 0 && started->contains ("Main=m1") && started->contains ("Delay=d-settings") && ! started->contains ("Broken=x"));
+                CHECK (changedHas (s, s2->id));                                                  // ... and stays one when the mixer is woken
+                // a plug-in put into a sleeping mixer's slot by hand runs; a mix given to the mixer afterwards takes its place, as saved
+                s1->stripFor (tt)->slots[2].set (std::make_unique<Kept> ("ByHand", "h"), 48000.0, 512, 2);
+                CHECK (s1->asleep && s1->stripFor (tt)->slots[2].isLoaded());
+                auto snap = s.mixSnapshot (*s1, true);
+                s1->stripFor (tt)->slots[0].set (std::make_unique<Kept> ("Other", "o"), 48000.0, 512, 2);
+                started->clear();
+                s.applyMix (*s1, snap, 48000.0, 512);
+                CHECK (started->isEmpty() && ! s1->stripFor (tt)->slots[0].isLoaded() && s1->stripFor (tt)->slots[0].savedDescription == "kept:Reverb"
+                       && ! s1->stripFor (tt)->slots[2].isLoaded() && s1->stripFor (tt)->slots[2].savedDescription == "kept:ByHand" && s1->stripFor (tt)->slots[2].savedState == "h");
+                const auto w4 = s.wakeMixer (*s1);
+                CHECK (w4.started == 5 && started->contains ("ByHand=h") && started->contains ("Reverb=r-settings"));
+            }
+
+            // ---- when the program does not ask for it (a render copy, fermata:Live, every test before this one): every mixer's plug-ins start as the project is read
+            started->clear();
+            Project u; u.insertFactory = factory;
+            CHECK (u.fromVar (saved));
+            bool anyAsleep = false; for (auto& m : u.mixers) anyAsleep = anyAsleep || m->asleep;
+            CHECK (! anyAsleep && started->contains ("Reverb=r-settings") && started->contains ("Delay=d-settings") && started->contains ("Broken=x") && started->contains ("Main=m1"));
+        }
+    }
+
+    SECTION ("4.2.25 Play band: the next play heard through a band only (an octave outside it 48 dB down), the play after it whole; changed while it plays; never while a take records");
+    {
+        // ---- the filter itself
+        {
+            PlayBand f; f.prepare (2);
+            auto through = [&] (double hz, double lo, double hi)                   // a tone through the band: its level after the first half second, in dB against what went in
+            {
+                std::vector<float> x (48000);
+                for (size_t n = 0; n < x.size(); ++n) x[n] = (float) (0.5 * std::sin (2.0 * 3.14159265358979 * hz * (double) n / 48000.0));
+                f.idle(); f.use (lo, hi, 48000.0);
+                for (size_t at = 0; at < x.size(); at += 480) f.process (x.data() + at, 480, 0);
+                double e = 0.0; for (size_t n = 24000; n < x.size(); ++n) e += (double) x[n] * x[n];
+                return 10.0 * std::log10 (juce::jmax (1.0e-30, e / 24000.0) / 0.125);
+            };
+            const double mid = through (750.0, 500.0, 1000.0), below = through (250.0, 500.0, 1000.0), above = through (2000.0, 500.0, 1000.0);
+            std::printf ("  play band 500 - 1000 Hz: 750 Hz %.2f dB, 250 Hz %.1f dB, 2 kHz %.1f dB, the edges %.2f and %.2f dB\n", mid, below, above, through (500.0, 500.0, 1000.0), through (1000.0, 500.0, 1000.0));
+            CHECK (std::abs (mid) < 0.5);                                           // the band itself: as it was
+            CHECK (below < -45.0 && above < -45.0);                                 // an octave below it and an octave above it: all but gone
+            CHECK (std::abs (through (500.0, 500.0, 1000.0) + 3.0) < 0.6 && std::abs (through (1000.0, 500.0, 1000.0) + 3.0) < 0.6);      // (3 dB down at each edge)
+            CHECK (through (100.0, 500.0, 1000.0) < -90.0 && through (8000.0, 500.0, 1000.0) < -90.0);
+            // a band that reaches the bottom has no high-pass; one that reaches the top no low-pass
+            CHECK (std::abs (through (30.0, 0.0, 1000.0)) < 0.1 && through (4000.0, 0.0, 1000.0) < -90.0);
+            CHECK (std::abs (through (15000.0, 2000.0, 24000.0)) < 0.1 && through (500.0, 2000.0, 24000.0) < -90.0);
+            CHECK (PlayBand::isBand (500.0, 1000.0, 48000.0) && ! PlayBand::isBand (0.0, 0.0, 48000.0) && ! PlayBand::isBand (1000.0, 500.0, 48000.0)
+                   && ! PlayBand::isBand (0.0, 24000.0, 48000.0) && ! PlayBand::isBand (500.0, 1000.0, 0.0));      // (the whole range is no band: nothing to filter)
+            // each channel has its own memory; one there is no room for is left alone; after idle() the next band starts from silence
+            std::vector<float> loud (480, 0.5f), quiet (480, 0.0f), other (480, 0.25f);
+            f.idle(); f.use (500.0, 1000.0, 48000.0);
+            f.process (loud.data(), 480, 0); f.process (quiet.data(), 480, 1); f.process (other.data(), 480, 2);
+            bool silent = true; for (auto v : quiet) silent = silent && v == 0.0f;
+            bool same = true; for (auto v : other) same = same && v == 0.25f;
+            CHECK (silent && same);
+            f.idle(); f.use (500.0, 1000.0, 48000.0);
+            std::vector<float> after (480, 0.0f); f.process (after.data(), 480, 0);
+            silent = true; for (auto v : after) silent = silent && v == 0.0f;
+            CHECK (silent);                                                         // (nothing left ringing from the play before)
+        }
+        // ---- through the engine: take 1 holds tones of 200 - 900 Hz
+        rig.inGain = 0.0f;                                                          // silent inputs: any output now comes from the disk
+        auto* gg = tw.findGroup (gid1);
+        std::vector<int> counts; for (auto& t : p.tracks) counts.push_back (t.channelCount());
+        auto play = [&] { return eng.startPlayback (std::make_unique<PlaybackSession> (counts, segmentsForTake (p, *gg), 0, gg->lengthSamples, 48000.0, eng.getMaxBlock())).isEmpty(); };
+        auto heard = [&] { std::vector<double> lv; rig.run (eng, 20, &lv); return lv[0] + lv[2]; };
+        CHECK (play() && ! eng.playBandOn()); rig.run (eng, 8);
+        const double whole = heard();
+        eng.stopPlayback();
+        CHECK (whole > 1e-3);
+        // a band far above the tones: the next play is all but silent ...
+        eng.setNextPlayBand (4000.0, 8000.0);
+        CHECK (! eng.playBandOn());                                                 // (asked for; nothing plays yet)
+        CHECK (play() && eng.playBandOn()); rig.run (eng, 8);
+        const double above = heard();
+        std::printf ("  play band through the engine: %.5f whole, %.7f through 4 - 8 kHz\n", whole, above);
+        CHECK (above < whole * 0.003);
+        // ... the band changed while it plays (the box dragged) to one that holds them: heard again
+        eng.changePlayBand (100.0, 3000.0); rig.run (eng, 8);
+        CHECK (heard() > whole * 0.8 && eng.playBandOn());
+        eng.stopPlayback();
+        CHECK (! eng.playBandOn());
+        // the play after it is whole again: the band was that one play's
+        CHECK (play() && ! eng.playBandOn()); rig.run (eng, 8);
+        CHECK (std::abs (heard() - whole) < whole * 0.05);
+        // (no band play is running: there is nothing to change)
+        eng.changePlayBand (4000.0, 8000.0); CHECK (! eng.playBandOn());
+        eng.stopPlayback();
+        // asked for and taken back before any play used it
+        eng.setNextPlayBand (4000.0, 8000.0); eng.setNextPlayBand (0.0, 0.0);
+        CHECK (play() && ! eng.playBandOn()); rig.run (eng, 8); CHECK (heard() > whole * 0.8);
+        eng.stopPlayback();
+        // what is not a band is not taken: the whole range, or the wrong way round
+        eng.setNextPlayBand (0.0, 24000.0); CHECK (play() && ! eng.playBandOn()); eng.stopPlayback();
+        eng.setNextPlayBand (8000.0, 4000.0); CHECK (play() && ! eng.playBandOn()); eng.stopPlayback();
+        // ---- never while a take records: what plays beside the recording is heard whole, and through the band again when the recording is over
+        eng.setNextPlayBand (4000.0, 8000.0);
+        CHECK (play() && eng.playBandOn()); rig.run (eng, 8);
+        CHECK (heard() < whole * 0.003);
+        p.findTrack (violinId)->setArmed (true);
+        CHECK (eng.startRecording (tw).isEmpty() && eng.isRecording() && eng.isPlaying());
+        rig.run (eng, 4);
+        CHECK (heard() > whole * 0.8);
+        { const auto gidB = eng.stopRecording(); juce::ignoreUnused (gidB); CHECK (eng.waitForFinishedTakes (10000)); eng.reapFinishedTakes(); }
+        p.findTrack (violinId)->setArmed (false);
+        rig.run (eng, 4);
+        CHECK (heard() < whole * 0.01);
+        eng.stopPlayback();
+        rig.inGain = 0.5f;
+    }
+
+    SECTION ("4.2.25 a volume change drawn by hand: its corners as points, one track's own shape, no sound changed until a point moves; saved, undone, with the music");
+    {
+        const juce::int64 S = 48000;
+        Project q; q.setInputCount (2); q.setOutputCount (2); q.tracks.clear(); q.buses.clear();
+        const juce::Uuid tA = q.addTrack ("A", TrackFormat::Mono, 0).id, tB = q.addTrack ("B", TrackFormat::Mono, 1).id;
+        auto piece = [&] (juce::int64 len)
+        {
+            EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = S * 30; r.srcOut = S * 30 + len; r.sourceLength = S * 600;
+            for (auto* t : { &tA, &tB }) { RegionFile f; f.trackId = *t; f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f); }
+            return r;
+        };
+        auto dbNear = [] (float lin, float db) { return std::abs (juce::Decibels::gainToDecibels (lin, -100.0f) - db) < 0.02f; };
+        auto& tw = q.addTakeWindow ("W");
+        const auto eid = q.addEdit ("E", tw.id).id;
+        auto E = [&] () -> EditDef& { return *q.findEdit (eid); };
+        auto A = [&] () -> VolumeArea& { return E().areas[0]; };
+        E().insertRegion (piece (S * 10)); E().insertRegion (piece (S * 10));           // 0 - 10 s, 10 - 20 s
+        {
+            VolumeArea a; a.id = juce::Uuid(); a.from = S * 4; a.to = S * 14; a.fadeIn = 1.0; a.fadeOut = 2.0; a.setDb (tA, -12.0f); a.setDb (tB, -12.0f);      // the picture: -12 dB on two tracks
+            E().areas.push_back (a);
+        }
+        const auto areaId = A().id;
+        // ---- a plain change shows four corners on each of its tracks; nothing is kept for them
+        {
+            const auto pl = A().pointsOf (tA, 48000.0);
+            CHECK (pl.size() == 4 && pl[0].at == S * 4 && pl[0].db == 0.0f && pl[1].at == S * 5 && pl[1].db == -12.0f && pl[2].at == S * 12 && pl[2].db == -12.0f && pl[3].at == S * 14 && pl[3].db == 0.0f);
+            CHECK (! A().drawn() && A().shapes.empty() && A().pointsOf (juce::Uuid(), 48000.0).empty() && A().pointNear (tA, S * 5, 100) == -1);
+        }
+        // ---- made drawn: every track gets them, and not one sample plays differently
+        std::vector<float> plainA; for (juce::int64 t = S * 3; t < S * 15; t += 997) plainA.push_back (E().areaGainAt (tA, t));
+        AreaGain g0; CHECK (A().gainFor (tA, 48000.0, g0) && g0.pts.empty());
+        const auto hPlain = Project::undoHash (E());
+        A().makeDrawn (48000.0);
+        CHECK (A().drawn() && A().shapes.size() == 2 && A().from == S * 4 && A().to == S * 14 && A().dbOf (tA) == -12.0f && A().dbOf (tB) == -12.0f && A().touches (tA) && A().touches (tB) && ! A().isEmpty());
+        CHECK (Project::undoHash (E()) != hPlain);                                        // (drawn is another state: one undo step back to plain)
+        {   // each corner has the same number on every track: what Alt + drag moves on all of them together
+            bool keys = true;
+            for (auto* t : { &tA, &tB }) for (int i = 0; i < 4; ++i) keys = keys && (*A().shapeOf (*t))[(size_t) i].key == i + 1 && A().indexOfKey (*t, i + 1) == i;
+            CHECK (keys && A().newKey() == 5 && A().indexOfKey (tA, 9) == -1 && A().indexOfKey (juce::Uuid(), 1) == -1);
+        }
+        {
+            AreaGain g1; CHECK (A().gainFor (tA, 48000.0, g1) && g1.pts.size() == 4 && g1.from == S * 4 && g1.to == S * 14);
+            bool same = true; size_t k = 0;
+            for (juce::int64 t = S * 3; t < S * 15; t += 997, ++k) same = same && std::abs (E().areaGainAt (tA, t) - plainA[k]) < 2.0e-6f && std::abs (g1.at (t) - g0.at (t)) < 2.0e-6f;
+            CHECK (same);
+            auto moved = g1; moved.shift (-S * 4);                                        // (a stretch that counts from its own start: the offline mixes)
+            CHECK (moved.from == 0 && moved.to == S * 10 && std::abs (moved.at (S * 3) - g1.at (S * 7)) < 1.0e-7f && moved.at (-1) == 1.0f && moved.at (S * 10) == 1.0f);
+            A().makeDrawn (48000.0); CHECK (A().shapeOf (tA)->size() == 4);               // (again: nothing)
+        }
+        // ---- a point of ONE track moved: that track only ("normal click and drag to move one track's volume around")
+        A().movePoint (tA, 1, S * 6, -6.0f);
+        CHECK ((*A().shapeOf (tA))[1].at == S * 6 && (*A().shapeOf (tA))[1].db == -6.0f && (*A().shapeOf (tB))[1].at == S * 5 && (*A().shapeOf (tB))[1].db == -12.0f);
+        CHECK (dbNear (E().areaGainAt (tA, S * 6), -6.0f) && dbNear (E().areaGainAt (tB, S * 6), -12.0f) && A().dbOf (tA) == -12.0f);      // (its level is still what it reaches: the third corner)
+        // a point never passes its neighbours; the first and the last move in time only and stay at 0 dB
+        A().movePoint (tA, 1, S * 13, -3.0f); CHECK ((*A().shapeOf (tA))[1].at == S * 12);
+        A().movePoint (tA, 1, S * 1, -3.0f);  CHECK ((*A().shapeOf (tA))[1].at == S * 4);
+        A().movePoint (tA, 1, S * 6, -6.0f);
+        A().movePoint (tA, 0, S * 3, -5.0f);
+        CHECK (A().shapeOf (tA)->front().at == S * 3 && A().shapeOf (tA)->front().db == 0.0f && A().from == S * 3 && A().shapeOf (tB)->front().at == S * 4);     // (the change now begins where A's does)
+        A().movePoint (tA, 0, S * 4, 0.0f); CHECK (A().from == S * 4);
+        A().movePoint (tA, 2, S * 12, 50.0f); CHECK ((*A().shapeOf (tA))[2].db == kVolumeChangeMaxDb);         // (no louder than a change may be)
+        A().movePoint (tA, 2, S * 12, -300.0f); CHECK ((*A().shapeOf (tA))[2].db == VolumeArea::kOff && E().areaGainAt (tA, S * 12) == 0.0f);     // (and down to silence)
+        A().movePoint (tA, 2, S * 12, -12.0f);
+        // ---- a point added on the line: at the level the line has there - nothing is heard of it until it is moved
+        {
+            std::vector<float> was; for (juce::int64 t = S * 3; t < S * 15; t += 997) was.push_back (E().areaGainAt (tA, t));
+            const int ni = A().addPoint (tA, S * 9, 48000.0);
+            CHECK (ni == 2 && A().shapeOf (tA)->size() == 5 && A().shapeOf (tB)->size() == 4 && (*A().shapeOf (tA))[2].key == 5 && A().indexOfKey (tB, 5) == -1);      // (a point of A's alone)
+            bool same = true; size_t k = 0;
+            for (juce::int64 t = S * 3; t < S * 15; t += 997, ++k) same = same && std::abs (E().areaGainAt (tA, t) - was[k]) < 2.0e-5f;
+            CHECK (same);
+            CHECK (A().addPoint (tA, S * 2, 48000.0) == -1 && A().addPoint (tA, S * 14, 48000.0) == -1 && A().addPoint (juce::Uuid(), S * 9, 48000.0) == -1 && A().shapeOf (tA)->size() == 5);
+            A().movePoint (tA, ni, S * 9, 3.0f);                                          // a bump up in the middle of the dip
+            CHECK (dbNear (E().areaGainAt (tA, S * 9), 3.0f) && dbNear (E().areaGainAt (tB, S * 9), -12.0f) && A().dbOf (tA) == -12.0f);
+            CHECK (A().pointNear (tA, S * 9 + 100, 200) == ni && A().pointNear (tA, S * 9 + 300, 200) == -1 && A().pointNear (tB, S * 9, 200) == -1);
+            // it plays: through the pieces, across the join at 10 s, each track its own
+            const auto segs = segmentsForEdit (q, E());
+            auto heard = [&] (const juce::Uuid& track, juce::int64 t)
+            {
+                for (auto& sg : segs) if (q.tracks[(size_t) sg.trackIndex].id == track && t >= sg.begin + S / 4 && t < sg.end - S / 4) return sg.gainAt (t);
+                return -1.0f;
+            };
+            CHECK (dbNear (heard (tA, S * 2), 0.0f) && dbNear (heard (tA, S * 6), -6.0f) && dbNear (heard (tA, S * 9), 3.0f) && dbNear (heard (tB, S * 9), -12.0f));
+            CHECK (dbNear (heard (tA, S * 12), -12.0f) && dbNear (heard (tB, S * 11), -12.0f) && dbNear (heard (tA, S * 16), 0.0f));
+            CHECK (std::abs (heard (tA, S * 13) - (dbToLinear (-12.0f) + (1.0f - dbToLinear (-12.0f)) * 0.5f)) < 1.0e-4f);     // (half way back up: a straight line in gain, as a plain change's glide)
+            // saved and read back, point for point; an older fermata still finds the plain shape's keys beside them
+            Project back; CHECK (back.fromVar (q.toVar()));
+            auto* be = back.findEdit (eid);
+            CHECK (be != nullptr && be->areas.size() == 1 && be->areas[0].id == areaId && be->areas[0].drawn() && be->areas[0].shapes.size() == 2);
+            if (be != nullptr && be->areas.size() == 1 && be->areas[0].shapes.size() == 2)
+            {
+                bool eq = true;
+                for (auto& sh : A().shapes)
+                {
+                    const auto* o = be->areas[0].shapeOf (sh.first);
+                    eq = eq && o != nullptr && o->size() == sh.second.size();
+                    if (eq) for (size_t i = 0; i < o->size(); ++i) eq = eq && (*o)[i].at == sh.second[i].at && (*o)[i].db == sh.second[i].db;
+                }
+                for (size_t i = 0; eq && i < A().shapeOf (tA)->size(); ++i) eq = (*be->areas[0].shapeOf (tA))[i].key == (*A().shapeOf (tA))[i].key;
+                CHECK (eq && be->areas[0].from == S * 4 && be->areas[0].to == S * 14 && be->areas[0].fadeIn == 1.0 && be->areas[0].fadeOut == 2.0 && be->areas[0].dbOf (tB) == -12.0f);
+            }
+            // part of undo: a point moved is another state; a point taken away too
+            const auto h0 = Project::undoHash (E());
+            A().movePoint (tA, ni, S * 9 + 1, 3.0f); const auto h1 = Project::undoHash (E());
+            A().movePoint (tA, ni, S * 9, 3.5f);     const auto h2 = Project::undoHash (E());
+            CHECK (h0 != h1 && h1 != h2 && h0 != h2);
+            A().movePoint (tA, ni, S * 9, 3.0f); CHECK (Project::undoHash (E()) == h0);
+            // ---- it stays with the music, point by point
+            E().insertIndex = 0; E().insertRegion (piece (S * 3));                       // 3 s of music put in at the front: every point is 3 s later
+            CHECK (E().areas.size() == 1 && A().from == S * 7 && A().to == S * 17 && (*A().shapeOf (tA))[1].at == S * 9 && (*A().shapeOf (tA))[2].at == S * 12 && (*A().shapeOf (tB))[2].at == S * 15);
+            E().removeRegion (0, true);
+            CHECK (A().from == S * 4 && A().to == S * 14 && (*A().shapeOf (tA))[1].at == S * 6 && (*A().shapeOf (tA))[2].at == S * 9 && (*A().shapeOf (tB))[2].at == S * 12);
+            {
+                const editversions::Riders riders (E());
+                const auto moved = E().slideRegion (1, S * 2, false, false);             // the second piece slid later: the points over it go with it, the ones over the first stay
+                riders.carry (E());
+                CHECK (moved > 0 && (*A().shapeOf (tA))[1].at == S * 6 && (*A().shapeOf (tA))[2].at == S * 9 && (*A().shapeOf (tA))[3].at == S * 12 + moved && A().to == S * 14 + moved && (*A().shapeOf (tB))[2].at == S * 12 + moved);
+                E().slideRegion (1, -moved, false, false); riders.carry (E());
+                CHECK (A().to == S * 14 && (*A().shapeOf (tA))[3].at == S * 12 && (*A().shapeOf (tA))[2].at == S * 9 && (*A().shapeOf (tB))[2].at == S * 12);
+            }
+            // a point taken away: not the first or the last
+            CHECK (! A().removePoint (tA, 0) && ! A().removePoint (tA, 4) && A().removePoint (tA, ni) && A().shapeOf (tA)->size() == 4 && dbNear (E().areaGainAt (tA, S * 9), -8.49f));
+        }
+        // ---- a point added on every track at once: one each, with one number; a track whose line is not there gets none
+        {
+            auto all = A();
+            const int key = all.addPointAll (S * 8, 48000.0);
+            CHECK (key > 0 && all.shapeOf (tA)->size() == 5 && all.shapeOf (tB)->size() == 5 && all.indexOfKey (tA, key) == 2 && all.indexOfKey (tB, key) == 2
+                   && (*all.shapeOf (tA))[2].at == S * 8 && (*all.shapeOf (tB))[2].at == S * 8 && (*all.shapeOf (tB))[2].db == -12.0f);
+            bool same = true;
+            for (juce::int64 t = S * 3; t < S * 15; t += 997) same = same && std::abs (VolumeArea::gainOf (*all.shapeOf (tA), t) - VolumeArea::gainOf (*A().shapeOf (tA), t)) < 2.0e-5f;
+            CHECK (same && all.addPointAll (S * 30, 48000.0) == 0 && all.shapeOf (tA)->size() == 5);
+            all.movePoint (tA, 0, S * 9, 0.0f);                                           // (the first point never passes the next: A.s corner at 6 s stops it)
+            CHECK (all.shapeOf (tA)->front().at == S * 6);
+            VolumeArea plain; plain.id = juce::Uuid(); plain.from = S * 2; plain.to = S * 6; plain.fadeIn = 0.5; plain.fadeOut = 0.5; plain.setDb (tA, 3.0f); plain.setDb (tB, -3.0f);
+            const int k2 = plain.addPointAll (S * 4, 48000.0);                            // (on a plain change: it is made drawn first)
+            CHECK (k2 == 5 && plain.drawn() && plain.shapeOf (tA)->size() == 5 && plain.shapeOf (tB)->size() == 5 && (*plain.shapeOf (tA))[2].db == 3.0f && (*plain.shapeOf (tB))[2].db == -3.0f);
+        }
+        // ---- the Volume adjustment box on a drawn change: a track's fader moves its whole shape; 0 takes the track off; a new track gets the first one's corners
+        A().setDb (tA, -9.0f);
+        CHECK (A().dbOf (tA) == -9.0f && (*A().shapeOf (tA))[1].db == -3.0f && (*A().shapeOf (tA))[2].db == -9.0f && (*A().shapeOf (tA))[0].db == 0.0f && (*A().shapeOf (tA))[3].db == 0.0f && A().dbOf (tB) == -12.0f);
+        {
+            const juce::Uuid tC;
+            A().setDb (tC, 4.0f);
+            CHECK (A().shapes.size() == 3 && A().touches (tC) && A().shapeOf (tC)->size() == 4 && (*A().shapeOf (tC))[1].at == S * 6 && (*A().shapeOf (tC))[1].db == 4.0f && (*A().shapeOf (tC))[2].at == S * 12
+                   && (*A().shapeOf (tC))[1].key == (*A().shapeOf (tA))[1].key && (*A().shapeOf (tC))[0].db == 0.0f && (*A().shapeOf (tC))[3].db == 0.0f);
+            A().setDb (tC, 0.0f); CHECK (A().shapes.size() == 2 && ! A().touches (tC));
+        }
+        // ---- a track left with nothing but 0 dB is no longer part of it; the last one gone, the change is empty
+        A().movePoint (tB, 1, S * 5, 0.0f); A().movePoint (tB, 2, S * 12, 0.0f);
+        CHECK (A().shapes.size() == 2);                                                  // (while it is dragged it stays: tidy is for when the mouse lets go)
+        A().tidy(); CHECK (A().shapes.size() == 1 && ! A().touches (tB) && A().touches (tA) && ! A().isEmpty());
+        // back to the plain shape: where its points began and ended, at the level they reached
+        {
+            auto pl = A(); pl.makePlain();
+            CHECK (! pl.drawn() && pl.from == S * 4 && pl.to == S * 14 && pl.db.size() == 1 && pl.dbOf (tA) == -9.0f && pl.fadeIn == 1.0 && pl.fadeOut == 2.0 && pl.pointsOf (tA, 48000.0).size() == 4);
+        }
+        A().setDb (tA, 0.0f); CHECK (A().isEmpty());
+        // music taken out from under every point: the change goes with it
+        {
+            E().areas.clear();
+            VolumeArea a; a.id = juce::Uuid(); a.from = S * 12; a.to = S * 16; a.fadeIn = 0.5; a.fadeOut = 0.5; a.setDb (tA, 5.0f); a.makeDrawn (48000.0);
+            E().areas.push_back (a);
+            E().removeRegion (1, true);                                                  // the second piece (10 - 20 s) deleted
+            CHECK (E().areas.empty());
+        }
+    }
+
+    SECTION ("4.2.25 the consonant in the box quieter or louder: the consonant only, by the amount asked, on every track and channel; nothing else of the box");
+    {
+        const double rate = 48000.0;
+        const long N = (long) (1.2 * rate);
+        std::mt19937 rng (5); std::normal_distribution<float> gauss (0.0f, 1.0f);
+        // a sung vowel (200 Hz and its harmonics up to 5 kHz) and, at 0.50 s, an 's'-like burst: 40 ms of noise above about 3 kHz (the 3.6.0 section's sound)
+        std::vector<float> vowel ((size_t) N), burst ((size_t) N, 0.0f);
+        for (long n = 0; n < N; ++n) { double v = 0.0; for (int h = 1; h <= 25; ++h) v += std::sin (2.0 * juce::MathConstants<double>::pi * 200.0 * h * n / rate + h) * 0.3 / h; vowel[(size_t) n] = (float) v; }
+        {
+            float y1 = 0.0f, x1 = 0.0f;
+            const float a = (float) std::exp (-2.0 * juce::MathConstants<double>::pi * 3000.0 / rate);
+            const long t0 = (long) (0.50 * rate), len = (long) (0.04 * rate);
+            for (long n = 0; n < len; ++n)
+            {
+                const float x = gauss (rng); const float y = a * (y1 + x - x1); x1 = x; y1 = y;
+                burst[(size_t) (t0 + n)] = 0.35f * y * (float) std::exp (-3.0 * n / (double) len);
+            }
+        }
+        auto withBurst = [&] (float level) { std::vector<float> v (vowel); for (long n = 0; n < N; ++n) v[(size_t) n] += level * burst[(size_t) n]; return v; };
+        // track A stereo (louder on the left), track B mono (a distant microphone)
+        const std::vector<std::vector<std::vector<float>>> tracks { { withBurst (1.0f), withBurst (0.6f) }, { withBurst (0.3f) } };
+        const std::vector<float> levels { 1.0f, 0.6f, 0.3f };
+        FixSpec ws; ws.kind = FixSpec::Kind::Patch; ws.f0 = 2000.0; ws.f1 = 24000.0; ws.repair.mode = RepairMode::Replace; ws.repair.strength = 0.5;     // (whatever the window's method box says)
+        ws.repair.bands = 1024; ws.repair.multiRes = true; ws.repair.linkChannels = true; ws.repair.weighting = 0.5;
+        const long s0 = (long) (0.49 * rate), s1 = (long) (0.56 * rate);
+        const auto xf = (long) (0.02 * rate);
+        CHECK (consonants::levelSpec (ws, -6.0).repair.consonant && consonants::levelSpec (ws, -6.0).repair.mode == RepairMode::Attenuate && consonants::levelSpec (ws, -6.0).lostKnown);
+        CHECK (std::abs (consonants::levelSpec (ws, -6.0).repair.consonantKeep - 0.5012) < 1.0e-3 && std::abs (consonants::levelSpec (ws, 0.0).repair.consonantKeep - 1.0) < 1.0e-12
+               && consonants::copySpec (ws).repair.consonantKeep == 0.0 && consonants::levelSpec (ws, -90.0).repair.consonantKeep == consonants::levelGain (consonants::kLevelMinDb));
+        CHECK (consonants::levelText (-6.0) == "-6 dB" && consonants::levelText (3.5) == "+3.5 dB" && consonants::levelText (0.0) == "0 dB");
+        auto with = [&] (double db) { auto t = tracks; for (auto& tr : t) audioops::applyFix (tr, rate, s0, s1, consonants::levelSpec (ws, db), xf); return t; };
+        auto removed = tracks; for (auto& tr : removed) audioops::applyFix (tr, rate, s0, s1, consonants::copySpec (ws), xf);          // (what Copy and remove leaves)
+        // how much of the burst a channel has: its part along the burst itself (the vowel taken off first)
+        auto burstIn = [&] (const std::vector<float>& x) { double ab = 0.0, bb = 0.0; for (long n = 0; n < N; ++n) { ab += (double) (x[(size_t) n] - vowel[(size_t) n]) * burst[(size_t) n]; bb += (double) burst[(size_t) n] * burst[(size_t) n]; } return ab / bb; };
+        const auto down = with (-6.0), up = with (6.0), same = with (0.0), gone = with (-90.0);
+        std::vector<std::pair<size_t, size_t>> chans { { 0, 0 }, { 0, 1 }, { 1, 0 } };
+        for (size_t k = 0; k < chans.size(); ++k)
+        {
+            const auto [ti, ci] = chans[k];
+            const auto& o = tracks[ti][ci]; const auto& r = removed[ti][ci];
+            const double was = burstIn (o), left = burstIn (r), dn = burstIn (down[ti][ci]), u = burstIn (up[ti][ci]);
+            std::printf ("  consonant level: the burst %.2f as recorded, %.2f left by the ReTouch, %.2f at -6 dB, %.2f at +6 dB\n", was, left, dn, u);
+            CHECK (std::abs (was - levels[k]) < 0.02 && left < 0.45 * was);                  // (the ReTouch takes most of it out)
+            CHECK (dn / was > 0.45 && dn / was < 0.75 && u / was > 1.5 && u / was < 2.1);    // quieter, louder: by about what was asked (all of it would be 0.50 and 2.00)
+            // exactly: what was taken out, put back so many times - on every sample, and nothing else
+            const double gDn = consonants::levelGain (-6.0), gUp = consonants::levelGain (6.0), gMin = consonants::levelGain (-90.0);
+            double eDn = 0.0, eUp = 0.0, eSame = 0.0, eGone = 0.0, outside = 0.0;
+            for (long n = 0; n < N; ++n)
+            {
+                const double d = (double) o[(size_t) n] - (double) r[(size_t) n];
+                eDn = juce::jmax (eDn, std::abs ((double) down[ti][ci][(size_t) n] - ((double) r[(size_t) n] + gDn * d)));
+                eUp = juce::jmax (eUp, std::abs ((double) up[ti][ci][(size_t) n] - ((double) r[(size_t) n] + gUp * d)));
+                eGone = juce::jmax (eGone, std::abs ((double) gone[ti][ci][(size_t) n] - ((double) r[(size_t) n] + gMin * d)));
+                eSame = juce::jmax (eSame, std::abs ((double) same[ti][ci][(size_t) n] - (double) o[(size_t) n]));
+                if (n < s0 - (long) (0.2 * rate) || n >= s1 + (long) (0.2 * rate)) outside = juce::jmax (outside, std::abs ((double) down[ti][ci][(size_t) n] - (double) o[(size_t) n]));
+            }
+            CHECK (eDn < 1.0e-6 && eUp < 1.0e-6 && eGone < 1.0e-6);
+            CHECK (eSame < 1.0e-6);                                                          // 0 dB: nothing changes
+            CHECK (outside == 0.0);                                                          // away from the box: not a sample touched
+        }
+        // the vowel under it is not turned down with it: its harmonics INSIDE the box's pitch range (2 kHz up) stay about as they were - a Gain box of -6 dB
+        // over the same square would have halved them with the consonant
+        {
+            std::vector<float> vowelHi ((size_t) N);
+            for (long n = 0; n < N; ++n) { double v = 0.0; for (int h = 10; h <= 25; ++h) v += std::sin (2.0 * juce::MathConstants<double>::pi * 200.0 * h * n / rate + h) * 0.3 / h; vowelHi[(size_t) n] = (float) v; }
+            auto along = [&] (const std::vector<float>& x, const std::vector<float>& y)       // how much of the vowel's upper harmonics the change x - y took (-0.5: halved)
+            {
+                double ab = 0.0, bb = 0.0;
+                for (long n = s0; n < s1; ++n) { ab += ((double) x[(size_t) n] - (double) y[(size_t) n]) * vowelHi[(size_t) n]; bb += (double) vowelHi[(size_t) n] * vowelHi[(size_t) n]; }
+                return ab / bb;
+            };
+            auto boxed = std::vector<std::vector<float>> { tracks[0][0] };
+            FixSpec gs = ws; gs.repair.mode = RepairMode::Gain; gs.repair.gainDb = -6.0; gs.repair.strength = 1.0; gs.repair.consonant = false;
+            audioops::applyFix (boxed, rate, s0, s1, gs, xf);
+            const double byLevel = along (down[0][0], tracks[0][0]), byGain = along (boxed[0], tracks[0][0]);
+            std::printf ("  consonant level: the vowel inside the box's range changed by %+.3f (a -6 dB Gain box: %+.3f)\n", byLevel, byGain);
+            CHECK (std::abs (byLevel) < 0.2 && byGain < -0.35);
+        }
+        // a soft selection (a mask) or one channel alone: the same rule
+        {
+            auto one = std::vector<std::vector<float>> { tracks[1][0] };
+            auto sp = consonants::levelSpec (ws, -6.0); sp.repair.linkChannels = false;
+            audioops::applyFix (one, rate, s0, s1, sp, xf);
+            const double dn = burstIn (one[0]);
+            CHECK (dn / 0.3 > 0.45 && dn / 0.3 < 0.75);
+        }
+    }
+
+    SECTION ("4.2.24 the Trim window's copy: its own steps (Ctrl+Z / Ctrl+Y inside), nothing in the project until Write Back - then one undo step");
+    {
+        const juce::int64 S = 48000;
+        auto piece = [] (juce::int64 len) { EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = 48000 * 30; r.srcOut = 48000 * 30 + len; r.sourceLength = 48000 * 600;
+                                            RegionFile f; f.trackId = juce::Uuid(); f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f); return r; };
+        auto mark = [] (double sec) { Marker m; m.id = juce::Uuid(); m.seconds = sec; return m; };
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-6; };
+        Project q; q.createDefaultDesign();
+        auto& tw2 = q.addTakeWindow ("W");
+        const auto eid = q.addEdit ("E", tw2.id).id;
+        auto E = [&] () -> EditDef& { return *q.findEdit (eid); };
+        E().insertRegion (piece (S * 10)); E().insertRegion (piece (S * 4)); E().insertRegion (piece (S * 10));      // A 0 - 10 s, B 10 - 14 s, C 14 - 24 s
+        E().markers = { mark (5.0), mark (12.0), mark (20.0) };                               // in A, 2 s into B, 6 s into C
+        { FeedbackNote n; n.key = "k1"; n.seconds = 16.0; E().feedback.push_back (n); }       // a comment 2 s into C
+        E().fixIn = 15.0; E().fixOut = 17.0; E().playheadSeconds = 21.0;
+        q.changed(); q.mastering.sync (q.edits); q.undoReset();
+        const auto hashWas = Project::undoHash (E());
+        const double outWas = -E().regions[0].outStart;
+        const auto cWas = E().regions[2].startSample;
+
+        // ---- the copy is taken; three adjustments, each a step of the Trim window's own
+        EditDef work = E();
+        trimcopy::Steps steps; steps.reset (work);
+        CHECK (! steps.pending() && ! steps.canUndo() && ! steps.canRedo() && steps.takenHash() == hashWas && steps.asTaken() != nullptr);
+        auto adjust = [&] (int which)
+        {
+            if (which == 0) work.regions[0].outStart = -0.20;
+            if (which == 1) work.regions[1].inEnd = 0.30;
+            if (which == 2)                                                                   // B slid half a second under its join with A, Slip Right on: C moves along,
+            {                                                                                 //  and what lies over the music goes with it (as the Trim window's drag does it)
+                const editversions::Riders riders (work);
+                CHECK (work.slipIn (1, S / 2, true) == S / 2);
+                riders.carry (work);
+            }
+            trimcopy::settle (work);
+            return steps.add (work);
+        };
+        CHECK (adjust (0));
+        CHECK (! steps.add (work));                                                           // (nothing changed since: no step)
+        CHECK (adjust (1));
+        const double inSet = work.regions[1].inEnd;
+        CHECK (adjust (2));
+        CHECK (steps.pending() && steps.undoCount() == 3 && steps.redoCount() == 0);
+        CHECK (work.regions[2].startSample == cWas + S / 2 && near (work.markers[2].seconds, 20.5) && near (work.markers[1].seconds, 12.5) && near (work.markers[0].seconds, 5.0));
+        // ... and the project knows nothing of it: the edit is as it was, nothing was made a step, nothing waits to be one
+        q.undoTick (false, true);
+        CHECK (Project::undoHash (E()) == hashWas && q.undoDepth() == 0 && near (-E().regions[0].outStart, outWas) && E().regions[2].startSample == cWas && near (E().markers[2].seconds, 20.0));
+
+        // ---- Ctrl+Z and Ctrl+Y inside the Trim window: back through its own adjustments and forward again, never past the edit as taken
+        { const auto* b = steps.undo(); CHECK (b != nullptr); if (b != nullptr) work = *b; }
+        CHECK (work.regions[2].startSample == cWas && near (work.regions[1].inEnd, inSet) && near (work.markers[2].seconds, 20.0) && steps.redoCount() == 1);
+        { const auto* b = steps.undo(); CHECK (b != nullptr); if (b != nullptr) work = *b; }
+        CHECK (work.regions[1].inEnd < inSet - 0.01 && near (-work.regions[0].outStart, 0.20));
+        { const auto* f = steps.redo(); CHECK (f != nullptr); if (f != nullptr) work = *f; }
+        { const auto* f = steps.redo(); CHECK (f != nullptr); if (f != nullptr) work = *f; }
+        CHECK (! steps.canRedo() && steps.redo() == nullptr && work.regions[2].startSample == cWas + S / 2 && steps.undoCount() == 3);
+        steps.undo(); steps.undo();
+        { const auto* b = steps.undo(); CHECK (b != nullptr); if (b != nullptr) work = *b; }
+        CHECK (! steps.pending() && ! steps.canUndo() && steps.undo() == nullptr && Project::undoHash (work) == hashWas);      // all the way back: nothing to write
+        work.regions[0].outStart = -0.25; trimcopy::settle (work);
+        CHECK (steps.add (work) && ! steps.canRedo() && steps.undoCount() == 1 && steps.pending());      // a new adjustment: what could be brought back is gone
+        // ---- closed without Write Back: the copy is simply dropped - the edit, its history and its markers are as they were
+        CHECK (Project::undoHash (E()) == hashWas && q.undoDepth() == 0 && near (E().markers[2].seconds, 20.0));
+
+        // ---- Write Back To Clip: the copy goes into the edit - one undo step for all of it; what lies over the music is where the trim put it
+        work = E(); steps.reset (work);
+        CHECK (adjust (0) && adjust (1) && adjust (2));
+        CHECK (steps.asTaken() != nullptr && q.writeBackEdit (work, *steps.asTaken()));
+        q.changed(); q.undoTick (false, true);
+        CHECK (q.undoDepth() == 1 && Project::undoHash (E()) == Project::undoHash (work));
+        CHECK (near (-E().regions[0].outStart, 0.20) && near (E().regions[1].inEnd, inSet) && E().regions[2].startSample == cWas + S / 2);
+        CHECK (near (E().markers[0].seconds, 5.0) && near (E().markers[1].seconds, 12.5) && near (E().markers[2].seconds, 20.5) && near (E().feedback[0].seconds, 16.5));
+        CHECK (near (E().fixIn, 15.5) && near (E().fixOut, 17.5) && near (E().playheadSeconds, 21.5));
+        // Ctrl+Z in the project afterwards takes the whole trim off in one go, and Ctrl+Y puts it back
+        CHECK (q.undo() && q.undoDepth() == 0 && near (-E().regions[0].outStart, outWas) && E().regions[2].startSample == cWas);
+        CHECK (q.redo() && near (-E().regions[0].outStart, 0.20) && E().regions[2].startSample == cWas + S / 2);
+
+        // ---- while the Trim window was open something outside it added a marker and moved another (the take window, the Stream Deck: the edit
+        //      window is locked, but these are not part of the edit's history and can come from elsewhere): they are kept, each on its music
+        work = E(); steps.reset (work);
+        CHECK (adjust (2));                                                                   // C another half second later: at 15 s
+        E().markers.push_back (mark (22.0));                                                  // new, 7.5 s into C (which is at 14.5 s in the live edit)
+        E().markers[0].seconds = 6.0;                                                         // moved, in A
+        const auto versionsWas = E().versions.size();
+        CHECK (q.writeBackEdit (work, *steps.asTaken()));
+        q.changed(); q.undoTick (false, true);
+        CHECK (E().markers.size() == 4 && near (E().markers[3].seconds, 22.5) && near (E().markers[0].seconds, 6.0) && near (E().markers[2].seconds, 21.0));
+        CHECK (E().regions[2].startSample == cWas + S && E().versions.size() == versionsWas && q.undoDepth() == 2);
+        // an edit that has gone: nothing is written
+        { EditDef gone = work; gone.id = juce::Uuid(); CHECK (! q.writeBackEdit (gone, gone)); }
+
+        // ---- the steps are not without end: after kMost the oldest adjustments are forgotten, never the edit as taken
+        work = E(); steps.reset (work);
+        const auto takenHash = steps.takenHash();
+        for (int i = 0; i < trimcopy::Steps::kMost + 50; ++i) { work.regions[0].outStart = -0.05 - 0.001 * i; CHECK (steps.add (work)); }
+        CHECK (steps.undoCount() == trimcopy::Steps::kMost && steps.takenHash() == takenHash && steps.pending());
+    }
+
+    SECTION ("4.2.24 the shuttle: the dial's speeds; a stretch in memory played forwards and backwards at any speed, through the engine too");
+    {
+        // ---- the dial: stopped at 12 o'clock, an eighth at the first movement, normal at 3 and 9, four times just short of 6 - and no steps between
+        using namespace shuttle;
+        CHECK (speedForAngle (0.0f) == 0.0f && speedForAngle (2.9f) == 0.0f && speedForAngle (-2.9f) == 0.0f);
+        CHECK (std::abs (speedForAngle (kDeadDeg) - 0.125f) < 1.0e-5f && std::abs (speedForAngle (90.0f) - 1.0f) < 1.0e-5f && std::abs (speedForAngle (170.0f) - 4.0f) < 1.0e-4f);
+        CHECK (speedForAngle (175.0f) == speedForAngle (170.0f) && speedForAngle (180.0f) == speedForAngle (170.0f));
+        CHECK (std::abs (speedForAngle (130.0f) - 2.0f) < 1.0e-4f && std::abs (speedForAngle (46.5f) - 0.125f * std::sqrt (8.0f)) < 1.0e-4f);
+        {
+            bool rising = true, smooth = true, mirrored = true;
+            for (float a = kDeadDeg; a < 170.0f; a += 0.25f)
+            {
+                const float v = speedForAngle (a), w = speedForAngle (a + 0.25f);
+                rising = rising && w > v; smooth = smooth && w / v < 1.01f;                 // (a quarter of a degree is never 1 % faster)
+                mirrored = mirrored && speedForAngle (-a) == -v;
+            }
+            CHECK (rising); CHECK (smooth); CHECK (mirrored);
+        }
+        CHECK (turned (0.0f, 10.0f, 40.0f) == 30.0f && turned (160.0f, 160.0f, 175.0f) == 170.0f);
+        CHECK (turned (170.0f, 175.0f, -175.0f) == 170.0f);                                  // on past 6 o'clock: still full speed FORWARDS
+        CHECK (turned (170.0f, -175.0f, 170.0f) == 155.0f && turned (-170.0f, -175.0f, 175.0f) == -170.0f);
+        CHECK (speedText (0.0f) == "stopped" && speedText (0.5f).contains ("x0.50") && speedText (-2.0f).contains ("<<"));
+
+        // ---- a file whose every sample says where it is (sample i = i / 1,000,000): the stretch 1 s .. 5 s of it in memory
+        const auto ramp = tmp.getChildFile ("shuttle_ramp.wav");
+        {
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::OutputStream> os (ramp.createOutputStream().release());
+            auto w = wav.createWriterFor (os, juce::AudioFormatWriterOptions().withSampleRate (48000.0).withNumChannels (1).withBitsPerSample (24));
+            juce::AudioBuffer<float> b (1, 6 * 48000);
+            for (int i = 0; i < 6 * 48000; ++i) b.setSample (0, i, (float) i * 1.0e-6f);
+            w->writeFromAudioSampleBuffer (b, 0, 6 * 48000);
+        }
+        PlaySegment seg; seg.trackIndex = 0; seg.file = ramp; seg.rate = 48000.0; seg.begin = 0; seg.end = 6 * 48000;
+        const std::vector<PlaySegment> segs1 { seg };
+        const std::vector<int> two { 1, 2 };                                                  // (a second track with nothing on it)
+        const juce::int64 A = 48000, B = 5 * 48000;
+        CHECK (ShuttleAudio::channelsIn (two, segs1, A, B) == 1 && ShuttleAudio::channelsIn (two, segs1, 7 * 48000, 8 * 48000) == 0);
+        {   // a stretch too long for the memory allowed is shortened about the place the dial was taken hold of
+            juce::int64 a = A, b = B;
+            ShuttleAudio::fit (two, segs1, a, b, 3 * 48000, 48000 * (juce::int64) sizeof (float));
+            CHECK (b - a == 48000 && a == 3 * 48000 - 24000);
+            a = A; b = B; ShuttleAudio::fit (two, segs1, a, b, A + 100, 48000 * (juce::int64) sizeof (float));
+            CHECK (a == A && b == A + 48000);
+            a = A; b = B; ShuttleAudio::fit (two, segs1, a, b, 3 * 48000, (juce::int64) 1 << 30);
+            CHECK (a == A && b == B);
+        }
+        auto audio = ShuttleAudio::make (two, segs1, A, B);
+        CHECK (audio != nullptr && audio->length == B - A && audio->tracks.size() == 2 && audio->tracks[0].size() == 1 && audio->tracks[1].empty() && ! audio->whole());
+        CHECK (ShuttleAudio::make (two, segs1, B, B) == nullptr);
+        auto ps = std::make_unique<PlaybackSession> (two, segs1, A, B, 48000.0, 512);
+        ps->setShuttle (audio, 3 * 48000);                                                    // the dial taken hold of at 3 s
+        CHECK (ps->isShuttle() && ps->open().isEmpty());
+        ps->start (false);
+        auto val = [&] (int i) { return (double) ps->trackBuffer (0).getSample (0, i) * 1.0e6; };      // which sample of the file is heard
+        auto quiet = [&] { return ps->trackBuffer (0).getMagnitude (0, 0, 512) == 0.0f && ps->trackBuffer (1).getMagnitude (0, 512) == 0.0f; };
+        // standing still: silent, the place where it was taken hold of - and it does not finish
+        ps->pull (512);
+        CHECK (ps->getTimelinePosition() == 3 * 48000 && quiet() && ! ps->isFinished() && ps->isPrimed());
+        for (int i = 0; i < 20000 && ! audio->whole(); ++i) juce::Thread::sleep (1);         // (its thread reads the stretch, outwards from 3 s)
+        CHECK (audio->whole());
+        // normal speed: after the block in which the speed glides up, one sample of the file for each sample out; the timeline place is the sound's
+        ps->setShuttleSpeed (1.0f); ps->pull (512); ps->pull (512);
+        CHECK (std::abs (val (511) - val (0) - 511.0) < 1.0 && std::abs (val (511) - (double) (ps->getTimelinePosition() - 1)) < 1.0);
+        CHECK (ps->getTimelinePosition() > 3 * 48000 + 512 && ps->trackBuffer (1).getMagnitude (0, 512) == 0.0f);
+        // half speed: half a sample of the file for each sample out
+        ps->setShuttleSpeed (0.5f); ps->pull (512); ps->pull (512);
+        CHECK (std::abs (val (511) - val (0) - 255.5) < 1.0);
+        // an eighth - the slowest the dial gives - is still at full level
+        ps->setShuttleSpeed (0.125f); ps->pull (512); ps->pull (512);
+        CHECK (std::abs (val (511) - val (0) - 511.0 / 8.0) < 1.0 && std::abs (val (511) - (double) (ps->getTimelinePosition() - 1)) < 1.0);
+        // backwards at normal speed: the file runs down and the timeline place goes back
+        const auto before = ps->getTimelinePosition();
+        ps->setShuttleSpeed (-1.0f); ps->pull (512); ps->pull (512);
+        CHECK (std::abs (val (511) - val (0) + 511.0) < 1.0 && ps->getTimelinePosition() < before);
+        // four times: four samples of the file for each one out (the mean of those passed over - on a ramp, the place itself)
+        ps->setShuttleSpeed (4.0f); ps->pull (512); ps->pull (512);
+        CHECK (std::abs (val (511) - val (0) - 4.0 * 511.0) < 4.0);
+        // let go: it glides to a standstill, is silent, and stays where it is
+        ps->setShuttleSpeed (0.0f); ps->pull (512); ps->pull (512);
+        const auto parked = ps->getTimelinePosition();
+        CHECK (quiet()); ps->pull (512); CHECK (quiet() && ps->getTimelinePosition() == parked && parked > A && parked < B);
+        // run off the end, and off the start: it stays there, silent, and still does not finish
+        ps->setShuttleSpeed (4.0f); for (int i = 0; i < 200; ++i) ps->pull (512);
+        CHECK (ps->getTimelinePosition() == B - 1 && quiet() && ! ps->isFinished());
+        ps->setShuttleSpeed (-4.0f); for (int i = 0; i < 200; ++i) ps->pull (512);
+        CHECK (ps->getTimelinePosition() == A && quiet() && ps->getUnderruns() == 0);
+        ps.reset();
+        // the memory outlives the session: taken hold of again nothing has to be read - the sound is there at once
+        {
+            auto ps2 = std::make_unique<PlaybackSession> (two, segs1, A, B, 48000.0, 512);
+            ps2->setShuttle (audio, 2 * 48000);
+            CHECK (ps2->open().isEmpty()); ps2->start (false);
+            ps2->setShuttleSpeed (1.0f); ps2->pull (512); ps2->pull (512);
+            CHECK (std::abs ((double) ps2->trackBuffer (0).getSample (0, 511) * 1.0e6 - (double) (ps2->getTimelinePosition() - 1)) < 1.0 && ps2->getTimelinePosition() > 2 * 48000 + 512);
+        }
+        // a stretch that is not the session's own is not taken: it plays as any session
+        {
+            PlaybackSession other (two, segs1, A, B - 1000, 48000.0, 512);
+            other.setShuttle (audio, 2 * 48000);
+            CHECK (! other.isShuttle());
+        }
+
+        // ---- through the engine: silent until the dial gives it a speed, heard forwards and backwards, the place goes back; Stop ends it
+        rig.inGain = 0.0f;
+        auto* gg = tw.findGroup (gid1);
+        std::vector<int> counts; for (auto& t : p.tracks) counts.push_back (t.channelCount());
+        auto heard = [&] { std::vector<double> lv; rig.run (eng, 20, &lv); return lv[0] + lv[2]; };
+        const auto tsegs = segmentsForTake (p, *gg);
+        auto mem = ShuttleAudio::make (counts, tsegs, 0, gg->lengthSamples);
+        CHECK (mem != nullptr && ! eng.isShuttling());
+        {
+            auto sess = std::make_unique<PlaybackSession> (counts, tsegs, 0, gg->lengthSamples, 48000.0, eng.getMaxBlock());
+            sess->setShuttle (mem, gg->lengthSamples / 2);
+            CHECK (eng.startPlayback (std::move (sess), false).isEmpty() && eng.isPlaying() && eng.isShuttling());
+        }
+        for (int i = 0; i < 20000 && ! mem->whole(); ++i) juce::Thread::sleep (1);
+        CHECK (mem->whole());
+        CHECK (heard() < 1e-6 && ! eng.playbackFinished());                                   // standing still
+        eng.setShuttleSpeed (1.0f); rig.run (eng, 2);
+        CHECK (heard() > 1e-3);
+        const double fwd = eng.playbackSeconds();
+        eng.setShuttleSpeed (-0.5f); rig.run (eng, 2);
+        CHECK (heard() > 1e-3 && eng.playbackSeconds() < fwd);                                // backwards: heard, and the place has gone back
+        eng.setShuttleSpeed (0.0f); rig.run (eng, 2);
+        CHECK (heard() < 1e-6 && eng.isShuttling());
+        eng.setShuttleSpeed (1.0f); rig.run (eng, 2);
+        CHECK (eng.askQuickStop()); rig.run (eng, 2); CHECK (heard() < 1e-6);                 // (4.2.23's quick stop silences a shuttle as it does any play)
+        eng.stopPlayback (true);
+        CHECK (! eng.isPlaying() && ! eng.isShuttling());
+        eng.setShuttleSpeed (1.0f);                                                           // (nothing to set: no shuttle plays)
+        CHECK (heard() < 1e-6);
+        // an ordinary play is not a shuttle, and the dial's speed means nothing to it
+        CHECK (eng.startPlayback (std::make_unique<PlaybackSession> (counts, tsegs, 0, gg->lengthSamples, 48000.0, eng.getMaxBlock())).isEmpty() && ! eng.isShuttling());
+        eng.setShuttleSpeed (0.0f); rig.run (eng, 4);
+        CHECK (heard() > 1e-3);
+        eng.stopPlayback();
+        // (never beside a recording: AudioEngine::startPlayback starts no play at all while a take records - the engine's own rule, tested with it)
+        rig.inGain = 0.5f;
+    }
+
+    SECTION ("4.2.23 Space while the screen is busy: the engine's quick stop (any thread; never a recording), and one press is one action");
+    {
+        rig.inGain = 0.0f;                                    // silent inputs: any output now comes from the disk
+        auto* gg = tw.findGroup (gid1);
+        std::vector<int> counts; for (auto& t : p.tracks) counts.push_back (t.channelCount());
+        auto play = [&]                                       // (round and round: the take is only 100 blocks long)
+        {
+            const auto err = eng.startPlayback (std::make_unique<PlaybackSession> (counts, segmentsForTake (p, *gg), 0, gg->lengthSamples, 48000.0, eng.getMaxBlock()));
+            eng.setPlaybackLooping (true);
+            return err;
+        };
+        auto heard = [&] { std::vector<double> lv; rig.run (eng, 20, &lv); return lv[0] + lv[2]; };
+        CHECK (! eng.askQuickStop() && ! eng.quickStopPending() && eng.playedForMs() == 0);              // nothing plays: nothing to stop
+        CHECK (play().isEmpty() && eng.isPlaying());
+        rig.run (eng, 10);
+        CHECK (heard() > 1e-3);
+        juce::Thread::sleep (5); CHECK (eng.playedForMs() >= 5 && eng.playedForMs() < 60000);
+        // ---- asked from another thread (as the watcher does): silent from the next block, the session and its place kept
+        { std::thread t ([&] { CHECK (eng.askQuickStop()); }); t.join(); }
+        CHECK (eng.quickStopPending() && eng.isPlaying());                                               // (still "playing": the main thread has the stop to finish)
+        rig.run (eng, 2);
+        const double at = eng.playbackSeconds();
+        CHECK (heard() < 1e-6 && heard() < 1e-6);
+        CHECK (eng.playbackSeconds() == at && at > 0.0);                                                 // the place where the sound stopped: the playhead is put there
+        CHECK (! eng.playbackFinished());
+        // ---- the main thread finishes it: stopped as by any Stop, and the next play is heard
+        eng.stopPlayback (true);
+        CHECK (! eng.isPlaying() && ! eng.quickStopPending() && eng.playedForMs() == 0);
+        CHECK (heard() < 1e-6);
+        CHECK (play().isEmpty()); rig.run (eng, 10);
+        CHECK (heard() > 1e-3 && ! eng.quickStopPending());
+        eng.stopPlayback();
+        // a quick stop asked for when the play has just gone (the two threads at the same moment) does not silence the next play
+        CHECK (play().isEmpty()); rig.run (eng, 10);
+        CHECK (eng.askQuickStop()); eng.stopPlayback (true); CHECK (! eng.quickStopPending());
+        CHECK (! eng.askQuickStop());                                                                    // (nothing plays now)
+        CHECK (play().isEmpty()); rig.run (eng, 10);
+        CHECK (heard() > 1e-3);
+        // ---- never while a take records: refused, and what plays beside the recording plays on
+        p.findTrack (violinId)->setArmed (true);
+        CHECK (eng.startRecording (tw).isEmpty() && eng.isRecording() && eng.isPlaying());
+        CHECK (! eng.askQuickStop() && ! eng.quickStopPending());
+        rig.run (eng, 10);
+        CHECK (heard() > 1e-3);
+        { const auto gidQ = eng.stopRecording(); juce::ignoreUnused (gidQ); CHECK (eng.waitForFinishedTakes (10000)); eng.reapFinishedTakes(); }
+        p.findTrack (violinId)->setArmed (false);
+        eng.stopPlayback();
+        rig.inGain = 0.5f;
+
+        // ---- one press is one action (SpacePresses: the times are milliseconds on the key messages' clock)
+        using SP = SpacePresses;
+        {   // the screen is free: every press is carried out
+            SP s;
+            CHECK (s.take (1000)); s.done (1003);
+            CHECK (s.take (1400)); s.done (1402);
+            CHECK (s.take (1403));                                    // (a quick double press, each answered before the next was made: both count)
+        }
+        {   // the screen was busy for 900 ms: Space at 0, again at 400 and 700 because nothing happened - one action
+            SP s;
+            CHECK (s.take (5000)); s.done (5900);
+            CHECK (! s.take (5400) && ! s.take (5700));
+            CHECK (s.take (5950)); s.done (5951);                     // one made after the answer counts again
+            CHECK (! s.take (5951) && s.take (5952));
+        }
+        {   // it was playing: the watcher silenced it 5 ms after the press. The press's own message, when its turn comes, is dropped (the stop is
+            // finished without it) - and a press made AFTER the sound stopped is the user's next wish: it is carried out, however late its turn
+            SP s;
+            s.watcherStopped (7005);
+            CHECK (s.quickStopUnfinished() && s.quickStopAt() == 7005);
+            s.quickStopFinished();
+            CHECK (! s.quickStopUnfinished());
+            CHECK (! s.take (7000));                                  // the press the watcher answered
+            CHECK (s.take (8500)); s.done (9000);                     // Space again, 1.5 s later, to play on: carried out when the screen was free at 9000
+            CHECK (! s.take (8800));                                  // ... and its impatient repeat is not
+        }
+        {   // the main thread got there first (no wait), the watcher's look at the same press comes after: nothing is undone
+            SP s;
+            CHECK (s.take (100)); s.done (102);
+            s.watcherStopped (101);                                   // (it would not be asked to - nothing plays any more - but if it were)
+            CHECK (! s.take (100) && ! s.take (102) && s.take (103));
+        }
+        {   // the clock wraps after 49 days
+            SP s;
+            CHECK (s.take (0xfffffff0u)); s.done (0xfffffffau);
+            CHECK (! s.take (0xfffffff5u) && s.take (0x00000010u));
+            s.done (0x00000020u);
+            CHECK (! s.take (0x00000018u) && s.take (0x00000021u));
+            CHECK (SP::later (5u, 0xfffffff0u) && ! SP::later (0xfffffff0u, 5u) && ! SP::later (7u, 7u));
+        }
+        // when the watcher may act
+        CHECK (SP::watcherMayStop (true, false, 300, true, false));
+        CHECK (! SP::watcherMayStop (true, true, 300, true, false));              // a take records: never
+        CHECK (! SP::watcherMayStop (false, false, 300, true, false));            // nothing plays
+        CHECK (! SP::watcherMayStop (true, false, 100, true, false));             // the press that started this play
+        CHECK (! SP::watcherMayStop (true, false, 300, false, false));            // typing, or another program in front
+        CHECK (! SP::watcherMayStop (true, false, 300, true, true));              // asked already
     }
 
     SECTION ("remote control: the Talk key (1 s hold) and the messages");
@@ -3568,10 +4516,11 @@ int main()
 
         // the saved form
         {
-            MasteringDef m; m.vm.format = MasterFormat::Flac; m.vm.bitDepth = 16; m.vm.folder = "X:/out"; m.vm.album.album = "Alb"; m.vm.formSingle = true; m.ddp = d; m.ddp.upc = "4006381333931"; m.tailSeconds = 2.5;
+            MasteringDef m; m.vm.format = MasterFormat::Flac; m.vm.bitDepth = 16; m.vm.folder = "X:/out"; m.vm.album.album = "Alb"; m.vm.formSingle = true; m.vm.formName = "Alb - Edit 2"; m.ddp = d; m.ddp.upc = "4006381333931"; m.tailSeconds = 2.5;
             MasterItem it; it.editId = juce::Uuid(); it.include = false; it.fileName = "Name"; it.tags.title = "Ti"; m.items.push_back (it);
             MasteringDef m2; m2.fromVar (juce::JSON::parse (juce::JSON::toString (m.toVar())));
-            CHECK (m2.vm.format == MasterFormat::Flac && m2.vm.bitDepth == 16 && m2.vm.folder == "X:/out" && m2.vm.album.album == "Alb" && m2.vm.formSingle && m2.tailSeconds == 2.5);
+            CHECK (m2.vm.format == MasterFormat::Flac && m2.vm.bitDepth == 16 && m2.vm.folder == "X:/out" && m2.vm.album.album == "Alb" && m2.vm.formSingle && m2.vm.formName == "Alb - Edit 2" && m2.tailSeconds == 2.5);
+            CHECK (! juce::JSON::toString (MasteringDef().toVar()).contains ("formName"));          // (4.2.24: no name, no key - a project without one is written as before)
             CHECK (m2.items.size() == 1 && ! m2.items[0].include && m2.items[0].fileName == "Name" && m2.items[0].tags.title == "Ti" && m2.items[0].editId == it.editId);
             CHECK (m2.ddp.upc == "4006381333931" && m2.ddp.clips.size() == 3 && m2.ddp.clips[2].gapSectors == 0 && m2.ddp.clips[0].gapSectors == 10);
         }
@@ -3718,6 +4667,21 @@ int main()
                 CHECK (res2.error.isEmpty() && res2.files.size() == 1 && juce::File (res2.files[0]).getFileName() == "Test Album - listening copy.html");
                 CHECK (juce::File (res2.files[0]).loadFileAsString().contains ("data-k=\"0\" class=\"ch\""));
                 CHECK (forms.findChildFiles (juce::File::findFiles, false, "*.wav;*.flac;*.mp3;*.aif*;*.ogg").isEmpty());
+                // 4.2.24: ... or as the user names it - their own words for the file (the edit's revision, a date); the page inside is still the album's
+                vm.formName = "  Test Album - Edit 3 - 18 Dec  ";
+                CHECK (makeFormsSpec (mp, mp.mastering, spec).isEmpty() && spec.formFileName == "Test Album - Edit 3 - 18 Dec" && spec.formTitle == "Test Album");
+                {
+                    MasterExportJob job3 (mp, spec, nullptr, false); auto res3 = job3.execute();
+                    CHECK (res3.error.isEmpty() && res3.files.size() == 1 && juce::File (res3.files[0]).getFileName() == "Test Album - Edit 3 - 18 Dec.html");
+                    CHECK (res3.files.size() == 1 && juce::File (res3.files[0]).loadFileAsString().contains ("Test Album"));
+                    MasterExportJob job4 (mp, spec, nullptr, false); auto res4 = job4.execute();          // made again: the first is not written over
+                    CHECK (res4.error.isEmpty() && res4.files.size() == 1 && juce::File (res4.files[0]).getFileName() == "Test Album - Edit 3 - 18 Dec(2).html");
+                }
+                CHECK (listeningCopyFileBase ("Mix A.html", "T") == "Mix A" && listeningCopyFileBase ("Mix A.HTM", "T") == "Mix A" && listeningCopyFileBase ("a/b:c*?", "T") == "abc");
+                CHECK (listeningCopyFileBase ("", "T") == "T - listening copy" && listeningCopyFileBase ("  ", "T") == "T - listening copy" && listeningCopyFileBase ("?/.", "T") == "T - listening copy");
+                CHECK (listeningCopyFileBase ("Edit 3 v1.2", "T") == "Edit 3 v1.2" && listeningCopyFileBase ("Sent 18.12.", "T") == "Sent 18.12");
+                vm.formName = {};
+                CHECK (makeFormsSpec (mp, mp.mastering, spec).isEmpty() && spec.formFileName.isEmpty());
                 vm.formSingle = false;
                 vm.formFolder = {};
             }
@@ -4127,6 +5091,1110 @@ int main()
         }
     }
 
+    SECTION ("4.2.10 undo: a take window's marks 1 / 2 - set, moved, taken away - are steps of undo and redo, and do not crowd the others out");
+    {
+        auto& w0 = *p.takeWindows.front();
+        CHECK (w0.groups.size() >= 2);
+        const auto a = w0.groups[0].id, b = w0.groups[1].id;
+        const double lenA = w0.groups[0].lengthSeconds();
+        CHECK (lenA > 0.5);
+        const double t1 = lenA * 0.2, t2 = lenA * 0.6, t3 = lenA * 0.8;
+        auto marks = [&] { return Project::marksOf (w0); };
+        auto is = [&] (const juce::Uuid& take, double in, double out) { const auto m = marks(); return m.take == take && std::abs (m.in - in) < 1.0e-12 && std::abs (m.out - out) < 1.0e-12; };
+        Project::putMarks (w0, {}); w0.editTracks.clear();
+        p.undoReset();
+        CHECK (p.undoDepth() == 0 && is (juce::Uuid::null(), -1.0, -1.0));
+        // mark 1, then mark 2, then mark 2 moved, then both taken away: four steps, each of the marks alone
+        w0.editTake = a; w0.editIn = t1; p.markDirtyForUndo(); p.undoTick (false, true);
+        CHECK (p.undoDepth() == 1 && p.undoStack.back().pieces.size() == 1 && p.undoStack.back().pieces[0].kind == Project::UndoKind::takeMarks && p.undoStack.back().pieces[0].take == nullptr);
+        w0.editOut = t2; p.markDirtyForUndo(); p.undoTick (false, true);
+        w0.editOut = t3; p.markDirtyForUndo(); p.undoTick (false, true);
+        w0.editTake = juce::Uuid::null(); w0.editIn = w0.editOut = -1.0; p.markDirtyForUndo(); p.undoTick (false, true);
+        CHECK (p.undoDepth() == 4);
+        p.undoTick (false, true); CHECK (p.undoDepth() == 4);                    // (nothing changed: no step)
+        CHECK (p.undo() && is (a, t1, t3));                                        // the marks are back
+        CHECK (p.undo() && is (a, t1, t2));                                        // mark 2 where it was before it was moved
+        CHECK (p.undo() && is (a, t1, -1.0));                                      // only mark 1
+        CHECK (p.undo() && is (juce::Uuid::null(), -1.0, -1.0));                   // none
+        CHECK (! p.undo() && p.redoDepth() == 4);
+        CHECK (p.redo() && is (a, t1, -1.0));
+        CHECK (p.redo() && is (a, t1, t2));
+        CHECK (p.redo() && is (a, t1, t3));
+        CHECK (p.redo() && is (juce::Uuid::null(), -1.0, -1.0));
+        CHECK (! p.redo() && p.undoDepth() == 4);
+        CHECK (p.undo() && is (a, t1, t3) && p.redoDepth() == 1);
+        // a new change to the marks after an undo: what could be redone is gone, as with any change
+        w0.editTake = b; w0.editIn = 0.1; w0.editOut = -1.0; p.markDirtyForUndo(); p.undoTick (false, true);
+        CHECK (p.redoDepth() == 0 && p.undoDepth() == 4);
+        CHECK (p.undo() && is (a, t1, t3));
+        // the tracks marked (Alt + drag) are part of it
+        const auto someTrack = w0.groups[0].files.empty() ? juce::Uuid() : w0.groups[0].files.front().trackId;
+        w0.editTracks = { someTrack }; p.markDirtyForUndo(); p.undoTick (false, true);
+        CHECK (p.undo() && w0.editTracks.empty() && is (a, t1, t3));
+        CHECK (p.redo() && w0.editTracks.size() == 1 && w0.editTracks[0] == someTrack);
+        w0.editTracks.clear(); p.markDirtyForUndo(); p.undoTick (false, true);
+
+        // marks changed together with something else of the window: ONE step, and both come back
+        p.undoReset();
+        const auto label0 = w0.groups[0].label; const int bar0 = w0.groups[0].barIn;
+        w0.groups[0].label = "Marked and renamed"; w0.editTake = a; w0.editIn = 0.05; w0.editOut = t2; p.changed(); p.undoTick (false, true);
+        CHECK (p.undoDepth() == 1 && p.undoStack.back().pieces.size() == 1 && p.undoStack.back().pieces[0].kind == Project::UndoKind::takeWindow);
+        CHECK (p.undo() && w0.groups[0].label == label0 && is (a, t1, t3));
+        CHECK (p.redo() && w0.groups[0].label == "Marked and renamed" && is (a, 0.05, t2));
+        CHECK (p.undo() && w0.groups[0].label == label0 && is (a, t1, t3));
+
+        // a step of something else keeps the marks that were there when it was made: marks moved AFTER it are undone first, then it
+        p.undoReset();
+        w0.groups[0].barIn = bar0 + 7; p.changed(); p.undoTick (false, true);       // (1) bars
+        w0.editOut = t2; p.markDirtyForUndo(); p.undoTick (false, true);            // (2) mark 2 moved
+        CHECK (p.undoDepth() == 2);
+        CHECK (p.undo() && is (a, t1, t3) && w0.groups[0].barIn == bar0 + 7);
+        CHECK (p.undo() && is (a, t1, t3) && w0.groups[0].barIn == bar0);
+        CHECK (p.redo() && p.redo() && is (a, t1, t2) && w0.groups[0].barIn == bar0 + 7);
+        CHECK (p.undo() && p.undo());
+
+        // 30 other steps stay in the history however many times the marks are moved after them
+        p.undoReset();
+        for (int i = 0; i < Project::kUndoLevels; ++i) { w0.groups[0].barIn = 300 + i; p.changed(); p.undoTick (false, true); }
+        CHECK (p.undoDepth() == Project::kUndoLevels);
+        for (int i = 0; i < 100; ++i) { w0.editIn = t1 * (1.0 + (i + 1) * 0.001); p.markDirtyForUndo(); p.undoTick (false, true); }
+        CHECK (p.undoDepth() == Project::kUndoLevels + 100);
+        for (int i = 0; i < 100; ++i) CHECK (p.undo());
+        CHECK (is (a, t1, t3) && w0.groups[0].barIn == 300 + Project::kUndoLevels - 1);
+        for (int i = 0; i < Project::kUndoLevels; ++i) CHECK (p.undo());
+        CHECK (w0.groups[0].barIn == bar0 && ! p.undo());
+        // one more other step than kUndoLevels: the oldest goes, and the steps of marks older than it with it
+        p.undoReset();
+        w0.editIn = t1 * 0.5; p.markDirtyForUndo(); p.undoTick (false, true);       // (a step of marks, the oldest of all)
+        for (int i = 0; i <= Project::kUndoLevels; ++i) { w0.groups[0].barIn = 400 + i; p.changed(); p.undoTick (false, true); }
+        CHECK (p.undoDepth() == Project::kUndoLevels);
+        // and the steps of marks alone are bounded too
+        p.undoReset();
+        for (int i = 0; i < Project::kUndoMarkLevels + 50; ++i) { w0.editIn = t1 * (0.5 + i * 0.0001); p.markDirtyForUndo(); p.undoTick (false, true); }
+        CHECK (p.undoDepth() == Project::kUndoLevels + Project::kUndoMarkLevels);
+        w0.groups[0].barIn = bar0; p.changed();
+
+        // marks whose take has gone since come back as no marks; marks past the end of a take that is shorter now are cut back
+        p.undoReset();
+        w0.editTake = b; w0.editIn = 0.1; w0.editOut = 0.2; p.markDirtyForUndo(); p.undoTick (false, true);
+        w0.editTake = a; w0.editIn = t1; w0.editOut = t3; p.markDirtyForUndo(); p.undoTick (false, true);
+        {
+            TakeWindowDef probe = w0;                                              // (a window without take b)
+            probe.groups.erase (std::remove_if (probe.groups.begin(), probe.groups.end(), [&] (const TakeGroup& x) { return x.id == b; }), probe.groups.end());
+            Project::TakeMarks gone; gone.take = b; gone.in = 0.1; gone.out = 0.2;
+            Project::putMarks (probe, gone);
+            CHECK (probe.editTake.isNull() && probe.editIn < 0.0 && probe.editOut < 0.0 && probe.editTracks.empty());
+            Project::TakeMarks late; late.take = a; late.in = lenA * 0.5; late.out = lenA + 5.0;
+            Project::putMarks (probe, late);
+            CHECK (probe.editTake == a && probe.editIn == lenA * 0.5 && probe.editOut == lenA);
+            late.in = lenA + 1.0; late.out = lenA + 2.0;
+            Project::putMarks (probe, late);
+            CHECK (probe.editTake == a && probe.editIn == lenA && probe.editOut < 0.0);
+        }
+        CHECK (p.undo() && is (b, 0.1, 0.2));
+        CHECK (p.undo());
+
+        // the marks are not in the window's undo hash (the "changed since kept" list and the old steps go by it), and a take still being
+        // recorded holds the step back as before
+        const auto h0 = Project::undoHash (w0);
+        w0.editTake = a; w0.editIn = t1; w0.editOut = t2;
+        CHECK (Project::undoHash (w0) == h0);
+        p.undoReset(); w0.editOut = t3; p.markDirtyForUndo(); p.undoTick (true, true);
+        CHECK (p.undoDepth() == 0);
+        p.undoTick (false, true);
+        CHECK (p.undoDepth() == 1 && p.undo() && is (a, t1, t2));
+        Project::putMarks (w0, {}); p.undoReset();
+    }
+
+    SECTION ("4.2.14 strips pinned at the left or the right of a mixer: set, moved, let go, saved and read, forgotten with their track");
+    {
+        Project q;
+        q.setInputCount (8); q.setOutputCount (4);
+        q.tracks.clear();
+        std::vector<juce::Uuid> T;
+        for (int i = 0; i < 4; ++i) T.push_back (q.addTrack ("t" + juce::String (i + 1), TrackFormat::Mono, i).id);
+        q.retireAllMixers();
+        const auto mainB = q.addBus ("Main", true).id;
+        const auto ibA = q.addBus ("Strings", false).id, ibB = q.addBus ("Winds", false).id;
+        auto& mq = q.addMixer ("Processing");
+        q.syncMixers();
+        mq.busFor (mainB)->isMain.set (true);
+        const auto t0 = T[0], t1 = T[1], t3 = T[3];
+        CHECK (mq.pinOf (t0) == 0 && mq.pinnedLeft.empty() && mq.pinnedRight.empty());
+        CHECK (mq.setPin (ibA, 1) && mq.setPin (ibB, 1) && mq.setPin (t3, 2) && mq.setPin (t0, 2) && mq.setPin (mainB, 2));       // any strip: a track, a bus, the main output
+        CHECK (mq.pinOf (ibA) == 1 && mq.pinOf (ibB) == 1 && mq.pinOf (t3) == 2 && mq.pinOf (t0) == 2 && mq.pinOf (mainB) == 2 && mq.pinOf (t1) == 0);
+        CHECK (! mq.setPin (ibA, 1) && ! mq.setPin (t1, 0) && ! mq.setPin (juce::Uuid::null(), 1) && ! mq.setPin (t1, 3));      // (nothing changes)
+        CHECK (mq.setPin (ibB, 2) && mq.pinOf (ibB) == 2 && mq.pinnedLeft.size() == 1 && mq.pinnedRight.size() == 4);             // from one side to the other: in one list only
+        mq.pinLeftWidth = 180; mq.pinRightWidth = 260;
+        // saved with the mixer and read back
+        {
+            Project back; CHECK (back.fromVar (q.toVar()));
+            CHECK (! back.mixers.empty());
+            auto& mb = *back.mixers.front();
+            CHECK (mb.pinOf (ibA) == 1 && mb.pinOf (ibB) == 2 && mb.pinOf (t3) == 2 && mb.pinOf (t0) == 2 && mb.pinOf (mainB) == 2 && mb.pinOf (t1) == 0);
+            CHECK (mb.pinLeftWidth == 180 && mb.pinRightWidth == 260 && mb.pinnedLeft.size() == 1 && mb.pinnedRight.size() == 4);
+        }
+        // let go: an area left empty forgets its width
+        CHECK (mq.setPin (ibA, 0) && mq.pinOf (ibA) == 0 && mq.pinnedLeft.empty() && mq.pinLeftWidth == 0 && mq.pinRightWidth == 260);
+        // a strip that goes is no longer pinned
+        q.forgetStrips ({ t3 });
+        CHECK (mq.pinOf (t3) == 0 && mq.pinnedRight.size() == 3);
+        {
+            Project back; CHECK (back.fromVar (q.toVar()));
+            auto& mb = *back.mixers.front();
+            CHECK (mb.pinnedLeft.empty() && mb.pinLeftWidth == 0 && mb.pinnedRight.size() == 3 && mb.pinRightWidth == 260 && mb.pinOf (ibB) == 2 && mb.pinOf (t0) == 2);
+        }
+        // one the project no longer has is not written
+        mq.pinnedRight.push_back (juce::Uuid());
+        {
+            Project back; CHECK (back.fromVar (q.toVar()));
+            CHECK (back.mixers.front()->pinnedRight.size() == 3);
+        }
+        mq.pinnedRight.pop_back();
+        // a mixer's window layout given to another mixer: the moved strips, the pinned ones, the widths - and nothing else
+        {
+            auto& other = q.addMixer ("Cue");
+            q.syncMixers();
+            CHECK (striporder::moveAfter (mq.stripPlaces, striporder::itemsOf (q, mq), ibA, t0));
+            mq.setPin (ibA, 1); mq.pinLeftWidth = 140;
+            other.hiddenStrips.push_back (t1);
+            other.setPin (t1, 2); other.pinRightWidth = 99;
+            other.setWindowLayout (mq.windowLayout());
+            CHECK (other.stripPlaces.size() == mq.stripPlaces.size() && other.pinnedLeft == mq.pinnedLeft && other.pinnedRight == mq.pinnedRight);
+            CHECK (other.pinLeftWidth == 140 && other.pinRightWidth == 260 && other.pinOf (t1) == 0 && other.pinOf (ibA) == 1);
+            CHECK (other.hiddenStrips.size() == 1 && mq.hiddenStrips.empty());                // (what is hidden stays each mixer's own: it changes what is heard)
+            juce::StringArray a, b;
+            for (auto& it : striporder::order (striporder::itemsOf (q, mq), mq.stripPlaces)) a.add (it.id.toString());
+            for (auto& it : striporder::order (striporder::itemsOf (q, other), other.stripPlaces)) b.add (it.id.toString());
+            CHECK (a == b);                                                                   // the strips in the same order
+            MixerState::WindowLayout none;
+            none.pinLeftWidth = 50;                                                           // (a width with nothing pinned there is not kept)
+            other.setWindowLayout (none);
+            CHECK (other.stripPlaces.empty() && other.pinnedLeft.empty() && other.pinnedRight.empty() && other.pinLeftWidth == 0 && other.pinRightWidth == 0);
+            mq.setPin (ibA, 0); mq.stripPlaces.clear();
+        }
+        // a mixer with nothing pinned writes nothing of it
+        mq.setPin (ibB, 0); mq.setPin (t0, 0); mq.setPin (mainB, 0);
+        CHECK (mq.pinnedRight.empty() && mq.pinRightWidth == 0);
+        const auto text = juce::JSON::toString (q.toVar());
+        CHECK (! text.contains ("pinnedLeft") && ! text.contains ("pinnedRight") && ! text.contains ("pinLeftWidth") && ! text.contains ("pinRightWidth"));
+    }
+
+    SECTION ("4.2.20 a join whose fades meet across a space between its pieces is a join (the edit window drew a gap there); takes sent to the edit: equal-power fades on both sides");
+    {
+        const juce::int64 S = 48000;
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        auto piece = [&] (juce::int64 in, juce::int64 len)
+        {
+            EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = in; r.srcOut = in + len; r.sourceLength = S * 600;
+            RegionFile f; f.trackId = juce::Uuid(); f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f);
+            return r;
+        };
+        // ---- as in the user's edit: B begins 4426 samples (92.2 ms) after A ends, but B's fade-in was drawn back to lie on A's fade-out
+        auto make = [&] (juce::int64 gap, juce::int64 inBegin, juce::int64 inEnd)           // (B's fade-in, in samples from A's END)
+        {
+            EditDef e; e.sampleRate = 48000.0;
+            auto a = piece (S * 30, S * 10), b = piece (S * 60, S * 10);
+            a.startSample = 0; a.inStart = 0.0; a.inEnd = 0.025; a.outStart = -0.015; a.outEnd = 0.015;
+            b.startSample = S * 10 + gap; b.inStart = (double) (inBegin - gap) / 48000.0; b.inEnd = (double) (inEnd - gap) / 48000.0; b.outStart = -0.025; b.outEnd = 0.0;
+            e.regions.push_back (a); e.regions.push_back (b);
+            return e;
+        };
+        {
+            auto e = make (4426, -720, 720);
+            const auto was = e;
+            CHECK (e.soundMeets (1) && e.joinGapSeconds (1) > 0.09 && e.regions[1].fadeInBegin() == S * 10 - 720 && e.regions[1].fadeInFinish() == S * 10 + 720);
+            CHECK (e.commitJoin (1) == -4426);                                          // B's edge comes back to the middle of the crossfade: A's end
+            const auto& a = e.regions[0]; const auto& b = e.regions[1];
+            CHECK (a.endSample() == S * 10 && b.startSample == S * 10 && e.joinGapSeconds (1) == 0.0 && a.srcOut == was.regions[0].srcOut);
+            CHECK (b.srcIn == was.regions[1].srcIn - 4426 && b.startSample - b.srcIn == was.regions[1].startSample - was.regions[1].srcIn && b.endSample() == was.regions[1].endSample());     // every sample of B plays when it did
+            CHECK (b.fadeInBegin() == S * 10 - 720 && b.fadeInFinish() == S * 10 + 720 && a.fadeOutBegin() == S * 10 - 720 && a.fadeOutFinish() == S * 10 + 720);      // and both fades are when they were
+            CHECK (near (b.inStart, -0.015) && near (b.inEnd, 0.015) && e.commitJoin (1) == 0);                    // (a join like any other now: nothing more to do)
+            auto s = e; s.settleGapFades();                                             // ... which a piece slid in the edit window no longer undoes
+            CHECK (near (s.regions[1].inStart, -0.015) && near (s.regions[0].outEnd, 0.015));
+            auto old = was; old.settleGapFades();                                       // (uncommitted, it would have: the fade-in taken off, 92 ms of real silence)
+            CHECK (near (old.regions[1].inStart, 0.0) && ! old.soundMeets (1));
+        }
+        {   // the fades only just meet (3 ms): still a handover - the pieces' edges go to the middle of what they share, nothing is heard of it
+            auto e = make (S / 10, 576, S / 10 + 720);
+            const auto was = e;
+            CHECK (e.soundMeets (1) && e.commitJoin (1) != 0);
+            const auto& a = e.regions[0]; const auto& b = e.regions[1];
+            CHECK (a.endSample() == b.startSample && a.endSample() == S * 10 + (720 + 576) / 2);
+            CHECK (a.fadeOutBegin() == was.regions[0].fadeOutBegin() && a.fadeOutFinish() == was.regions[0].fadeOutFinish() && b.fadeInBegin() == was.regions[1].fadeInBegin() && b.fadeInFinish() == was.regions[1].fadeInFinish());
+            CHECK (b.startSample - b.srcIn == was.regions[1].startSample - was.regions[1].srcIn && a.startSample == 0 && a.srcIn == was.regions[0].srcIn);
+        }
+        {   // real silence - the piece before has faded out before the piece after begins: not a handover, left as it is
+            auto e = make (S / 10, S / 10 - 720, S / 10 + 720);                          // (B's usual crossfade-shaped fade-in round its own start, 100 ms on)
+            CHECK (! e.soundMeets (1) && e.commitJoin (1) == 0 && e.regions[1].startSample == S * 10 + S / 10);
+            auto t = make (0, -720, 720);                                               // pieces that touch: as it always was
+            CHECK (t.soundMeets (1) && t.commitJoin (1) == 0);
+            CHECK (! t.soundMeets (0) && ! t.soundMeets (2) && ! EditDef().soundMeets (1));
+        }
+        {   // B has not the audio before its start for all of it: left alone (and still said to be covered, which it is)
+            auto e = make (4426, -720, 720);
+            e.regions[1].srcIn = 4000; e.regions[1].srcOut = 4000 + S * 10;
+            CHECK (e.commitJoin (1) == 0 && e.soundMeets (1) && e.regions[1].startSample == S * 10 + 4426);
+        }
+        {   // through the project: any change commits it, and so does opening the file
+            Project q; q.setInputCount (2); q.setOutputCount (2); q.tracks.clear(); q.buses.clear();
+            const juce::Uuid tA = q.addTrack ("A", TrackFormat::Mono, 0).id;
+            auto& tw = q.addTakeWindow ("W");
+            const auto eid = q.addEdit ("E", tw.id).id;
+            auto src = make (4426, -720, 720);
+            for (auto& r : src.regions) r.files[0].trackId = tA;
+            q.findEdit (eid)->regions = src.regions; q.findEdit (eid)->sampleRate = 48000.0;
+            Project back; CHECK (back.fromVar (q.toVar()));
+            CHECK (back.findEdit (eid) != nullptr && back.findEdit (eid)->regions.size() == 2 && back.findEdit (eid)->regions[1].startSample == S * 10 && back.findEdit (eid)->joinGapSeconds (1) == 0.0);
+            q.changed();
+            CHECK (q.findEdit (eid)->regions[1].startSample == S * 10);
+        }
+        // ---- takes sent to the edit: both sides of both new joins are equal-power fades, the other ends keep their curves
+        {
+            auto filled = [&]
+            {
+                EditDef e;
+                e.insertRegion (piece (S * 30, S * 10)); e.insertRegion (piece (S * 30, S * 10)); e.insertRegion (piece (S * 30, S * 10));      // 0 - 10, 10 - 20, 20 - 30 s
+                for (auto& r : e.regions) { r.curve = FadeCurve::Linear; r.setOutCurve (FadeCurve::SCurve); }                                  // (the pieces' own: linear in, S-curve out)
+                return e;
+            };
+            auto ep = [] (const EditRegion& r, bool in, bool out) { return (! in || r.curve == FadeCurve::EqualPower) && (! out || r.outCurveValue() == FadeCurve::EqualPower); };
+            auto own = [] (const EditRegion& r, bool in, bool out) { return (! in || r.curve == FadeCurve::Linear) && (! out || r.outCurveValue() == FadeCurve::SCurve); };
+            {   // To edit, at the end: the join between the last piece and the new one
+                auto e = filled(); e.insertRegion (piece (S * 30, S * 5));
+                CHECK (e.regions.size() == 4 && ep (e.regions[2], false, true) && ep (e.regions[3], true, false) && own (e.regions[2], true, false) && own (e.regions[1], true, true) && own (e.regions[0], true, true));
+            }
+            {   // To edit, with the INSERT flag before the second piece: the new piece has a join each side
+                auto e = filled(); e.insertIndex = 1; e.insertRegion (piece (S * 30, S * 5));
+                CHECK (e.regions.size() == 4 && ep (e.regions[0], false, true) && ep (e.regions[1], true, true) && ep (e.regions[2], true, false) && own (e.regions[0], true, false) && own (e.regions[2], false, true) && own (e.regions[3], true, true));
+            }
+            {   // inserted at the playhead, in the middle of the second piece (which is cut in two)
+                auto e = filled(); const int at = e.insertRegionAt (piece (S * 30, S * 5), S * 15);
+                CHECK (at == 2 && e.regions.size() == 5 && ep (e.regions[1], false, true) && ep (e.regions[2], true, true) && ep (e.regions[3], true, false) && own (e.regions[1], true, false) && own (e.regions[3], false, true)
+                       && own (e.regions[0], true, true) && own (e.regions[4], true, true));
+            }
+            {   // To head: placed at the playhead over what was there
+                auto e = filled(); const int at = e.overwriteRegionAt (piece (S * 30, S * 5), S * 12);
+                CHECK (at == 2 && e.regions.size() == 5 && ep (e.regions[1], false, true) && ep (e.regions[2], true, true) && ep (e.regions[3], true, false) && own (e.regions[1], true, false) && own (e.regions[3], false, true)
+                       && own (e.regions[0], true, true) && own (e.regions[4], true, true));
+            }
+            {   // the very first take, and one at the very start: no join where the edit begins or ends - those fades keep what they have
+                EditDef e; e.insertRegion (piece (S * 30, S * 5));
+                CHECK (e.regions.size() == 1 && e.regions[0].curve == FadeCurve::EqualPower);
+                auto f = filled(); f.insertIndex = 0; f.insertRegion (piece (S * 30, S * 5));
+                CHECK (f.regions.size() == 4 && ep (f.regions[0], false, true) && ep (f.regions[1], true, false) && own (f.regions[1], false, true));
+            }
+        }
+    }
+
+    SECTION ("4.2.19 changes that are no undo step of their own (the trim editor before Accept): one step when it is accepted; Ctrl+Z before that takes them off");
+    {
+        const juce::int64 S = 48000;
+        Project q; q.setInputCount (2); q.setOutputCount (2); q.tracks.clear(); q.buses.clear();
+        const juce::Uuid tA = q.addTrack ("A", TrackFormat::Mono, 0).id;
+        auto piece = [&] (juce::int64 len)
+        {
+            EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = S * 30; r.srcOut = S * 30 + len; r.sourceLength = S * 600;
+            RegionFile f; f.trackId = tA; f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f);
+            return r;
+        };
+        auto& tw = q.addTakeWindow ("W");
+        const auto eid = q.addEdit ("E", tw.id).id;
+        auto E = [&] () -> EditDef& { return *q.findEdit (eid); };
+        E().insertRegion (piece (S * 10)); E().insertRegion (piece (S * 10));
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        auto outFade = [&] { return -E().regions[0].outStart; };
+        const double was = outFade();
+        q.undoReset();
+        // three small changes, each told to the windows but none an undo step: half a second later (the ticker), and forced, there is still no step
+        for (double len : { 0.1, 0.2, 0.3 }) { E().regions[0].outStart = -len; q.changedNoStep(); q.undoTick (false, true); }
+        E().regions[0].outStart = -0.35; q.changedLive (false); q.undoTick (false, true);
+        CHECK (q.undoDepth() == 0 && near (outFade(), 0.35) && q.dirty);
+        // Accept: one step, with everything done since
+        q.changed(); q.undoTick (false, true);
+        CHECK (q.undoDepth() == 1);
+        CHECK (q.undo() && near (outFade(), was) && q.undoDepth() == 0 && q.redoDepth() == 1);
+        CHECK (q.redo() && near (outFade(), 0.35) && q.undoDepth() == 1 && q.redoDepth() == 0);
+        // Ctrl+Z while there are changes no step has yet: THEY are taken off (back to what was accepted) - not the step before them
+        E().regions[0].outStart = -0.5; q.changedNoStep();
+        E().regions[1].inEnd = 0.4;     q.changedNoStep();
+        CHECK (q.undoDepth() == 1 && q.undo() && near (outFade(), 0.35) && E().regions[1].inEnd < 0.4 && q.undoDepth() == 1 && q.redoDepth() == 1);
+        CHECK (q.redo() && near (outFade(), 0.5) && near (E().regions[1].inEnd, 0.4) && q.undoDepth() == 2);
+        CHECK (q.undo() && q.undo() && near (outFade(), was) && q.undoDepth() == 0 && ! q.undo());        // ... then the accepted step, then nothing left
+        // changes without a step, then something else that IS a step: they are part of that step
+        CHECK (q.redo() && q.redo() && near (outFade(), 0.5));
+        E().regions[0].outStart = -0.6; q.changedNoStep();
+        E().regions[1].inEnd = 0.7; q.changed(); q.undoTick (false, true);
+        CHECK (q.undoDepth() == 3 && q.undo() && near (outFade(), 0.5) && near (E().regions[1].inEnd, 0.4));
+        // nothing changed since the last step: Ctrl+Z makes no step of nothing, redo after a new change has nothing to redo
+        const int depth = q.undoDepth();
+        q.undoTick (false, true); CHECK (q.undoDepth() == depth && q.redoDepth() == 1);
+        E().regions[0].outStart = -0.8; q.changedNoStep();
+        CHECK (! q.redo() && near (outFade(), 0.8) && q.undoDepth() == depth + 1 && q.redoDepth() == 0);    // (the change is a step now: what could be redone is gone, as after any change)
+        // a window closed without Accept (markDirtyForUndo): what was changed in it is one step at the next tick
+        E().regions[0].outStart = -0.9; q.changedNoStep(); q.markDirtyForUndo(); q.undoTick (false, true);
+        CHECK (q.undoDepth() == depth + 2 && q.undo() && near (outFade(), 0.8));
+    }
+
+    SECTION ("4.2.19 an overdub trimmed by its start or its end: its audio stays where it is, nothing else moves");
+    {
+        const juce::int64 S = 48000;
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        auto piece = [&] (juce::int64 in, juce::int64 out)
+        {
+            EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = in; r.srcOut = out; r.sourceLength = S * 60;
+            RegionFile f; f.trackId = juce::Uuid(); f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f);
+            return r;
+        };
+        EditDef e;
+        e.insertRegion (piece (0, S * 20));                                   // the edit itself: 20 s
+        e.addOverdub (piece (S * 10, S * 14), S * 5);                          // an overdub: 4 s of its take, from 10 s in, laid at 5 s
+        const auto id = e.overdubs[0].id;
+        auto& o = e.overdubs[0];
+        const auto base = o;
+        const auto lies = [&] { return o.startSample - o.srcIn; };              // (where sample 0 of its take would lie: the same as long as its audio has not moved)
+        // its start: 1 s later (less of its beginning), then 3 s earlier (what the take has before it)
+        CHECK (e.trimOverdub (id, true, S) == S && o.srcIn == S * 11 && o.startSample == S * 6 && o.srcOut == S * 14 && o.endSample() == S * 9 && lies() == -S * 5);
+        CHECK (e.trimOverdub (id, true, -S * 3) == -S * 3 && o.srcIn == S * 8 && o.startSample == S * 3 && o.endSample() == S * 9 && lies() == -S * 5);
+        // its end: 2 s further out, then 5 s in
+        CHECK (e.trimOverdub (id, false, S * 2) == S * 2 && o.srcOut == S * 16 && o.srcIn == S * 8 && o.startSample == S * 3 && o.endSample() == S * 11);
+        CHECK (e.trimOverdub (id, false, -S * 5) == -S * 5 && o.srcOut == S * 11 && o.length() == S * 3 && lies() == -S * 5);
+        // nothing else in the edit moved
+        CHECK (e.regions.size() == 1 && e.regions[0].startSample == 0 && e.regions[0].srcIn == 0 && e.regions[0].srcOut == S * 20 && e.overdubs.size() == 1);
+        // never shorter than 10 ms, from either end
+        CHECK (e.trimOverdub (id, true, S * 100) == S * 3 - 480 && o.length() == 480 && o.endSample() == S * 6 && lies() == -S * 5);
+        CHECK (e.trimOverdub (id, false, -S) == 0 && e.trimOverdub (id, true, 1) == 0 && o.length() == 480);
+        // not before the start of its take, nor before 0:00 on the timeline
+        o = base; o.srcIn = S * 2; o.srcOut = S * 6; o.startSample = S * 5;
+        CHECK (e.trimOverdub (id, true, -S * 10) == -S * 2 && o.srcIn == 0 && o.startSample == S * 3);
+        o = base; o.startSample = S;
+        CHECK (e.trimOverdub (id, true, -S * 10) == -S && o.srcIn == S * 9 && o.startSample == 0);
+        // not before what its files hold: a short file (a repaired piece) that begins 9.5 s into the take; a floor that is given (it waits for corrected audio)
+        o = base; o.files[0].fileStart = S * 9 + S / 2;
+        CHECK (e.trimOverdub (id, true, -S * 3) == -S / 2 && o.srcIn == S * 9 + S / 2);
+        o = base;
+        CHECK (e.trimOverdub (id, true, -S * 3, S * 9) == -S && o.srcIn == S * 9 && e.trimOverdub (id, true, -1, S * 9) == 0);
+        // not past the take's length; not past a ceiling that is given (a short file's end); a ceiling it is already past shortens nothing
+        o = base;
+        CHECK (e.trimOverdub (id, false, S * 100) == S * 46 && o.srcOut == S * 60);
+        o = base;
+        CHECK (e.trimOverdub (id, false, S * 100, 0, S * 15) == S && o.srcOut == S * 15);
+        CHECK (e.trimOverdub (id, false, S, 0, S * 12) == 0 && o.srcOut == S * 15 && e.trimOverdub (id, false, -S, 0, S * 12) == -S && o.srcOut == S * 14);
+        o = base; o.sourceLength = 0;                                          // (a take whose length is not known, and no ceiling: as far as it is drawn)
+        CHECK (e.trimOverdub (id, false, S * 100) == S * 100 && o.srcOut == S * 114);
+        // its fades keep their lengths (5 ms each, as an overdub is given), but are never longer than the piece
+        o = base;
+        e.trimOverdub (id, true, S); e.trimOverdub (id, false, -S);
+        CHECK (near (o.inStart, 0.0) && near (o.inEnd, 0.005) && near (o.outStart, -0.005) && near (o.outEnd, 0.0));
+        o = base; o.inEnd = 2.5; o.outStart = -3.0;                             // (long fades, dragged from its header's corners)
+        CHECK (e.trimOverdub (id, false, -S * 2) == -S * 2 && near (o.inEnd, 2.0) && near (o.outStart, -2.0) && near (o.inStart, 0.0) && near (o.outEnd, 0.0));
+        CHECK (e.trimOverdub (id, true, S) == S && near (o.inEnd, 1.0) && near (o.outStart, -1.0));
+        // its volume changes stay on their audio: one 2 s into it (to -6 dB)
+        o = base; o.setGainChange (S * 2, 0.0, { -6.0f });
+        CHECK (near (o.levelDbAt (0, S) , 0.0) && std::abs (o.levelDbAt (0, S * 3) + 6.0f) < 1.0e-4f);
+        CHECK (e.trimOverdub (id, true, S) == S && near (o.levelDbAt (0, S / 2), 0.0) && std::abs (o.levelDbAt (0, S + 10) + 6.0f) < 1.0e-4f && near (o.levelDbAt (0, S - 10), 0.0));      // the change is 1 s in now
+        CHECK (e.trimOverdub (id, true, S * 2) == S * 2 && std::abs (o.levelDbAt (0, 0) + 6.0f) < 1.0e-4f);                 // (the start is past it: the piece begins at the level it had there)
+        o = base; o.setGainChange (S * 2, 0.0, { -6.0f });
+        CHECK (e.trimOverdub (id, true, -S) == -S && near (o.levelDbAt (0, S * 2 + S / 2), 0.0) && std::abs (o.levelDbAt (0, S * 3 + 10) + 6.0f) < 1.0e-4f);      // 3 s in now
+        CHECK (e.trimOverdub (id, false, -S * 4) == -S * 4 && o.gains.size() == 1);                                           // (the end: its changes are counted from the start - untouched)
+        // only an overdub: not a piece of the edit, not an id that is not there; and no move at all asked for
+        o = base;
+        CHECK (e.trimOverdub (juce::Uuid(), true, S) == 0 && e.trimOverdub (e.regions[0].id, true, S) == 0 && e.regions[0].srcIn == 0 && e.trimOverdub (id, true, 0) == 0);
+        CHECK (o.srcIn == base.srcIn && o.srcOut == base.srcOut && o.startSample == base.startSample);
+    }
+
+    SECTION ("4.2.18 the cores kept for the audio only while they are needed; the ReTouch picture on every core, and after a fix only the columns that changed - the same to the last bit");
+    {
+        // ---- when the engine needs its cores
+        {
+            const int always = CoreReservationSettings::kAlways, armed = CoreReservationSettings::kArmed, recm = CoreReservationSettings::kRecMode;
+            CHECK (coresNeededNow (always, false, false, false) && coresNeededNow (always, true, true, true));           // as it always was
+            CHECK (! coresNeededNow (armed, false, false, false) && coresNeededNow (armed, true, false, false));         // a track is armed: live input runs through the engine
+            CHECK (! coresNeededNow (armed, false, true, false));                                                        // (Rec mode alone, nothing armed: nothing can be recorded)
+            CHECK (! coresNeededNow (recm, false, false, false) && ! coresNeededNow (recm, true, false, false) && coresNeededNow (recm, false, true, false));
+            CHECK (coresNeededNow (armed, false, false, true) && coresNeededNow (recm, false, false, true));             // a take records: never given away under it, whatever was disarmed or switched off
+            // 4.2.20: Pre holds them too, with either choice - and why they are needed is known, for the line that tells a fix tool
+            CHECK (coresNeededNow (armed, false, false, false, true) && coresNeededNow (recm, false, false, false, true) && ! coresNeededNow (armed, false, false, false, false));
+            CHECK (coresNeededWhy (armed, false, false, false, true) == CoresWhy::pre && coresNeededWhy (armed, true, false, false, true) == CoresWhy::armed
+                   && coresNeededWhy (recm, true, true, false, true) == CoresWhy::recMode && coresNeededWhy (recm, true, false, false, false) == CoresWhy::none
+                   && coresNeededWhy (armed, true, true, true, true) == CoresWhy::recording && coresNeededWhy (always, false, false, false, false) == CoresWhy::always);
+            CHECK (coresInForce (always, false) && coresInForce (always, true) && ! coresInForce (armed, false) && coresInForce (armed, true) && ! coresInForce (recm, false) && coresInForce (recm, true));
+            CoreReservationSettings a, b; CHECK (a.when == always && a == b);                                             // (settings made in code keep them all the time, as before)
+            b.when = armed; CHECK (! (a == b));
+            // here (no Windows) nothing is ever in force: saying what is needed changes nothing, and is remembered
+            auto& cr = CoreReservation::get();
+            const bool was = cr.needed();
+            CHECK (! cr.setNeeded (! was) && cr.needed() == ! was && ! cr.setNeeded (! was));
+            CHECK (! cr.active() && ! cr.standingBy() && cr.reservedLogicalProcessors() == 0 && cr.plannedLogicalProcessors() == 0);
+            cr.setNeeded (was);
+            CHECK (workers::coresLine().startsWith ("on ") && workers::coresLine().contains (" of this PC's ") && ! workers::coresLine().contains ("kept"));
+        }
+        // ---- the picture: the code as it was until 4.2.17 (one thread, every column of every track), to compare with
+        auto oldSpectrogram = [] (const std::vector<std::vector<float>>& tracks, double sr, int maxFrames, int bassMode)
+        {
+            MergedSpectrogram s; s.sampleRate = sr;
+            const int N = 2048;
+            s.fftSize = N; s.bins = N / 2 + 1;
+            const size_t L = tracks.empty() ? 0 : tracks[0].size();
+            if (L < (size_t) N) { s.frames = 0; return s; }
+            const double hop = juce::jmax (512.0, std::ceil ((double) L / (double) maxFrames));
+            s.hopSamples = hop;
+            s.frames = (int) ((double) (L - (size_t) N) / hop) + 1;
+            s.db.assign ((size_t) s.frames * (size_t) s.bins, -120.0f);
+            const dsp::FastFFT fft (N); const auto win = dsp::hann (N);
+            std::vector<std::complex<double>> buf ((size_t) N);
+            // the bass layer: the sound is thinned out (D times fewer samples, with a low-pass first) and a window of the same N points then spans D times longer
+            const int D = bassMode == 2 ? 16 : 8;
+            const bool bass = bassMode != 1;
+            std::vector<double> taps;
+            if (bass)
+            {
+                const int nt = D * 8 + 1; const double fc = 0.45 / (double) D;
+                for (int k = 0; k < nt; ++k)
+                {
+                    const double x = (double) (k - nt / 2);
+                    const double sinc = x == 0.0 ? 2.0 * fc : std::sin (2.0 * dsp::kPi * fc * x) / (dsp::kPi * x);
+                    taps.push_back (sinc * (0.54 - 0.46 * std::cos (2.0 * dsp::kPi * (double) k / (double) (nt - 1))));
+                }
+                s.lowBinHz = (sr / (double) D) / (double) N;
+                s.crossLo = bassMode == 2 ? 150.0 : 250.0; s.crossHi = bassMode == 2 ? 800.0 : 1500.0;
+                s.lowBins = juce::jmin (N / 2, (int) std::ceil (s.crossHi * 1.15 / s.lowBinHz) + 2);
+                s.lowGainDb = 10.0 * std::log10 ((double) D) * 0.5;               // noise reads lower in a longer window: half the difference is made up, so there is no visible step
+                s.lowDb.assign ((size_t) s.frames * (size_t) s.lowBins, -120.0f);
+            }
+            std::vector<double> dec ((size_t) N);
+            const long span = (long) N * D;
+            for (auto& t : tracks)
+                for (int f = 0; f < s.frames; ++f)
+                {
+                    const size_t o = (size_t) std::llround ((double) f * hop);
+                    if (o + (size_t) N > t.size()) break;
+                    for (int i = 0; i < N; ++i) buf[(size_t) i] = (double) t[o + (size_t) i] * win[(size_t) i];
+                    fft.forward (buf);
+                    for (int b = 0; b < s.bins; ++b)
+                    {
+                        const float d = (float) (20.0 * std::log10 (std::abs (buf[(size_t) b]) * 4.0 / (double) N + 1.0e-9));   // ~ dBFS of a sine
+                        auto& dst = s.db[(size_t) f * (size_t) s.bins + (size_t) b];
+                        if (d > dst) dst = d;
+                    }
+                    if (! bass) continue;
+                    // the long window is centred on the same moment as the short one
+                    const long centre = (long) o + N / 2, start = centre - span / 2, nt = (long) taps.size(), L2 = (long) t.size();
+                    for (int k = 0; k < N; ++k)
+                    {
+                        const long c = start + (long) k * D; double a = 0.0;
+                        for (long j = 0; j < nt; ++j) { const long q = c + j - nt / 2; if (q >= 0 && q < L2) a += taps[(size_t) j] * (double) t[(size_t) q]; }
+                        dec[(size_t) k] = a;
+                    }
+                    for (int i = 0; i < N; ++i) buf[(size_t) i] = dec[(size_t) i] * win[(size_t) i];
+                    fft.forward (buf);
+                    for (int b = 0; b < s.lowBins; ++b)
+                    {
+                        const float d = (float) (20.0 * std::log10 (std::abs (buf[(size_t) b]) * 4.0 / (double) N + 1.0e-9));
+                        auto& dst = s.lowDb[(size_t) f * (size_t) s.lowBins + (size_t) b];
+                        if (d > dst) dst = d;
+                    }
+                }
+            return s;
+        };
+        auto same = [] (const MergedSpectrogram& a, const MergedSpectrogram& b)
+        {
+            return a.frames == b.frames && a.bins == b.bins && a.lowBins == b.lowBins && a.sampleRate == b.sampleRate && a.hopSamples == b.hopSamples && a.fftSize == b.fftSize
+                && a.lowBinHz == b.lowBinHz && a.crossLo == b.crossLo && a.crossHi == b.crossHi && a.lowGainDb == b.lowGainDb && a.db.size() == b.db.size() && a.lowDb.size() == b.lowDb.size()
+                && std::memcmp (a.db.data(), b.db.data(), a.db.size() * sizeof (float)) == 0
+                && (a.lowDb.empty() || std::memcmp (a.lowDb.data(), b.lowDb.data(), a.lowDb.size() * sizeof (float)) == 0);
+        };
+        const double sr = 48000.0; const size_t L = (size_t) (6.0 * sr);
+        std::vector<std::vector<float>> tracks (5);
+        unsigned seed = 4218;
+        for (size_t t = 0; t < tracks.size(); ++t)
+        {
+            tracks[t].resize (L);
+            for (size_t i = 0; i < L; ++i)
+            {
+                seed = seed * 1664525u + 1013904223u;
+                tracks[t][i] = 0.2f * (float) std::sin (0.013 * (double) i * (1.0 + 0.17 * (double) t)) + 0.05f * (float) std::sin (0.0007 * (double) i * (double) (t + 1))
+                             + 0.01f * ((float) (seed >> 8) / 8388608.0f - 1.0f);
+            }
+        }
+        for (int mode = 0; mode < 3; ++mode)
+        {
+            const auto ref = oldSpectrogram (tracks, sr, 400, mode);
+            CHECK (ref.frames > 100 && (mode == 1) == ref.lowDb.empty());
+            for (int threads : { 1, 2, 7 }) CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, nullptr, 0, -1, threads)));
+            CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode)));                                      // (as the window asks for it: the machine's own count)
+            // a change on some of the tracks, somewhere in the middle; at the very start; at the very end; one sample; all of it
+            struct Change { juce::int64 from, to; };
+            for (auto ch : { Change { (juce::int64) (2.0 * sr), (juce::int64) (2.3 * sr) }, Change { 0, 700 }, Change { (juce::int64) L - 900, (juce::int64) L },
+                             Change { (juce::int64) (4.1 * sr), (juce::int64) (4.1 * sr) + 1 }, Change { 0, (juce::int64) L } })
+            {
+                auto fixed = tracks;
+                for (size_t t : { (size_t) 1, (size_t) 3 }) for (juce::int64 i = ch.from; i < ch.to; ++i) fixed[t][(size_t) i] = 0.3f * (float) std::sin (0.21 * (double) i) + (ch.to - ch.from == 1 ? 0.9f : 0.0f);
+                const auto whole = oldSpectrogram (fixed, sr, 400, mode);
+                CHECK (! same (whole, ref));                                                                              // (the change shows in the picture)
+                for (int threads : { 1, 3 }) CHECK (same (whole, SpectralRepair::spectrogram (fixed, sr, 400, mode, &ref, ch.from, ch.to, threads)));
+                // a wider range than what really changed costs time, never the picture
+                CHECK (same (whole, SpectralRepair::spectrogram (fixed, sr, 400, mode, &ref, ch.from - 5000, ch.to + 123456789, 2)));
+            }
+            // nothing changed: the picture it was given
+            CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, &ref, 0, -1, 2)) && same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, &ref, 5000, 5000, 2)));
+            // a picture laid out differently (another low-end detail, another length) is not used: the whole picture is made
+            const auto other = oldSpectrogram (tracks, sr, 400, (mode + 1) % 3);
+            CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, &other, 5000, 5001, 2)));
+            auto shorter = tracks; for (auto& t : shorter) t.resize (L - 4800);
+            const auto shortPic = oldSpectrogram (shorter, sr, 400, mode);
+            CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, &shortPic, 5000, 5001, 2)));
+        }
+        // too short for a picture, as before; one track
+        { std::vector<std::vector<float>> tiny (2, std::vector<float> (1000, 0.1f)); CHECK (SpectralRepair::spectrogram (tiny, sr).frames == 0); }
+        { std::vector<std::vector<float>> one (1, tracks[0]); CHECK (same (oldSpectrogram (one, sr, 1600, 0), SpectralRepair::spectrogram (one, sr, 1600, 0, nullptr, 0, -1, 4))); }
+        // ---- 4.2.21: the channels in the picture - a picture of some of the tracks is exactly the picture of those tracks alone
+        for (int mode = 0; mode < 3; ++mode)
+        {
+            const std::vector<char> use { 0, 1, 0, 1, 1 };
+            std::vector<std::vector<float>> alone { tracks[1], tracks[3], tracks[4] };
+            const auto ref = oldSpectrogram (alone, sr, 400, mode), all = oldSpectrogram (tracks, sr, 400, mode);
+            CHECK (! same (ref, all));                                                                                    // (the tracks left out do show in the whole picture)
+            for (int threads : { 1, 3 }) CHECK (same (ref, SpectralRepair::spectrogram (tracks, sr, 400, mode, nullptr, 0, -1, threads, &use)));
+            // every one ticked, no list, or a list that is not one entry per track: every track
+            const std::vector<char> every (5, (char) 1), wrong { 1, 0 };
+            CHECK (same (all, SpectralRepair::spectrogram (tracks, sr, 400, mode, nullptr, 0, -1, 2, &every)) && same (all, SpectralRepair::spectrogram (tracks, sr, 400, mode, nullptr, 0, -1, 2, &wrong)));
+            // only one: that track's own picture
+            { const std::vector<char> one { 0, 0, 1, 0, 0 }; std::vector<std::vector<float>> t2 { tracks[2] };
+              CHECK (same (oldSpectrogram (t2, sr, 400, mode), SpectralRepair::spectrogram (tracks, sr, 400, mode, nullptr, 0, -1, 2, &one))); }
+            // a fix goes to EVERY track: after it, the picture made from the one before (of the same channels) is the picture of the fixed channels alone
+            auto fixed = tracks;
+            const juce::int64 from = (juce::int64) (2.0 * sr), to = (juce::int64) (2.4 * sr);
+            for (auto& t : fixed) for (juce::int64 i = from; i < to; ++i) t[(size_t) i] *= 0.1f;
+            std::vector<std::vector<float>> fixedAlone { fixed[1], fixed[3], fixed[4] };
+            const auto whole = oldSpectrogram (fixedAlone, sr, 400, mode);
+            CHECK (! same (whole, ref));
+            CHECK (same (whole, SpectralRepair::spectrogram (fixed, sr, 400, mode, &ref, from, to, 2, &use)));
+            // ... and a change on tracks that are not in the picture leaves it as it was
+            auto others = tracks;
+            for (size_t t : { (size_t) 0, (size_t) 2 }) for (juce::int64 i = from; i < to; ++i) others[t][(size_t) i] = 0.5f;
+            CHECK (same (ref, SpectralRepair::spectrogram (others, sr, 400, mode, &ref, from, to, 2, &use)) && same (ref, SpectralRepair::spectrogram (others, sr, 400, mode, nullptr, 0, -1, 2, &use)));
+        }
+    }
+
+    SECTION ("4.2.21 the channels in the picture: which are in, the words for it, and how the choice is remembered with the project");
+    {
+        const juce::Uuid a, b, c, d, e;
+        const std::vector<juce::Uuid> ids { a, b, c, d };
+        using V = std::vector<char>;
+        CHECK (pictureChannels (4, ids, {}) == V ({ 1, 1, 1, 1 }) && pictureChannels (4, ids, { b, d }) == V ({ 1, 0, 1, 0 }));
+        CHECK (pictureChannels (4, ids, { e }) == V ({ 1, 1, 1, 1 }));                                 // (a track that is not here)
+        CHECK (pictureChannels (4, ids, { a, b, c, d }) == V ({ 1, 1, 1, 1 }));                        // never none of them
+        CHECK (pictureChannels (5, ids, { a }) == V ({ 0, 1, 1, 1, 1 }) && pictureChannels (2, ids, { a, d }) == V ({ 0, 1 }));     // (more or fewer rows than ids)
+        CHECK (pictureChannels (3, {}, { a }) == V ({ 1, 1, 1 }) && pictureChannels (0, ids, { a }).empty());
+        CHECK (pictureChannelCount ({ 1, 0, 1, 0 }) == 2 && pictureChannelCount ({}) == 0);
+        const juce::StringArray names { "Flute", "Violin 1", "", "Cello", "Bass", "Harp" };
+        CHECK (pictureChannelsText ({ 1, 1, 1 }, names) == "all 3 channels" && pictureChannelsText ({ 1 }, names) == "all 1 channel");
+        CHECK (pictureChannelsText ({ 0, 1, 0, 1 }, names) == "2 of the 4 channels (Violin 1, Cello)");
+        CHECK (pictureChannelsText ({ 1, 0, 1 }, names) == "2 of the 3 channels (Flute, Track 3)");    // (a track with no name)
+        CHECK (pictureChannelsText ({ 1, 1, 1, 1, 1, 1, 0 }, names) == "6 of the 7 channels (Flute, Violin 1, Track 3, Cello and 2 more)");
+        // remembered: the keys of what is left out, in one line; a window changes only what is remembered of its own channels
+        CHECK (picchan::keys (juce::String()).isEmpty() && picchan::keys ("  x   y x ").size() == 2 && picchan::ids ("nonsense").empty());
+        const auto line = picchan::merged ({}, picchan::keys (ids), picchan::keys (std::vector<juce::Uuid> { b, d }));
+        CHECK (picchan::ids (line) == std::vector<juce::Uuid> ({ b, d }));
+        CHECK (pictureChannels (4, ids, picchan::ids (line)) == V ({ 1, 0, 1, 0 }));
+        // a window on a and b only, with nothing left out: b is in again - d, which it was not opened on, stays out
+        const auto line2 = picchan::merged (line, picchan::keys (std::vector<juce::Uuid> { a, b }), {});
+        CHECK (picchan::ids (line2) == std::vector<juce::Uuid> ({ d }));
+        // ... the same window leaving a out; then one on c, d, e leaving out e (d is in again); a key that is not the window's own is not taken
+        const auto line3 = picchan::merged (line2, picchan::keys (std::vector<juce::Uuid> { a, b }), picchan::keys (std::vector<juce::Uuid> { a, e }));
+        CHECK (picchan::ids (line3) == std::vector<juce::Uuid> ({ d, a }));
+        const auto line4 = picchan::merged (line3, picchan::keys (std::vector<juce::Uuid> { c, d, e }), picchan::keys (std::vector<juce::Uuid> { e }));
+        CHECK (picchan::ids (line4) == std::vector<juce::Uuid> ({ a, e }));
+        CHECK (picchan::merged (line4, picchan::keys (std::vector<juce::Uuid> { a, e }), {}).isEmpty());             // every one in again: nothing to remember
+        // the ReHarmoniSer's keys - a track's id, a colon, the channel - go through the same line
+        const juce::StringArray chans { a.toString() + ":0", a.toString() + ":1", b.toString() + ":0" };
+        const auto hid = picchan::merged ({}, chans, { a.toString() + ":1" });
+        CHECK (picchan::keys (hid).size() == 1 && picchan::keys (hid).contains (a.toString() + ":1") && picchan::merged (hid, chans, {}).isEmpty());
+        // ... and through the project file
+        {
+            Project q; q.setInputCount (2); q.setOutputCount (2);
+            q.windowBounds["picturechannels:off"] = line;
+            Project back; CHECK (back.fromVar (q.toVar()));
+            CHECK (back.windowBounds.count ("picturechannels:off") == 1 && picchan::ids (back.windowBounds["picturechannels:off"]) == std::vector<juce::Uuid> ({ b, d }));
+        }
+    }
+
+    SECTION ("4.2.17 long fades: the fade at the end / the start of the edit across the joins; a volume change's glides outside the marked part");
+    {
+        const juce::int64 S = 48000;
+        Project q; q.setInputCount (2); q.setOutputCount (2); q.tracks.clear(); q.buses.clear();
+        const juce::Uuid tA = q.addTrack ("A", TrackFormat::Mono, 0).id, tB = q.addTrack ("B", TrackFormat::Mono, 1).id;
+        auto piece = [&] (juce::int64 len)
+        {
+            EditRegion r; r.id = juce::Uuid(); r.takeId = juce::Uuid(); r.takeName = "t"; r.sampleRate = 48000.0; r.srcIn = S * 30; r.srcOut = S * 30 + len; r.sourceLength = S * 600;
+            for (auto* t : { &tA, &tB }) { RegionFile f; f.trackId = *t; f.file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("t.wav"); r.files.push_back (f); }
+            return r;
+        };
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-6; };
+        auto& tw = q.addTakeWindow ("W");
+        const auto eid = q.addEdit ("E", tw.id).id;
+        auto E = [&] () -> EditDef& { return *q.findEdit (eid); };
+        E().insertRegion (piece (S * 10)); E().insertRegion (piece (S * 4)); E().insertRegion (piece (S * 2));      // 0 - 10 s, 10 - 14 s, 14 - 16 s
+        // what track A plays at t, as the player works it out: every piece heard there (a crossfade has two), each through its own fades,
+        // its own level and what the edit lays over it, added
+        auto heard = [&] (const EditDef& e, juce::int64 t)
+        {
+            float sum = 0.0f;
+            for (auto& sg : segmentsForEdit (q, e))
+            {
+                if (q.tracks[(size_t) sg.trackIndex].id != tA || t < sg.begin || t >= sg.end) continue;
+                float g = sg.gainAt (t);
+                if (sg.fadeInLen > 0)  g *= t < sg.fadeInStart ? 0.0f : t >= sg.fadeInStart + sg.fadeInLen ? 1.0f : fadeGain (sg.inCurve, (float) (t - sg.fadeInStart) / (float) sg.fadeInLen, true);
+                if (sg.fadeOutLen > 0) g *= t < sg.fadeOutStart ? 1.0f : t >= sg.fadeOutStart + sg.fadeOutLen ? 0.0f : fadeGain (sg.outCurve, (float) (t - sg.fadeOutStart) / (float) sg.fadeOutLen, false);
+                sum += g;
+            }
+            return sum;
+        };
+        // the same edit without its long fades: what they lie on top of
+        auto plain = [] (EditDef e) { e.areas.erase (std::remove_if (e.areas.begin(), e.areas.end(), [] (const VolumeArea& a) { return a.fade != 0; }), e.areas.end()); return e; };
+        // every sample asked about plays what the edit without the long fade plays there, times 'env'
+        auto lies = [&] (const EditDef& e, std::function<float (juce::int64)> env)
+        {
+            const auto base = plain (e); bool ok = true;
+            for (juce::int64 t = 0; t < e.lengthSamples() + S / 10; t += 997)
+                ok = ok && std::abs (heard (e, t) - heard (base, t) * env (t)) < 1.0e-5f;
+            for (auto& r : e.regions) for (juce::int64 d : { (juce::int64) -700, (juce::int64) -1, (juce::int64) 0, (juce::int64) 1, (juce::int64) 700 })      // (and through every join's crossfade)
+                { const auto t = juce::jmax ((juce::int64) 0, r.startSample + d); ok = ok && std::abs (heard (e, t) - heard (base, t) * env (t)) < 1.0e-5f; }
+            return ok;
+        };
+
+        // ---- the fade-out at the end: inside the last piece it is that piece's own fade, as it always was
+        {
+            CHECK (near (E().setEdgeFadeLength (true, 1.0), 1.0) && E().areas.empty() && near (E().regions[2].outStart, -1.0) && near (E().regions[2].outEnd, 0.0));
+            CHECK (near (E().edgeFadeLength (true), 1.0) && E().edgeLongFade (true) == -1);
+            CHECK (near (E().setEdgeFadeLength (true, 2.0 - 0.015), 2.0 - 0.015) && E().areas.empty());      // (as much as there is beside the piece's fade-in)
+        }
+        // ---- longer than the piece: a long fade of the edit, over the joins under it, on top of the pieces and their crossfades
+        {
+            CHECK (near (E().setEdgeFadeLength (true, 5.0), 5.0));
+            CHECK (E().areas.size() == 1 && E().areas[0].fade == VolumeArea::kFadeOut && E().areas[0].from == S * 11 && E().areas[0].to == S * 16 && ! E().areas[0].isEmpty());
+            CHECK (near (E().regions[2].outStart, -kDefaultEdgeFade) && near (E().regions[2].outEnd, 0.0));      // (the piece keeps the short fade every end has)
+            CHECK (E().edgeLongFade (true) == 0 && near (E().edgeFadeLength (true), 5.0) && E().edgeLongFade (false) == -1);
+            auto env = [&] (FadeCurve c, juce::int64 from, juce::int64 to) { return [=] (juce::int64 t) { return t < from ? 1.0f : t >= to ? 0.0f : EditRegion::fadeGainFor (c, (float) (t - from) / (float) (to - from), false); }; };
+            CHECK (lies (E(), env (FadeCurve::EqualPower, S * 11, S * 16)));
+            CHECK (heard (E(), S * 10 + S / 2) == 1.0f && std::abs (heard (E(), S * 13 + S / 2) - std::sqrt (0.5f)) < 1.0e-4f);     // full level before it; half way down its equal-power curve, a piece before the last
+            CHECK (heard (E(), S * 15) > 0.0f && heard (E(), S * 15) < heard (E(), S * 13) && heard (E(), S * 16 - 1) < 0.01f);
+            // its curve is the curve of the last piece's fade-out: choosing another there changes the whole fade
+            E().regions[2].setOutCurve (FadeCurve::Linear);
+            CHECK (lies (E(), env (FadeCurve::Linear, S * 11, S * 16)) && std::abs (heard (E(), S * 13 + S / 2) - 0.5f) < 1.0e-4f);
+            E().regions[2].setOutCurve (FadeCurve::EqualPower);
+            // only on the pieces: the area lists know nothing of it (no level line, no volume change to click on)
+            AreaGain g; CHECK (! E().areas[0].gainFor (tA, 48000.0, g) && E().areaGainAt (tA, S * 15) == 1.0f && E().areaGainsFor (tA, 0, S * 16).empty());
+            CHECK (E().gainsOver (tA, S * 10, S * 14, E().regions[1]).size() == 1 && E().gainsOver (tA, 0, S * 10, E().regions[0]).empty());      // (the first piece ends before it begins)
+            // no further than the start of the edit; and dragged back inside the piece it is the piece's own fade again
+            CHECK (near (E().setEdgeFadeLength (true, 100.0), 16.0) && E().areas.size() == 1 && E().areas[0].from == 0 && E().areas[0].to == S * 16);
+            CHECK (near (E().setEdgeFadeLength (true, 0.5), 0.5) && E().areas.empty() && near (E().regions[2].outStart, -0.5));
+            // the trim editor's length box does the same
+            CHECK (near (E().setFadeLength (3, true, 6.0), 6.0) && E().areas.size() == 1 && E().areas[0].from == S * 10 && near (E().edgeFadeLength (true), 6.0));
+            CHECK (near (E().setFadeLength (3, true, 0.2), 0.2) && E().areas.empty() && near (E().regions[2].outStart, -0.2));
+        }
+        // ---- it stays where its music is
+        {
+            E().setEdgeFadeLength (true, 5.0);
+            const auto id = E().areas[0].id;
+            // saved and read back; part of undo
+            Project back; CHECK (back.fromVar (q.toVar()));
+            auto* be = back.findEdit (eid);
+            CHECK (be != nullptr && be->areas.size() == 1 && be->areas[0].id == id && be->areas[0].fade == VolumeArea::kFadeOut && be->areas[0].from == S * 11 && be->areas[0].to == S * 16);
+            const auto h0 = Project::undoHash (E()); auto none = plain (E()); CHECK (Project::undoHash (none) != h0);
+            // a take added after it plays as it is: the fade stays over the music it was made on
+            {
+                auto e = E();
+                e.insertRegion (piece (S * 3));                                           // 16 - 19 s
+                CHECK (e.regions.size() == 4 && e.areas.size() == 1 && e.areas[0].from == S * 11 && e.areas[0].to == S * 16);
+                juce::int64 f = 0, t = 0; int k = -1; CHECK (e.longFadeSpan (e.areas[0], f, t, &k) && k == 2 && f == S * 11 && t == S * 16);
+                CHECK (e.edgeLongFade (true) == -1 && e.gainsOver (tA, S * 16 - 720, S * 19, e.regions[3]).empty());
+                CHECK (heard (e, S * 17) == 1.0f && heard (e, S * 16 + 2000) == 1.0f && heard (e, S * 13 + S / 2) < 0.8f);
+                bool ok = true;                                                           // (through the new join: the new take's own fade-in and nothing else - the faded music is silent)
+                for (juce::int64 t2 = S * 16; t2 < S * 16 + 1000; t2 += 37)                // (from the join on: before it the last of the faded music is still there, next to nothing)
+                    ok = ok && std::abs (heard (e, t2) - (t2 >= S * 16 + 720 ? 1.0f : EditRegion::fadeGainFor (FadeCurve::EqualPower, (float) (t2 - (S * 16 - 720)) / 1440.0f, true))) < 1.0e-5f;
+                for (auto& sg : segmentsForEdit (q, e)) if (sg.begin >= S * 16 - 1000 && q.tracks[(size_t) sg.trackIndex].id == tA) ok = ok && sg.areaGains.empty();
+                CHECK (ok);
+                e.regions.pop_back(); e.hardenEnds(); e.clampAll();                       // taken away again: it is the fade at the end once more
+                CHECK (e.edgeLongFade (true) == 0 && near (e.edgeFadeLength (true), 5.0));
+            }
+            // the end of the last piece trimmed: the fade ends where the piece ends now, as long as it was
+            {
+                auto e = E();
+                e.regions[2].srcOut -= S / 2;                                             // the edit ends at 15.5 s
+                juce::int64 f = 0, t = 0; CHECK (e.longFadeSpan (e.areas[0], f, t) && t == S * 15 + S / 2 && f == S * 10 + S / 2);
+                CHECK (heard (e, S * 10 + S / 4) == 1.0f && heard (e, S * 15 + S / 2 - 1) < 0.01f && std::abs (heard (e, S * 13) - std::sqrt (0.5f)) < 1.0e-4f);
+                e.clampAll();
+                CHECK (e.areas.size() == 1 && e.areas[0].to == S * 15 + S / 2 && e.areas[0].from == S * 10 + S / 2);
+                e.regions[2].srcOut += S;                                                 // ... and made longer: 16.5 s
+                CHECK (e.longFadeSpan (e.areas[0], f, t) && t == S * 16 + S / 2 && f == S * 11 + S / 2);
+            }
+            // music put in before it: it moves along with its music; the last piece taken away: it is the fade of what is now the end
+            {
+                auto e = E();
+                e.insertIndex = 0; e.insertRegion (piece (S * 3));
+                CHECK (e.areas.size() == 1 && e.areas[0].from == S * 14 && e.areas[0].to == S * 19 && e.edgeLongFade (true) == 0);
+                auto d = E();
+                d.regions.pop_back(); d.hardenEnds(); d.clampAll();
+                CHECK (d.areas.size() == 1 && d.areas[0].to == S * 14 && d.areas[0].from == S * 9 && d.edgeLongFade (true) == 0);
+                d.regions.clear(); d.clampAll(); CHECK (d.areas.empty());                 // (nothing left to fade)
+            }
+            // a part under it replaced by a longer version: the fade still covers the same music, and ends at the end
+            {
+                auto e = E();
+                e.replaceRangeRippled (piece (S * 3), S * 12, S * 13);                    // 1 s of the middle piece becomes 3 s: the edit ends at 18 s
+                CHECK (e.lengthSamples() == S * 18 && e.areas.size() == 1 && e.areas[0].from == S * 11 && e.areas[0].to == S * 18 && e.edgeLongFade (true) == 0);
+            }
+            E().setEdgeFadeLength (true, 0.025);
+            CHECK (E().areas.empty());
+        }
+        // ---- the fade-in at the start of the edit, the same the other way round
+        {
+            CHECK (near (E().setEdgeFadeLength (false, 3.0), 3.0) && E().areas.empty() && near (E().regions[0].inEnd, 3.0));
+            CHECK (near (E().setEdgeFadeLength (false, 12.0), 12.0) && E().areas.size() == 1 && E().areas[0].fade == VolumeArea::kFadeIn && E().areas[0].from == 0 && E().areas[0].to == S * 12);
+            CHECK (near (E().regions[0].inStart, 0.0) && near (E().regions[0].inEnd, kDefaultEdgeFade) && E().edgeLongFade (false) == 0 && near (E().edgeFadeLength (false), 12.0));
+            CHECK (lies (E(), [&] (juce::int64 t) { return t >= S * 12 ? 1.0f : EditRegion::fadeGainFor (FadeCurve::EqualPower, (float) t / (float) (S * 12), true); }));
+            CHECK (heard (E(), S * 13) == 1.0f && std::abs (heard (E(), S * 6) - std::sqrt (0.5f)) < 1.0e-4f && heard (E(), S * 11) < 1.0f && heard (E(), S * 11) > heard (E(), S * 6));
+            // both at once: they cross in the middle, and each does its part
+            E().setEdgeFadeLength (true, 8.0);
+            CHECK (E().areas.size() == 2 && E().edgeLongFade (true) >= 0 && E().edgeLongFade (false) >= 0);
+            CHECK (std::abs (heard (E(), S * 10 + 5000) - EditRegion::fadeGainFor (FadeCurve::EqualPower, (float) (S * 10 + 5000) / (float) (S * 12), true)
+                                                         * EditRegion::fadeGainFor (FadeCurve::EqualPower, (float) (S * 2 + 5000) / (float) (S * 8), false)) < 1.0e-4f);
+            CHECK (near (E().setFadeLength (0, false, 0.1), 0.1) && E().areas.size() == 1 && E().edgeLongFade (false) == -1 && near (E().regions[0].inEnd, 0.1));
+            E().setEdgeFadeLength (true, 0.025); CHECK (E().areas.empty());
+        }
+        // ---- a volume change: what is marked is the part at the full level, the glides lie outside it
+        {
+            VolumeArea a; a.setDb (tA, 4.0f);
+            a.setAround (S * 10, S * 15, 1.0, 1.0, 48000.0);                              // 5 s marked, 1 s each side: 7 s of changed audio
+            CHECK (a.from == S * 9 && a.to == S * 16 && near (a.fadeIn, 1.0) && near (a.fadeOut, 1.0));
+            AreaGain g; CHECK (a.gainFor (tA, 48000.0, g));
+            const float top = dbToLinear (4.0f), half = 1.0f + (top - 1.0f) * 0.5f;
+            CHECK (g.at (S * 9 - 1) == 1.0f && g.at (S * 9) == 1.0f && std::abs (g.at (S * 9 + S / 2) - half) < 1.0e-4f);
+            CHECK (g.at (S * 10) == top && g.at (S * 12) == top && g.at (S * 15 - 1) == top && std::abs (g.at (S * 15) - top) < 1.0e-6f);      // the whole of what was marked
+            CHECK (std::abs (g.at (S * 15 + S / 2) - half) < 1.0e-4f && g.at (S * 16) == 1.0f);
+            juce::int64 fa = 0, fb = 0; a.flatPart (48000.0, fa, fb); CHECK (fa == S * 10 && fb == S * 15);
+            // at the two ends of the edit a glide is as long as there is room for
+            a.setAround (S / 2, S * 3, 1.0, 0.0, 48000.0);                               CHECK (a.from == 0 && a.to == S * 3 && near (a.fadeIn, 0.5) && near (a.fadeOut, 0.0));
+            a.setAround (S * 10, S * 15, 1.0, 2.0, 48000.0, S * 16);                     CHECK (a.from == S * 9 && a.to == S * 16 && near (a.fadeOut, 1.0));
+            a.setAround (S * 10, S * 15, 1.0, 2.0, 48000.0, S * 14);                     CHECK (a.to == S * 15 && near (a.fadeOut, 0.0));      // (never shorter than what was marked)
+            a.setAround (S * 10, S * 15, 0.0, 0.0, 48000.0);                             CHECK (a.from == S * 10 && a.to == S * 15);
+            // an area from before (its glides inside its ends) is what it was, and reads as its full-level part
+            VolumeArea o; o.setDb (tA, -3.0f); o.from = S * 10; o.to = S * 20; o.fadeIn = 1.0; o.fadeOut = 2.0;
+            o.flatPart (48000.0, fa, fb); CHECK (fa == S * 11 && fb == S * 18);
+            VolumeArea n = o; n.setAround (fa, fb, 1.0, 2.0, 48000.0);                   CHECK (n.from == o.from && n.to == o.to && near (n.fadeIn, 1.0) && near (n.fadeOut, 2.0));
+            o.fadeIn = 30.0; o.fadeOut = 10.0;                                           // (two glides that had to share it: nothing at the full level)
+            o.flatPart (48000.0, fa, fb); CHECK (fa == fb && std::abs (fa - (S * 10 + S * 15 / 2)) <= 1);
+        }
+    }
+
+    SECTION ("4.2.14 a fade given a length (the trim editor's boxes): centred at a join, its outer end kept at the edit's ends, kept inside the take's audio");
+    {
+        const double rate = 48000.0;
+        auto near = [] (double a, double b) { return std::abs (a - b) < 1.0e-9; };
+        // three pieces of 4 s; each take has 2 s of audio before the piece and 3 s after it
+        auto mk = [&] (juce::int64 start)
+        {
+            EditRegion r; r.sampleRate = rate; r.srcIn = 2 * 48000; r.srcOut = 6 * 48000; r.sourceLength = 9 * 48000; r.startSample = start; return r;
+        };
+        EditDef e; e.sampleRate = rate;
+        e.regions = { mk (0), mk (4 * 48000), mk (8 * 48000) };
+        e.setDefaultJoinFades (1); e.setDefaultJoinFades (2);
+        auto& A = e.regions[0]; auto& B = e.regions[1]; auto& C = e.regions[2];
+
+        // a join: the fade keeps its centre and has the length asked for - the out-fade and the in-fade each on their own
+        {
+            const double c = 0.5 * (A.outStart + A.outEnd), inS = B.inStart, inE = B.inEnd;
+            CHECK (near (e.setFadeLength (1, true, 0.250), 0.250));
+            CHECK (near (A.outEnd - A.outStart, 0.250) && near (0.5 * (A.outStart + A.outEnd), c));
+            CHECK (near (B.inStart, inS) && near (B.inEnd, inE));                             // (the other fade of the join is as it was)
+            const double ci = 0.5 * (B.inStart + B.inEnd);
+            CHECK (near (e.setFadeLength (1, false, 0.080), 0.080) && near (B.inEnd - B.inStart, 0.080) && near (0.5 * (B.inStart + B.inEnd), ci));
+            CHECK (near (e.setFadeLength (1, true, 0.0), 0.0) && near (A.outStart, A.outEnd) && near (A.outStart, c));      // nothing: a cut, where its middle was
+            CHECK (near (e.setFadeLength (1, true, -3.0), 0.0));                              // (less than nothing is nothing)
+            CHECK (near (e.setFadeLength (1, true, 0.030), 0.030) && near (0.5 * (A.outStart + A.outEnd), c));
+        }
+        // the start of the edit: the fade-in keeps its start; the end: the fade-out keeps its end
+        {
+            A.inStart = 0.0; A.inEnd = 0.010; C.outStart = -0.010; C.outEnd = 0.0;
+            CHECK (near (e.setFadeLength (0, false, 0.500), 0.500) && near (A.inStart, 0.0) && near (A.inEnd, 0.500));
+            CHECK (near (e.setFadeLength (3, true, 1.250), 1.250) && near (C.outEnd, 0.0) && near (C.outStart, -1.250));
+            A.inStart = -0.2; A.inEnd = 0.1;                                                  // (a fade-in that was moved earlier keeps where it starts)
+            CHECK (near (e.setFadeLength (0, false, 0.040), 0.040) && near (A.inStart, -0.2) && near (A.inEnd, -0.16));
+        }
+        // more than the take has that side: the fade is moved along just enough, and is still as long as asked
+        {
+            B.inStart = -0.015; B.inEnd = 0.015; B.outStart = -0.015; B.outEnd = 0.015;       // join 2: B's out-fade, centred on the join; 3 s of audio after it
+            CHECK (near (e.setFadeLength (2, true, 6.5), 6.5));                               // centred it would end 3.25 s after the join: it ends at 3 s
+            CHECK (near (B.outEnd, 3.0) && near (B.outStart, -3.5));
+            C.inStart = -0.015; C.inEnd = 0.015; C.outStart = -0.010; C.outEnd = 0.0;         // join 2: C's fade-in; 2 s of audio before it
+            CHECK (near (e.setFadeLength (2, false, 5.0), 5.0) && near (C.inStart, -2.0) && near (C.inEnd, 3.0));
+        }
+        // more than there is room for at all: as long as there is room for, and the answer says so
+        {
+            B.inStart = -0.015; B.inEnd = 0.015; B.outStart = -0.015; B.outEnd = 0.015;
+            const double got = e.setFadeLength (2, true, 60.0);                               // from the end of B's fade-in (0.015 s into 4 s) to 3 s after the piece
+            CHECK (near (got, (4.0 - 0.015) + 3.0) && near (B.outStart, 0.015 - 4.0) && near (B.outEnd, 3.0));
+            B.outStart = -0.015; B.outEnd = 0.015;
+            const double gotIn = e.setFadeLength (1, false, 60.0);                            // from 2 s before the piece to where its fade-out starts
+            CHECK (near (gotIn, 2.0 + (4.0 - 0.015)) && near (B.inStart, -2.0) && near (B.inEnd, 4.0 - 0.015));
+            CHECK (near (B.outStart, -0.015) && near (B.outEnd, 0.015));                      // (the fade-out was not pushed along)
+        }
+        // a take of unknown length (sourceLength 0) has no limit after the piece; what is not a fade of the edit is refused
+        {
+            C.sourceLength = 0; C.outStart = -0.010; C.outEnd = 0.0; C.inStart = 0.0; C.inEnd = 0.010;
+            CHECK (near (e.setFadeLength (3, true, 2.0), 2.0) && near (C.outEnd, 0.0));
+            CHECK (e.setFadeLength (0, true, 0.1) == -1.0 && e.setFadeLength (3, false, 0.1) == -1.0 && e.setFadeLength (-1, false, 0.1) == -1.0 && e.setFadeLength (4, true, 0.1) == -1.0);
+            CHECK (e.setFadeLength (1, true, std::numeric_limits<double>::quiet_NaN()) == -1.0);
+            EditDef none; CHECK (none.setFadeLength (0, false, 0.1) == -1.0);
+        }
+    }
+
+    SECTION ("4.2.13 the pitch pipe's piano: it mellows and settles, what is held is exact and never fades; the click starts as Click, its hi-hat up to +20 dB");
+    {
+        const double sr = 48000.0;
+        auto play = [&] (PitchPipeVoices& v, std::vector<float>& all, double seconds)
+        {
+            std::vector<float> blk (512);
+            for (int b = 0; b < (int) (sr * seconds / 512.0); ++b) { if (! v.render (blk.data(), 512)) std::fill (blk.begin(), blk.end(), 0.0f); all.insert (all.end(), blk.begin(), blk.end()); }
+        };
+        auto rms = [&] (const std::vector<float>& x, double t0, double t1) { double q = 0.0; const int a = (int) (t0 * sr), b = (int) (t1 * sr); for (int i = a; i < b; ++i) q += (double) x[(size_t) i] * x[(size_t) i]; return std::sqrt (q / juce::jmax (1, b - a)); };
+        // the spectrum of N samples from 'from' (Hann): the share of the energy that is NOT within 30 bins of a whole multiple of 'hz' (nearer than that the
+        // window itself spreads a partial), and the share above 'aboveHz'
+        auto spectrum = [&] (const std::vector<float>& x, double from, int N, double hz, double aboveHz, double& offShare, double& topShare)
+        {
+            std::vector<double> w ((size_t) N, 0.0);
+            const int f0 = (int) (from * sr);
+            for (int i = 0; i < N; ++i) w[(size_t) i] = x[(size_t) (f0 + i)] * (0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / N));
+            std::vector<std::complex<double>> X ((size_t) N / 2 + 1);
+            denoise::detail::realForward (w.data(), N, X.data());
+            double all = 0.0, off = 0.0, top = 0.0;
+            for (int k = 1; k < N / 2; ++k)
+            {
+                const double e = std::norm (X[(size_t) k]), f = k * sr / N, h = f / hz;
+                all += e;
+                if (std::abs (h - std::round (h)) * hz * N / sr > 30.0 || h < 0.5) off += e;
+                if (f > aboveHz) top += e;
+            }
+            offShare = off / juce::jmax (1.0e-30, all); topShare = top / juce::jmax (1.0e-30, all);
+        };
+
+        // ---- one note, A4, held for a minute at full level
+        {
+            PitchPipeVoices v; v.prepare (sr); v.setLevelDb (0.0f); v.setKeyboard (true);
+            std::vector<float> a;
+            v.setSlot (0, 440.0, true);
+            play (v, a, 60.0);
+            float peak = 0.0f; bool finite = true;
+            for (float x : a) { peak = juce::jmax (peak, std::abs (x)); finite = finite && std::isfinite (x); }
+            CHECK (finite && peak > 0.6f && peak <= 1.0f);                                    // the strike is the loudest of it, and whole
+            CHECK (std::abs (a[0]) < 0.01f);                                                  // it starts from nothing: no click
+            const double strike = rms (a, 0.01, 0.11), held = rms (a, 12.0, 13.0);
+            CHECK (held > 0.25 * strike && held < 0.5 * strike);                              // it dies away to what is held ...
+            CHECK (rms (a, 0.3, 0.5) < strike && rms (a, 1.0, 1.2) < rms (a, 0.3, 0.5));      // ... quickly at first
+            CHECK (std::abs (rms (a, 22.0, 23.0) / held - 1.0) < 0.005 && std::abs (rms (a, 58.0, 59.0) / held - 1.0) < 0.005);      // and that never fades: a minute on it is as loud
+            // it mellows: the strike has far more above the 3rd partial than what is held
+            double off = 0.0, topStrike = 0.0, topHeld = 0.0, offStrike = 0.0, offHeld = 0.0;
+            spectrum (a, 0.02, 8192, 440.0, 3.5 * 440.0, off, topStrike);
+            spectrum (a, 12.0, 8192, 440.0, 3.5 * 440.0, off, topHeld);
+            std::printf ("  (the piano, A4: held at %.2f of the strike; above the 3rd partial %.4f of the strike's energy, %.6f of what is held)\n", held / strike, topStrike, topHeld);
+            CHECK (topStrike > 5.0 * topHeld && topHeld < 0.002);
+            // what is held is EXACT: nothing between the whole multiples of the pitch (the strike has its sharp top partials, 10 cents up)
+            spectrum (a, 0.05, 1 << 17, 440.0, 1.0e9, offStrike, off);
+            spectrum (a, 12.0, 1 << 17, 440.0, 1.0e9, offHeld, off);
+            std::printf ("  (between the partials: %.2e of the strike's energy, %.2e of what is held)\n", offStrike, offHeld);
+            CHECK (offHeld < 1.0e-8 && offStrike > 100.0 * offHeld);
+            // ... and on the pitch
+            {
+                const int N = 1 << 20;
+                std::vector<double> x ((size_t) N, 0.0);
+                const int from = (int) (12.0 * sr), len = (int) (8.0 * sr);
+                for (int i = 0; i < len; ++i) x[(size_t) i] = a[(size_t) (from + i)] * (0.5 - 0.5 * std::cos (2.0 * juce::MathConstants<double>::pi * i / len));
+                std::vector<std::complex<double>> X ((size_t) N / 2 + 1);
+                denoise::detail::realForward (x.data(), N, X.data());
+                int best = 0; double bm = 0.0;
+                for (int kk = (int) (400.0 * N / sr); kk < (int) (480.0 * N / sr); ++kk) if (std::abs (X[(size_t) kk]) > bm) { bm = std::abs (X[(size_t) kk]); best = kk; }
+                const double ym = std::abs (X[(size_t) best - 1]), yp = std::abs (X[(size_t) best + 1]);
+                CHECK (std::abs ((best + 0.5 * (ym - yp) / (ym - 2.0 * bm + yp)) * sr / N - 440.0) < 0.005);
+            }
+            // let go, and struck again while it dies away: it sounds again
+            v.setSlot (0, 440.0, false);
+            std::vector<float> b; play (v, b, 0.1);
+            v.setSlot (0, 440.0, true); play (v, b, 0.5);
+            std::printf ("  (let go: %.3f of what was held after 0.08 s; struck again: %.2f of the first strike)\n", rms (b, 0.075, 0.095) / held, rms (b, 0.11, 0.21) / strike);
+            CHECK (rms (b, 0.075, 0.095) < 0.2 * held && rms (b, 0.11, 0.21) > 0.85 * strike && rms (b, 0.11, 0.21) < 1.1 * strike);
+        }
+        // ---- a pure fifth (3 : 2) held: after the strike it stands still - no beat (a piano's lasting shimmer would make it beat like a tempered one)
+        {
+            PitchPipeVoices v; v.prepare (sr); v.setLevelDb (-6.0f); v.setKeyboard (true);
+            std::vector<float> a;
+            v.setSlot (0, 220.0, true); v.setSlot (1, 330.0, true);
+            play (v, a, 20.0);
+            double lo = 1.0e9, hi = 0.0;
+            for (double t = 12.0; t < 19.5; t += 0.5) { const double r = rms (a, t, t + 0.5); lo = juce::jmin (lo, r); hi = juce::jmax (hi, r); }
+            CHECK (lo > 0.01 && hi / lo < 1.003);
+        }
+        // ---- high notes die away sooner than low ones; the other two strings are balanced round the note
+        {
+            auto settleTime = [&] (double hz)
+            {
+                PitchPipeVoices v; v.prepare (sr); v.setLevelDb (0.0f); v.setKeyboard (true);
+                std::vector<float> a; v.setSlot (0, hz, true); play (v, a, 20.0);
+                const double held = rms (a, 18.0, 19.0);
+                for (double t = 0.1; t < 17.0; t += 0.1) if (rms (a, t, t + 0.1) < 1.2 * held) return t;
+                return 99.0;
+            };
+            const double low = settleTime (110.0), high = settleTime (1760.0);
+            CHECK (high < low && high > 0.2 && low < 12.0);
+            CHECK (PitchPipeVoices::keyboardTimeScale (110.0) > 1.0 && PitchPipeVoices::keyboardTimeScale (1760.0) < 1.0 && std::abs (PitchPipeVoices::keyboardTimeScale (261.626) - 1.0) < 1.0e-9);
+            CHECK (std::abs (PitchPipeVoices::kKbString1 * 1.0 - PitchPipeVoices::kKbString2 * 1.25) < 1.0e-12);
+            CHECK (std::abs (PitchPipeVoices::keyboardStringOffset (440.0) * 440.0 - 0.32) < 1.0e-9 && PitchPipeVoices::keyboardStringOffset (55.0) <= 0.000925);
+            CHECK (PitchPipeVoices::keyboardPartial (1, 440.0) > PitchPipeVoices::keyboardPartial (2, 440.0) && PitchPipeVoices::keyboardPartial (2, 440.0) > PitchPipeVoices::keyboardPartial (9, 440.0));
+        }
+        // ---- the reed is what it was: the keyboard's new parts are not in it
+        {
+            PitchPipeVoices v; v.prepare (sr); v.setLevelDb (-14.0f);
+            std::vector<float> a; v.setSlot (0, 440.0, true); play (v, a, 6.0);
+            CHECK (std::abs (rms (a, 5.0, 5.5) / rms (a, 2.0, 2.5) - 1.0) < 0.02);            // (steady from its swell on: a pipe, not a struck string)
+        }
+
+        // ---- the click: a new project's sound is Click (it was Soft); the tempo map's own click is as it was
+        CHECK (ClickDef().sound == ClickTrack::Click && Project().click.sound == ClickTrack::Click && ClickDef().tickDb == -20.0f);
+        CHECK (TempoClickDef().sound == ClickTrack::Soft);
+        // the hi-hat's level against the beat goes up to +20 dB - and its own level never over full scale
+        CHECK (ClickTrack::kTickMaxDb == 20.0f);
+        CHECK (ClickTrack::tickGainFor (10.0f, 0.01f) == 10.0f && std::abs (ClickTrack::tickGainFor (10.0f, 0.5f) - 2.0f) < 1.0e-6f && ClickTrack::tickGainFor (0.1f, 1.0f) == 0.1f && ClickTrack::tickGainFor (3.0f, 0.0f) == 3.0f);
+        {
+            auto tickPeak = [&] (float levelDb, float tickDb)
+            {
+                ClickTrack ck; ck.prepare (sr);
+                ck.setSound (ClickTrack::Click); ck.setTempo (120.0); ck.setBeatsPerBar (4); ck.setBeatUnit (4); ck.setAccent (false); ck.setLevelDb (levelDb);
+                ck.setQuaverTicks (true); ck.setTickDb (tickDb); ck.setRunning (true);
+                std::vector<float> blk (256), all;
+                for (int b = 0; b < (int) (sr * 0.45 / 256.0); ++b) { if (! ck.render (blk.data(), 256)) std::fill (blk.begin(), blk.end(), 0.0f); all.insert (all.end(), blk.begin(), blk.end()); }
+                float pk = 0.0f;                                                              // the quaver between the first two beats: at 0.25 s
+                for (int i = (int) (0.245 * sr); i < (int) (0.4 * sr) && i < (int) all.size(); ++i) pk = juce::jmax (pk, std::abs (all[(size_t) i]));
+                return pk;
+            };
+            const float quiet = tickPeak (-30.0f, -20.0f), level = tickPeak (-30.0f, 0.0f), loud = tickPeak (-30.0f, 20.0f);
+            CHECK (quiet > 0.0f && std::abs (juce::Decibels::gainToDecibels (level / quiet) - 20.0f) < 0.1f && std::abs (juce::Decibels::gainToDecibels (loud / quiet) - 40.0f) < 0.1f);
+            CHECK (std::abs (juce::Decibels::gainToDecibels (loud) - (-10.0f)) < 0.2f);       // (-30 dB + 20 dB, the tick's own peak 1)
+            CHECK (std::abs (tickPeak (-30.0f, 45.0f) - loud) < 1.0e-6f);                     // no more than +20
+            CHECK (std::abs (tickPeak (0.0f, 20.0f) - 1.0f) < 0.01f && std::abs (tickPeak (-12.0f, 20.0f) - 1.0f) < 0.01f);      // never over full scale
+        }
+        // saved and read: above the beat too
+        {
+            Project q; q.click.tickDb = 12.5f; q.click.quaverTicks = true;
+            Project back; CHECK (back.fromVar (q.toVar()) && std::abs (back.click.tickDb - 12.5f) < 1.0e-4f && back.click.sound == ClickTrack::Click);
+            q.click.tickDb = 55.0f; q.click.sound = ClickTrack::Soft;
+            Project back2; CHECK (back2.fromVar (q.toVar()) && back2.click.tickDb == 20.0f && back2.click.sound == ClickTrack::Soft);
+            TempoClickDef t; t.tickDb = 8.0f;
+            CHECK (std::abs (TempoClickDef::fromVar (t.toVar()).tickDb - 8.0f) < 1.0e-4f);
+        }
+    }
+
+    SECTION ("4.2.11 bar marks: what they show; saved and read; they move with the music in an edit; they come along from a take; part of undo");
+    {
+        CHECK (ordinal (1) == "1st" && ordinal (2) == "2nd" && ordinal (3) == "3rd" && ordinal (4) == "4th" && ordinal (10) == "10th" && ordinal (11) == "11th"
+               && ordinal (12) == "12th" && ordinal (13) == "13th" && ordinal (21) == "21st" && ordinal (22) == "22nd" && ordinal (23) == "23rd" && ordinal (101) == "101st" && ordinal (111) == "111th");
+        CHECK (barMarkText (40, 0) == "40" && barMarkText (40, 2) == "40 - 2nd time" && barMarkText (65, 4) == "65 - 4th time" && barMarkText (7, 10) == "7 - 10th time");
+        std::vector<BarMark> list;
+        const auto a = addBarMark (list, 10.0, 40), b = addBarMark (list, 2.0, 12), c = addBarMark (list, 5.0, 40, 2);
+        CHECK (list.size() == 3 && list[0].id == b && list[1].id == c && list[2].id == a);              // kept in order of time
+        CHECK (findBarMark (list, c) != nullptr && findBarMark (list, c)->repeat == 2 && barMarkText (*findBarMark (list, c)) == "40 - 2nd time");
+        std::vector<BarMark> back;
+        barMarksFromVar (juce::JSON::parse (juce::JSON::toString (barMarksToVar (list))), back);
+        CHECK (back == list);                                                                           // written and read: ids, times, bars, repeats
+        CHECK (! juce::JSON::toString (barMarksToVar (list)).contains ("\"repeat\": 0"));               // (no repeat: no key)
+        barMarksFromVar (juce::var(), back); CHECK (back.empty());
+        CHECK (removeBarMark (list, c) && list.size() == 2 && ! removeBarMark (list, c));
+        { std::vector<BarMark> lim; addBarMark (lim, -3.0, 1234567, 500); CHECK (lim[0].seconds == 0.0 && lim[0].bar == kBarMarkMaxBar && lim[0].repeat == kBarMarkMaxRepeat); }
+
+        // an edit: the marks stay over their music when a piece is put in or taken out
+        const juce::int64 S = 48000;
+        EditDef e; e.sampleRate = 48000.0;
+        auto piece = [&] (juce::int64 in, juce::int64 out) { EditRegion r; r.sampleRate = 48000.0; r.srcIn = in; r.srcOut = out; r.sourceLength = 100 * S; return r; };
+        e.insertRegion (piece (0, 4 * S)); e.insertRegion (piece (10 * S, 14 * S));                     // 0 - 4 s and 4 - 8 s
+        CHECK (e.regions.size() == 2 && e.lengthSamples() == 8 * S);
+        addBarMark (e.barMarks, 1.0, 1); addBarMark (e.barMarks, 6.0, 20);
+        e.insertRegionAt (piece (20 * S, 22 * S), 2 * S);                                               // 2 s of music put in at 2 s
+        CHECK (e.barMarks.size() == 2 && e.barMarks[0].seconds == 1.0 && e.barMarks[1].seconds == 8.0);
+        int put = -1; for (int i = 0; i < (int) e.regions.size(); ++i) if (e.regions[(size_t) i].srcIn == 20 * S) put = i;
+        CHECK (put >= 0);
+        if (put >= 0) e.removeRegion (put);                                                             // and taken out again
+        CHECK (e.barMarks[0].seconds == 1.0 && std::abs (e.barMarks[1].seconds - 6.0) < 1.0e-9);
+        {   // pieces slid (the windows carry what lies over them): a bar mark rides with its music
+            EditDef s2; s2.sampleRate = 48000.0;
+            s2.insertRegion (piece (0, 4 * S)); s2.insertRegion (piece (10 * S, 14 * S));
+            addBarMark (s2.barMarks, 5.0, 77);                                                          // 1 s into the second piece
+            const editversions::Riders riders (s2);
+            s2.regions[1].startSample += 3 * S;                                                         // the second piece 3 s later
+            riders.carry (s2);
+            CHECK (std::abs (s2.barMarks[0].seconds - 8.0) < 1.0e-6);
+        }
+
+        // a part of a take put on the edit's timeline: the take's marks inside it come along
+        std::vector<BarMark> takeMarks, editMarks;
+        addBarMark (takeMarks, 3.0, 5); addBarMark (takeMarks, 7.0, 9); addBarMark (takeMarks, 12.0, 14, 2);
+        CHECK (bringBarMarks (editMarks, takeMarks, 5.0, 10.0, 100.0) == 1);
+        CHECK (editMarks.size() == 1 && editMarks[0].bar == 9 && editMarks[0].seconds == 102.0 && editMarks[0].repeat == 0 && editMarks[0].id != takeMarks[1].id);
+        CHECK (bringBarMarks (editMarks, takeMarks, 5.0, 10.0, 100.0) == 1 && editMarks.size() == 1);   // brought again: not twice
+        editMarks.clear();
+        addBarMark (editMarks, 101.0, 9); addBarMark (editMarks, 50.0, 9); addBarMark (editMarks, 103.0, 3); addBarMark (editMarks, 104.0, 9, 2);
+        CHECK (bringBarMarks (editMarks, takeMarks, 5.0, 10.0, 100.0) == 1);
+        // the bar 9 that lay in the part's stretch is replaced; the bar 9 elsewhere, the other bar and the other repeat stay
+        CHECK (editMarks.size() == 4 && editMarks[0].seconds == 50.0 && editMarks[1].seconds == 102.0 && editMarks[1].bar == 9 && editMarks[2].seconds == 103.0 && editMarks[3].seconds == 104.0 && editMarks[3].repeat == 2);
+        editMarks.clear();
+        CHECK (bringBarMarks (editMarks, takeMarks, 3.0, 12.0, 0.0) == 3 && editMarks[0].seconds == 0.0 && editMarks[2].seconds == 9.0 && editMarks[2].repeat == 2);     // marks at the very ends too
+        CHECK (bringBarMarks (editMarks, takeMarks, 20.0, 30.0, 0.0) == 0);
+
+        // in the project: saved and read, on a take and on an edit; and part of undo in both
+        auto& w0 = *p.takeWindows.front();
+        auto* ed = p.editForWindow (w0.id);
+        CHECK (ed != nullptr && w0.groups.size() >= 2);
+        const auto g0 = w0.groups[0].id;
+        const auto hTake = Project::undoHash (w0); const auto hEdit = Project::undoHash (*ed);
+        p.undoReset();
+        addBarMark (w0.findGroup (g0)->barMarks, 0.25, 40); p.changed(); p.undoTick (false, true);
+        CHECK (p.undoDepth() == 1 && Project::undoHash (w0) != hTake && p.undoStack.back().pieces.size() == 1 && p.undoStack.back().pieces[0].kind == Project::UndoKind::takeWindow);
+        w0.findGroup (g0)->barMarks[0].repeat = 3; p.changed(); p.undoTick (false, true);
+        addBarMark (ed->barMarks, 1.5, 12); addBarMark (ed->barMarks, 0.5, 11, 2); p.changed(); p.undoTick (false, true);
+        CHECK (p.undoDepth() == 3 && Project::undoHash (*ed) != hEdit && p.undoStack.back().pieces[0].kind == Project::UndoKind::edit);
+        {
+            juce::String err; CHECK (p.save (err));
+            Project q; CHECK (q.load (p.projectFile, err));
+            auto* qw = q.findTakeWindow (w0.id); auto* qe = q.findEdit (ed->id);
+            CHECK (qw != nullptr && qe != nullptr);
+            if (qw != nullptr && qe != nullptr)
+            {
+                auto* qg = qw->findGroup (g0);
+                CHECK (qg != nullptr && qg->barMarks == w0.findGroup (g0)->barMarks && qg->barMarks.size() == 1 && qg->barMarks[0].bar == 40 && qg->barMarks[0].repeat == 3);
+                CHECK (qe->barMarks == ed->barMarks && qe->barMarks.size() == 2 && qe->barMarks[0].bar == 11 && qe->barMarks[0].repeat == 2 && qe->barMarks[1].bar == 12);
+                // the marks as read back count the same in the undo hashes as the ones that were written
+                { TakeWindowDef c = w0; c.findGroup (g0)->barMarks = qg->barMarks; CHECK (Project::undoHash (c) == Project::undoHash (w0)); }
+                { EditDef c = *ed; c.barMarks = qe->barMarks; CHECK (Project::undoHash (c) == Project::undoHash (*ed)); }
+            }
+        }
+        CHECK (p.undo() && ed->barMarks.empty() && w0.findGroup (g0)->barMarks.size() == 1);            // the edit's two marks
+        CHECK (p.undo() && w0.findGroup (g0)->barMarks[0].repeat == 0);                                  // the repeat mark
+        CHECK (p.undo() && w0.findGroup (g0)->barMarks.empty());                                         // the take's mark
+        CHECK (Project::undoHash (w0) == hTake && Project::undoHash (*ed) == hEdit);                    // (with no bar marks the hashes are what they were)
+        CHECK (p.redo() && p.redo() && p.redo() && w0.findGroup (g0)->barMarks.size() == 1 && w0.findGroup (g0)->barMarks[0].repeat == 3 && ed->barMarks.size() == 2);
+        // an edit operation that moves the music, undone: the marks are back where they were
+        if (! ed->regions.empty())
+        {
+            const auto before = ed->barMarks;
+            EditRegion extra = ed->regions.front(); extra.id = juce::Uuid();
+            ed->insertRegionAt (extra, 0); p.changed(); p.undoTick (false, true);
+            CHECK (ed->barMarks.size() == 2 && ed->barMarks[0].seconds > before[0].seconds);
+            CHECK (p.undo() && ed->barMarks == before);
+        }
+        CHECK (p.undo() && p.undo() && p.undo() && ed->barMarks.empty() && w0.findGroup (g0)->barMarks.empty());
+        { juce::String err; CHECK (p.save (err)); }
+        p.undoReset();
+    }
+
     SECTION ("2.69 undo hash: every field the history looks at moves the hash and the text; view state moves neither");
     {
         // a take window and an edit with everything in them
@@ -4189,6 +6257,8 @@ int main()
         expectW ("take number", [&] { g.number = 7; }, true);
         expectW ("take start", [&] { g.startSeconds += 1.0; }, true);
         expectW ("take length", [&] { g.lengthSamples += 10; }, false);           // (3.1.4: the recorder's fields are saved, not undone - a take ending is no undo step)
+        expectW ("tempo map click", [&] { w.tempoClick.mapFile = "Scherzo.fmtempo"; w.tempoClick.startBar = 5; w.tempoClick.outputs = { 2, 3 }; }, false);   // (4.0.0: saved with the window, and no undo step)
+        expectW ("tempo map click level", [&] { w.tempoClick.levelDb = -9.0f; }, false);
         expectW ("take rate", [&] { g.sampleRate = 96000.0; }, true);
         expectW ("take time", [&] { g.recordedAt = juce::Time (5555); }, true);
         expectW ("fade in", [&] { g.fadeInSeconds = 0.5; }, true);
@@ -4293,6 +6363,7 @@ int main()
         expectE ("fix marks", [&] { e.fixIn = 1.0; e.fixOut = 2.0; e.fixTracks.push_back (q.tracks[0].id); }, false);
         expectE ("playhead", [&] { e.playheadSeconds = 3.0; }, false);
         expectE ("insert index", [&] { e.insertIndex = 1; }, false);
+        expectE ("free insert point", [&] { e.insertSample = 12345; }, false);                    // (4.1.0: saved with the edit, and no undo step)
         expectE ("markers", [&] { Marker m; m.id = juce::Uuid(); m.name = "Verse"; e.markers.push_back (m); }, false);
         expectE ("feedback", [&] { FeedbackNote n; n.key = "k"; n.text = "late"; e.feedback.push_back (n); }, false);
         expectE ("show feedback / markers", [&] { e.showFeedback = false; e.showMarkers = false; }, false);
@@ -4509,7 +6580,7 @@ int main()
         a.addTrack ("violin", TrackFormat::Mono, 0);
         a.createFolders();
         CHECK (a.audioFolder().getFileName() == "Recorded Media" && a.audioFolder().isDirectory());
-        CHECK (a.bouncedFolder().getFileName() == "Bounced Media" && a.bouncedFolder().isDirectory());
+        CHECK (a.bouncedFolder().getFileName() == "_Bounced Media" && a.bouncedFolder().isDirectory());      // (4.1.0: with the underscore - first in File Explorer)
         CHECK (a.masteredFolder().getFileName() == "Mastered Audio" && a.masteredFolder().getParentDirectory() == a.bouncedFolder() && a.masteredFolder().isDirectory());
         // a recording, then a "crash": the header still says the data is 0 bytes
         auto wav = a.audioFolder().getChildFile ("001 - Piece - violin.wav");
@@ -4623,12 +6694,237 @@ int main()
         Project c; juce::String ce; CHECK (c.load (rep.projectFile, ce));
         CHECK (c.takeWindows.back()->groups[0].files[0].file.getParentDirectory() == dest.getChildFile ("Recorded Media"));
         CHECK (c.takeWindows.back()->groups[0].files[0].file.getSize() == goodSize);
-        CHECK (dest.getChildFile ("Bounced Media").getChildFile ("Mastered Audio").isDirectory());
+        CHECK (dest.getChildFile ("_Bounced Media").getChildFile ("Mastered Audio").isDirectory() && ! dest.getChildFile ("Bounced Media").exists());
         // moving the whole folder by hand still works (relative paths)
         auto moved = tmp.getChildFile ("Moved by hand"); base.copyDirectoryTo (moved);
         base.deleteRecursively();
         Project m; juce::String me; CHECK (m.load (moved.getChildFile ("Concert.fermata"), me));
         CHECK (m.takeWindows.back()->groups[0].files[0].file == moved.getChildFile ("Recorded Media").getChildFile (wav.getFileName()));
+    }
+    // ---- 4.2.0: where the music is in a take is saved with it (no undo step), and the Complete Session Takes export's names, folders and plan
+    {
+        std::printf ("4.2.0 the session export's names and the takes' music\n");
+        using namespace sessiontakes;
+        CHECK (fileName (105, 3, 15, 45, true, "Movement 1", "Concert") == "Take 105 - Bars 15-45 - DUD - Movement 1 - Concert.WAV");      // (the example as it was given)
+        CHECK (fileName (105, 3, 15, 45, false, "Movement 1", "Concert") == "Take 105 - Bars 15-45 - Movement 1 - Concert.WAV");
+        CHECK (fileName (7, 3, 0, 0, false, "Movement 1", "Concert") == "Take 007 - Movement 1 - Concert.WAV");                              // (no bars: they and their hyphen go)
+        CHECK (fileName (7, 3, 15, 15, true, "Movement 1", "") == "Take 007 - Bar 15 - DUD - Movement 1.WAV" && fileName (7, 3, 15, 0, false, "", "") == "Take 007 - Bar 15.WAV");
+        CHECK (fileName (7, 4, 1, 9, false, "A", "B") == "Take 0007 - Bars 1-9 - A - B.WAV" && fileName (1234, 4, 0, 0, false, "A", "B") == "Take 1234 - A - B.WAV");
+        CHECK (fileName (12, 3, 0, 0, false, "Act 1/2: \"Finale\"?", "Opera <live> | 2026*") == "Take 012 - Act 1_2_ _Finale__ - Opera _live_ _ 2026_.WAV");     // (what Windows refuses: underscores)
+        CHECK (clean ("  name. ") == "name" && clean ("a\\b") == "a_b" && clean ("...").isEmpty());
+        auto base = tmp.getChildFile ("Session takes"); base.deleteRecursively(); base.createDirectory();
+        Project p; p.projectFile = base.getChildFile ("Concert.fermata"); p.name = "Concert"; p.setInputCount (2); p.setOutputCount (2); p.tracks.clear();
+        p.addTrack ("main", TrackFormat::Mono, 0);
+        auto& w = p.addTakeWindow ("Movement 1");
+        auto take = [&] (int number, juce::int64 len, int state, juce::int64 in, juce::int64 out, bool dud, int barIn, int barOut, double rate = 48000.0)
+        {
+            TakeGroup g; g.id = juce::Uuid(); g.number = number; g.lengthSamples = len; g.sampleRate = rate; g.dud = dud; g.barIn = barIn; g.barOut = barOut;
+            g.musicState = state; g.musicIn = in; g.musicOut = out;
+            TakeFile f; f.trackId = p.tracks[0].id; f.trackName = "main"; f.file = base.getChildFile ("t" + juce::String (number) + ".wav"); f.numChannels = 1; g.files.push_back (f);
+            w.groups.push_back (g); return w.groups.back().id;
+        };
+        const juce::int64 S = 48000;
+        take (3, 60 * S, 1, 20 * S, 40 * S, false, 1, 44);        // music 20 - 40 s
+        take (1, 60 * S, 1, 2 * S, 58 * S, true, 15, 45);         // a DUD with music: in (and its 5 s either side are cut at the take's ends)
+        take (2, 60 * S, 2, 0, 0, false, 0, 0);                   // no music: out
+        take (4, 60 * S, 0, 0, 0, false, 0, 0);                   // not looked at yet: out, and counted
+        take (5, 30 * S, 1, 5 * S, 9 * S, false, 0, 0, 96000.0);  // another rate: out, and said
+        take (3, 60 * S, 1, 10 * S, 20 * S, false, 0, 0);         // a second take 3
+        CHECK (digitsFor (p) == 3);
+        const auto pl = plan (p, w, 5.0, 5.0);
+        CHECK (pl.items.size() == 3 && pl.noMusic == 1 && pl.notLooked == 1 && pl.mixedRates && pl.rate == 48000.0);
+        CHECK (pl.items[0].number == 1 && pl.items[0].from == 0 && pl.items[0].to == 60 * S && pl.items[0].file == "Take 001 - Bars 15-45 - DUD - Movement 1 - Concert.WAV");
+        CHECK (pl.items[1].number == 3 && pl.items[1].from == 15 * S && pl.items[1].to == 45 * S && pl.items[1].file == "Take 003 - Bars 1-44 - Movement 1 - Concert.WAV");
+        CHECK (pl.items[2].number == 3 && pl.items[2].from == 5 * S && pl.items[2].to == 25 * S && pl.items[2].file == "Take 003 - Movement 1 - Concert.WAV");
+        CHECK (std::abs (pl.seconds - 110.0) < 1e-9);
+        CHECK (plan (p, w, 0.0, 2.5).items[1].from == 20 * S && plan (p, w, 0.0, 2.5).items[1].to == 42 * S + S / 2);
+        w.groups.back().barIn = 1; w.groups.back().barOut = 44;                                     // the two takes 3 now have the same name: the second says (2)
+        CHECK (plan (p, w, 5.0, 5.0).items[2].file == "Take 003 - Bars 1-44 - Movement 1 - Concert (2).WAV");
+        w.groups.front().number = 1003; CHECK (digitsFor (p) == 4 && plan (p, w, 5.0, 5.0).items[0].file.startsWith ("Take 0001 - "));      // one take of four digits: all of them four
+        w.groups.front().number = 3;
+        // the folder: the take window's, or the first numbered one that holds no files yet
+        CHECK (folderFor (base, "Movement 1") == base.getChildFile ("Complete Session Takes").getChildFile ("Movement 1"));
+        base.getChildFile ("Complete Session Takes").getChildFile ("Movement 1").createDirectory();
+        CHECK (folderFor (base, "Movement 1").getFileName() == "Movement 1");                              // (there, but empty: used)
+        base.getChildFile ("Complete Session Takes").getChildFile ("Movement 1").getChildFile ("x.WAV").create();
+        CHECK (folderFor (base, "Movement 1").getFileName() == "Movement 1 - 2");
+        base.getChildFile ("Complete Session Takes").getChildFile ("Movement 1 - 2").getChildFile ("x.WAV").create();
+        CHECK (folderFor (base, "Movement 1").getFileName() == "Movement 1 - 3" && folderFor (base, "Act 1/2").getFileName() == "Act 1_2" && folderFor (base, "").getFileName() == "Take window");
+        // saved with the take and read back; inside the take whatever the file says; and the finder's switch with the window
+        w.findMusic = true; w.groups[1].musicByHand = true;
+        juce::String er; p.markDirty(); CHECK (p.save (er));
+        Project q; CHECK (q.load (p.projectFile, er));
+        auto* qw = q.findTakeWindow (w.id);
+        CHECK (qw != nullptr && qw->findMusic && qw->groups.size() == 6);
+        if (qw != nullptr && qw->groups.size() == 6)
+        {
+            auto byNumber = [qw] (int n) -> const TakeGroup* { for (auto& g : qw->groups) if (g.number == n) return &g; return nullptr; };
+            CHECK (byNumber (1) != nullptr && byNumber (1)->musicState == 1 && byNumber (1)->musicIn == 2 * S && byNumber (1)->musicOut == 58 * S && byNumber (1)->musicByHand && byNumber (1)->hasMusic());
+            CHECK (byNumber (2) != nullptr && byNumber (2)->musicState == 2 && ! byNumber (2)->hasMusic() && ! byNumber (2)->musicByHand);
+            CHECK (byNumber (4) != nullptr && byNumber (4)->musicState == 0);
+        }
+        CHECK (! folderFor (base, "x").exists());                                                     // (asking where it would go makes nothing)
+        {   // what the finder writes is no undo step, and is not undone with one
+            Project u; u.setInputCount (2); u.setOutputCount (2); u.tracks.clear(); u.addTrack ("main", TrackFormat::Mono, 0);
+            auto& uw = u.addTakeWindow ("W"); TakeGroup g; g.id = juce::Uuid(); g.number = 1; g.lengthSamples = 10 * S; g.sampleRate = 48000.0; uw.groups.push_back (g);
+            const auto h0 = Project::undoHash (uw);
+            uw.groups[0].musicState = 1; uw.groups[0].musicIn = S; uw.groups[0].musicOut = 5 * S; uw.findMusic = true;
+            CHECK (Project::undoHash (uw) == h0);
+        }
+    }
+    // ---- 4.1.0: several tracks moved together (the Project designer's drag)
+    {
+        std::printf ("4.1.0 tracks moved as a group\n");
+        Project p; p.setInputCount (8); p.setOutputCount (2); p.tracks.clear();
+        for (auto* n : { "a", "b", "c", "d", "e", "f" }) p.addTrack (n, TrackFormat::Mono, 0);
+        auto order = [&p] { juce::String o; for (auto& t : p.tracks) o << t.name; return o; };
+        CHECK (p.moveTracks ({ 1, 2 }, 5) == 3 && order() == "adebcf");                 // b c dragged to in front of f
+        CHECK (p.moveTracks ({ 3, 4 }, 1) == 1 && order() == "abcdef");                 // and back
+        CHECK (p.moveTracks ({ 0, 2, 4 }, 6) == 3 && order() == "bdface");              // three that were apart: together at the end, in their order
+        CHECK (p.moveTracks ({ 3, 4, 5 }, 0) == 0 && order() == "acebdf");              // to the top
+        CHECK (p.moveTracks ({ 1, 2 }, 1) == -1 && p.moveTracks ({ 1, 2 }, 3) == -1 && p.moveTracks ({ 1, 2 }, 2) == -1 && order() == "acebdf");      // dropped where they are: nothing moves
+        CHECK (p.moveTracks ({}, 2) == -1 && p.moveTracks ({ 9, -1 }, 2) == -1 && order() == "acebdf");                                               // rows that are not there
+        CHECK (p.moveTracks ({ 5, 5, 0 }, 99) == 4 && order() == "cebdaf");             // (a row given twice, and a place past the end)
+        CHECK (p.moveTracks ({ 2 }, 0) == 0 && order() == "bcedaf");                    // one alone
+    }
+    // ---- 4.2.3: a project moved or copied finds its files in its own folder - and its next save writes where they are now, so the opening after
+    // that asks the disc nothing (it did not: every opening found them all over again)
+    {
+        std::printf ("4.2.3 a moved project writes its files' new places\n");
+        auto a = tmp.getChildFile ("Moved A"), b = tmp.getChildFile ("Moved B");
+        a.deleteRecursively(); b.deleteRecursively(); a.createDirectory();
+        std::vector<std::vector<float>> sig (1, std::vector<float> (4800, 0.25f));
+        const auto rel = juce::String ("Recorded Media/W/Take 1.wav");
+        a.getChildFile ("Recorded Media/W").createDirectory();
+        CHECK (audioops::writeWav (a.getChildFile (rel), sig, 48000.0));
+        juce::String er; juce::Uuid twId, edId;
+        {
+            Project p; p.projectFile = a.getChildFile ("P.fermata"); p.setInputCount (2); p.setOutputCount (2); p.tracks.clear();
+            p.addTrack ("t", TrackFormat::Mono, 0);
+            auto& tw = p.addTakeWindow ("W"); twId = tw.id;
+            TakeGroup g; g.id = juce::Uuid(); g.number = 1; g.lengthSamples = 4800; g.sampleRate = 48000.0; g.verified = true;
+            TakeFile f; f.trackId = p.tracks[0].id; f.trackName = "t"; f.file = a.getChildFile (rel); f.numChannels = 1; g.files.push_back (f);
+            tw.groups.push_back (g);
+            auto& e = p.addEdit ("E", tw.id); edId = e.id; e.sampleRate = 48000.0;
+            EditRegion r; r.id = juce::Uuid(); r.takeName = "Take 1"; r.sampleRate = 48000.0; r.srcIn = 0; r.srcOut = 4800; r.sourceLength = 4800;
+            RegionFile rf; rf.trackId = p.tracks[0].id; rf.trackName = "t"; rf.file = a.getChildFile (rel); rf.numChannels = 1; r.files.push_back (rf);
+            e.regions.push_back (r);
+            p.markDirty(); CHECK (p.save (er));
+        }
+        {   // opened where it was saved: nothing moved, nothing to save
+            Project q; CHECK (q.load (a.getChildFile ("P.fermata"), er));
+            CHECK (! q.filesMoved && ! q.dirty.load());
+        }
+        CHECK (a.copyDirectoryTo (b));
+        auto mentionsOfA = [&]
+        {
+            int n = 0;
+            for (auto& f : b.findChildFiles (juce::File::findFiles, true))
+                if (! f.hasFileExtension ("wav") && ! f.hasFileExtension ("bak") && f.loadFileAsString().contains ("Moved A")) ++n;
+            return n;
+        };
+        CHECK (mentionsOfA() > 0);                                                         // (the copy's files still say where the original's recordings are)
+        {
+            Project q; CHECK (q.load (b.getChildFile ("P.fermata"), er));
+            auto* tw = q.findTakeWindow (twId);
+            CHECK (tw != nullptr && tw->groups.size() == 1 && tw->groups[0].files[0].file == b.getChildFile (rel));      // its OWN file
+            CHECK (q.findEdit (edId) != nullptr && q.findEdit (edId)->regions.size() == 1 && q.findEdit (edId)->regions[0].files[0].file == b.getChildFile (rel));
+            CHECK (q.filesMoved && q.dirty.load());                                        // moved: every take looked at this once, and a save is due
+            CHECK (q.save (er));
+        }
+        CHECK (mentionsOfA() == 0);                                                        // the save wrote every file's new place (it wrote none of them before)
+        {
+            Project q; CHECK (q.load (b.getChildFile ("P.fermata"), er));
+            CHECK (! q.filesMoved && ! q.dirty.load());                                    // so this opening is an ordinary one
+            auto* tw = q.findTakeWindow (twId);
+            CHECK (tw != nullptr && tw->groups[0].files[0].file == b.getChildFile (rel));
+        }
+        {   // an edit alone (no take's file moved) counts too: filesMoved was set for the takes' files only
+            auto c = tmp.getChildFile ("Moved C"), d = tmp.getChildFile ("Moved D");
+            c.deleteRecursively(); d.deleteRecursively(); c.getChildFile ("Recorded Media/From elsewhere").createDirectory();
+            const auto rel2 = juce::String ("Recorded Media/From elsewhere/x.wav");
+            CHECK (audioops::writeWav (c.getChildFile (rel2), sig, 48000.0));
+            {
+                Project p; p.projectFile = c.getChildFile ("P.fermata"); p.setInputCount (2); p.setOutputCount (2); p.tracks.clear();
+                p.addTrack ("t", TrackFormat::Mono, 0);
+                auto& e = p.addEdit ("E", juce::Uuid::null()); e.sampleRate = 48000.0;
+                EditRegion r; r.id = juce::Uuid(); r.sampleRate = 48000.0; r.srcIn = 0; r.srcOut = 4800; r.sourceLength = 4800;
+                RegionFile rf; rf.trackId = p.tracks[0].id; rf.file = c.getChildFile (rel2); rf.numChannels = 1; r.files.push_back (rf);
+                e.regions.push_back (r);
+                p.markDirty(); CHECK (p.save (er));
+            }
+            CHECK (c.copyDirectoryTo (d));
+            Project q; CHECK (q.load (d.getChildFile ("P.fermata"), er));
+            CHECK (q.filesMoved && q.dirty.load() && q.edits.size() == 1 && q.edits[0]->regions[0].files[0].file == d.getChildFile (rel2));
+            CHECK (q.save (er));
+            Project q2; CHECK (q2.load (d.getChildFile ("P.fermata"), er));
+            CHECK (! q2.filesMoved && ! q2.dirty.load());
+        }
+    }
+    // ---- 4.1.0: "Bounced Media" becomes "_Bounced Media"; a project from before goes on with its folder until it is renamed, and is whole afterwards
+    {
+        std::printf ("4.1.0 the bounce folder's new name\n");
+        auto base = tmp.getChildFile ("Old bounce name"); base.deleteRecursively(); base.createDirectory();
+        const auto oldDir = base.getChildFile ("Bounced Media"), newDir = base.getChildFile ("_Bounced Media");
+        oldDir.getChildFile ("Mastered Audio").createDirectory();
+        std::vector<std::vector<float>> sig (1, std::vector<float> (4800, 0.25f));
+        const auto wav = oldDir.getChildFile ("Mix 1.wav"); CHECK (audioops::writeWav (wav, sig, 48000.0));
+        juce::String er;
+        juce::Uuid twId, gId;
+        {
+            Project p; p.projectFile = base.getChildFile ("Old.fermata"); p.setInputCount (2); p.setOutputCount (2); p.tracks.clear();
+            p.addTrack ("mix", TrackFormat::Mono, 0);
+            CHECK (Project::hasOldBouncedFolder (base) && p.bouncedFolder() == oldDir && p.masteredFolder().getParentDirectory() == oldDir);      // (not renamed yet: its own folder)
+            p.createFolders(); CHECK (! newDir.exists());                                                                                       // (and no second folder is made beside it)
+            auto& tw = p.addTakeWindow ("Bounces"); twId = tw.id;
+            TakeGroup g; g.id = juce::Uuid(); gId = g.id; g.number = 1; g.label = "Mix"; g.lengthSamples = 4800; g.sampleRate = 48000.0;
+            TakeFile f; f.trackId = p.tracks[0].id; f.trackName = "mix"; f.file = wav; f.numChannels = 1; g.files.push_back (f);
+            tw.groups.push_back (g);
+            p.mastering.vm.folder = oldDir.getChildFile ("Mastered Audio").getChildFile ("Out").getFullPathName();
+            p.mastering.atmos.folder = base.getChildFile ("Bounced Media 2").getFullPathName();                                                 // (another folder: left alone)
+            p.markDirty(); CHECK (p.save (er));
+            CHECK (p.mapOldBouncedPath (wav.getFullPathName()) == wav.getFullPathName());                                                       // (nothing is mapped before the rename)
+        }
+        {   // opened without renaming: as it always was
+            Project q; CHECK (q.load (base.getChildFile ("Old.fermata"), er));
+            auto* tw = q.findTakeWindow (twId);
+            CHECK (tw != nullptr && tw->groups.size() == 1 && tw->groups[0].files[0].file == wav && ! q.filesMoved && q.bouncedFolder() == oldDir);
+        }
+        CHECK (Project::renameOldBouncedFolder (base, er));
+        CHECK (! oldDir.exists() && newDir.getChildFile ("Mix 1.wav").existsAsFile() && newDir.getChildFile ("Mastered Audio").isDirectory() && ! Project::hasOldBouncedFolder (base));
+        CHECK (! Project::renameOldBouncedFolder (base, er) && er.isNotEmpty());                                                                // (nothing left to rename)
+        {   // opened after: the take's file and the export folder are in the renamed folder; the project is marked to be looked at and saved again
+            Project q; CHECK (q.load (base.getChildFile ("Old.fermata"), er));
+            auto* tw = q.findTakeWindow (twId);
+            CHECK (tw != nullptr && tw->groups.size() == 1 && tw->groups[0].files[0].file == newDir.getChildFile ("Mix 1.wav") && tw->groups[0].files[0].file.existsAsFile());
+            CHECK (q.filesMoved && q.bouncedFolder() == newDir && q.masteredFolder() == newDir.getChildFile ("Mastered Audio"));
+            CHECK (q.mastering.vm.folder == newDir.getChildFile ("Mastered Audio").getChildFile ("Out").getFullPathName());
+            CHECK (q.mastering.atmos.folder == base.getChildFile ("Bounced Media 2").getFullPathName());
+            CHECK (q.mapOldBouncedPath (oldDir.getFullPathName()) == newDir.getFullPathName() && q.mapOldBouncedPath ({}).isEmpty()
+                   && q.mapOldBouncedPath (base.getChildFile ("Recorded Media").getFullPathName()) == base.getChildFile ("Recorded Media").getFullPathName());
+            q.markDirty(); CHECK (q.save (er));
+            Project r2; CHECK (r2.load (base.getChildFile ("Old.fermata"), er));                                                                 // (saved: the new paths are in the files now)
+            CHECK (r2.findTakeWindow (twId) != nullptr && r2.findTakeWindow (twId)->groups[0].files[0].file == newDir.getChildFile ("Mix 1.wav") && ! r2.filesMoved);
+        }
+        {   // a project NOT renamed, copied: the copy has the folder under its new name, and its take's file is in it
+            auto base2 = tmp.getChildFile ("Old bounce name 2"); base2.deleteRecursively(); base2.createDirectory();
+            const auto old2 = base2.getChildFile ("Bounced Media"); old2.createDirectory();
+            const auto wav2 = old2.getChildFile ("Mix 2.wav"); CHECK (audioops::writeWav (wav2, sig, 48000.0));
+            Project p; p.projectFile = base2.getChildFile ("Old2.fermata"); p.setInputCount (2); p.setOutputCount (2); p.tracks.clear();
+            p.addTrack ("mix", TrackFormat::Mono, 0);
+            auto& tw = p.addTakeWindow ("Bounces");
+            TakeGroup g; g.id = juce::Uuid(); g.number = 1; g.lengthSamples = 4800; g.sampleRate = 48000.0;
+            TakeFile f; f.trackId = p.tracks[0].id; f.trackName = "mix"; f.file = wav2; f.numChannels = 1; g.files.push_back (f);
+            tw.groups.push_back (g);
+            p.markDirty(); CHECK (p.save (er));
+            auto dest = tmp.getChildFile ("Old bounce copy"); dest.deleteRecursively();
+            projectcopy::Report rep; std::function<bool (float, const juce::String&)> prog = [] (float, const juce::String&) { return true; };
+            CHECK (projectcopy::run (p.toVar(), base2, dest, "Old bounce copy", true, prog, rep).isEmpty());
+            CHECK (dest.getChildFile ("_Bounced Media").getChildFile ("Mix 2.wav").existsAsFile() && ! dest.getChildFile ("Bounced Media").exists());
+            Project c; CHECK (c.load (rep.projectFile, er));
+            CHECK (! c.takeWindows.empty() && c.takeWindows.back()->groups.size() == 1 && c.takeWindows.back()->groups[0].files[0].file == dest.getChildFile ("_Bounced Media").getChildFile ("Mix 2.wav"));
+            CHECK (wav2.existsAsFile());                                                                                                         // (the original is untouched)
+        }
     }
     // ---- export for processing / re-link ----
     {
@@ -4822,6 +7118,113 @@ int main()
         juce::String msg;
         CHECK (p.importMixerFile (mf, msg) && p.mixers.size() == before + 1 && p.mixers[(size_t) p.cueEnd() - 1]->name == "Renamed in file");
         CHECK (p.save (er));
+
+        // ---- 4.0.0: a take window's tempo map settings are in its file and come back; the maps' folder is in the project's
+        if (! p.takeWindows.empty())
+        {
+            auto& tw = *p.takeWindows.front();
+            tw.tempoClick.mapFile = "Scherzo.fmtempo"; tw.tempoClick.startBar = 9; tw.tempoClick.endBar = 40; tw.tempoClick.sound = 3; tw.tempoClick.levelDb = -8.5f;
+            tw.tempoClick.quaverTicks = true; tw.tempoClick.outputs = { 4, 5 }; tw.tempoClick.toTalkback = true; tw.tempoClick.accent = false;
+            p.markDirty(); CHECK (p.save (er));
+            Project q3; CHECK (q3.load (p.projectFile, er));
+            auto* qt = q3.findTakeWindow (tw.id); const std::vector<int> outs45 { 4, 5 };
+            CHECK (qt != nullptr && qt->tempoClick.mapFile == "Scherzo.fmtempo" && qt->tempoClick.startBar == 9 && qt->tempoClick.endBar == 40 && qt->tempoClick.sound == 3 && qt->tempoClick.levelDb == -8.5f
+                   && qt->tempoClick.quaverTicks && qt->tempoClick.outputs == outs45 && qt->tempoClick.toTalkback && ! qt->tempoClick.accent);
+            CHECK (p.tempoMapsFolder() == folder.getChildFile ("Tempo maps") && q3.tempoMapsFolder() == p.tempoMapsFolder());
+            tw.tempoClick = TempoClickDef(); p.markDirty(); CHECK (p.save (er));                       // (and gone again: a window without one is saved as it always was)
+            Project q4; CHECK (q4.load (p.projectFile, er) && q4.findTakeWindow (tw.id) != nullptr && q4.findTakeWindow (tw.id)->tempoClick.isDefault());
+            CHECK (! folder.getChildFile (p.windowFiles[tw.id.toString()].rel).loadFileAsString().contains ("tempoClick"));
+        }
+        else CHECK (false);
+        // ---- 3.91.0: a backup save goes into the "Automatic backup" folder and leaves the project's own files alone
+        {
+            auto* ed = p.edits.front().get(); auto* em = p.mixerOfEdit (ed->id);
+            CHECK (em != nullptr && ! em->stripPool.empty());
+            const auto mainText = p.projectFile.loadFileAsString();
+            const auto edFile = folder.getChildFile (p.windowFiles[ed->id.toString()].rel); const auto edText = edFile.loadFileAsString();
+            const auto mainBooks = p.windowFiles;
+            CHECK (! p.backupIsNewer() && ! p.dirty.load());
+            // a stale file an earlier session left in the backup folder, and somebody else's file there
+            p.backupFolder().getChildFile ("Edit Windows").createDirectory();
+            const auto stale = p.backupFolder().getChildFile ("Edit Windows/" + ed->name + ".fmedit"), theirs = p.backupFolder().getChildFile ("notes.txt");
+            stale.replaceWithText ("old"); theirs.replaceWithText ("mine");
+            const float was = em->stripPool.front()->gainDb.get();
+            em->stripPool.front()->gainDb.set (-3.25f); p.changed();
+            CHECK (p.dirty.load() && p.backupDirty.load());
+            juce::Thread::sleep (30);
+            { auto job = p.prepareBackupSave(); juce::String e; CHECK (job != nullptr && job->backup && ! job->windows.empty() && Project::writeSave (*job, e)); }
+            CHECK (p.dirty.load() && ! p.backupDirty.load());                                         // still unsaved; the backup is up to date
+            CHECK (p.projectFile.loadFileAsString() == mainText && edFile.loadFileAsString() == edText);   // the project's own files: untouched
+            CHECK (p.windowFiles.size() == mainBooks.size() && p.windowFiles[ed->id.toString()].hash == mainBooks.at (ed->id.toString()).hash);
+            CHECK (p.backupProjectFile().existsAsFile() && p.backupIsNewer() && theirs.loadFileAsString() == "mine");
+            const auto bEd = p.backupFolder().getChildFile (p.windowFiles[ed->id.toString()].rel);      // the same path from the backup folder as the project's own has
+            CHECK (bEd.existsAsFile() && bEd == stale && bEd.loadFileAsString() != "old" && bEd.loadFileAsString() != edText);
+            CHECK (juce::JSON::toString (juce::JSON::parse (bEd.loadFileAsString())["edit"]["regions"], true) == juce::JSON::toString (juce::JSON::parse (edText)["edit"]["regions"], true));   // audio paths: relative to the project folder still
+            // nothing changed since: the next backup writes no window file
+            { p.backupDirty = true; auto job = p.prepareBackupSave(); juce::String e; CHECK (job != nullptr && job->windows.empty() && Project::writeSave (*job, e)); }
+            // a backup save that fails is written again; the project's record is not touched by it
+            { p.changed(); em->stripPool.front()->gainDb.set (-3.5f); p.changed(); auto job = p.prepareBackupSave(); CHECK (job != nullptr && ! job->windows.empty()); p.saveFailed (*job); CHECK (p.backupDirty.load());
+              auto again = p.prepareBackupSave(); juce::String e; CHECK (again != nullptr && again->windows.size() >= job->windows.size() && Project::writeSave (*again, e));
+              CHECK (p.windowFiles[ed->id.toString()].hash == mainBooks.at (ed->id.toString()).hash); }
+            // opened as it is: the last save. With the backup put in place: the fader as the backup had it
+            { Project q; CHECK (q.load (p.projectFile, er)); auto* qm = q.mixerOfEdit (ed->id); CHECK (qm != nullptr && std::abs (qm->stripPool.front()->gainDb.get() - was) < 1e-4f && q.backupIsNewer()); }
+            {
+                const auto copyDir = folder.getSiblingFile (folder.getFileName() + " backup test"); copyDir.deleteRecursively(); CHECK (folder.copyDirectoryTo (copyDir));
+                const auto pf = copyDir.getChildFile (p.projectFile.getFileName());
+                pf.setLastModificationTime (p.projectFile.getLastModificationTime()); copyDir.getChildFile (Project::kBackupFolderName).getChildFile (pf.getFileName()).setLastModificationTime (juce::Time::getCurrentTime());
+                juce::String e; CHECK (Project::putBackupInPlace (pf, e));
+                Project q; CHECK (q.load (pf, er)); auto* qm = q.mixerOfEdit (ed->id);
+                CHECK (qm != nullptr && std::abs (qm->stripPool.front()->gainDb.get() + 3.5f) < 1e-4f && ! q.backupIsNewer() && q.loadNotes.isEmpty());
+                CHECK (filesync::backupOf (pf).existsAsFile());                                         // what it replaced is kept beside it
+                copyDir.deleteRecursively();
+            }
+            // ---- 4.0.0: takes recorded after the last save are only in the backup: counted, and placed in their take window or left on the disk
+            {
+                auto* tw = p.takeWindows.front().get(); CHECK (! tw->groups.empty());
+                const size_t had = tw->groups.size(), hadWindows = p.takeWindows.size(), hadMarkers = tw->markers.size();
+                CHECK (p.takesOnlyInBackup() == 0);
+                // a take in a window the project has, with a marker on it, and a take in a window made since - then the backup
+                TakeGroup g = tw->groups.back(); g.id = juce::Uuid(); g.number = tw->nextNumber++; g.startSeconds += 500.0; g.barIn = 7; g.barOut = 9; g.verified = true;
+                const auto gid = g.id; tw->groups.push_back (g);
+                Marker mk; mk.id = juce::Uuid(); mk.name = "since"; mk.seconds = g.startSeconds + 0.5; tw->markers.push_back (mk);
+                auto& nw = p.addTakeWindow ("Made since"); const auto nwId = nw.id;
+                TakeGroup g2 = g; g2.id = juce::Uuid(); g2.number = 1; g2.startSeconds = 0.0; const auto g2id = g2.id; nw.groups.push_back (g2);
+                tw = p.takeWindows.front().get();
+                p.changed();
+                { auto job = p.prepareBackupSave(); juce::String e; CHECK (job != nullptr && Project::writeSave (*job, e)); }
+                // the crash: the project is opened as it was last saved
+                for (int pass = 0; pass < 2; ++pass)
+                {
+                    Project q; CHECK (q.load (p.projectFile, er));
+                    auto* qw = q.findTakeWindow (tw->id);
+                    CHECK (qw != nullptr && qw->groups.size() == had && q.takeWindows.size() == hadWindows && q.findTakeWindow (nwId) == nullptr);
+                    CHECK (q.takesOnlyInBackup() == 2 && q.backupTakeWindows().size() == hadWindows + 1);
+                    const auto got = q.adoptBackupTakes (pass == 0);
+                    CHECK (got.takes == 2 && got.names.size() == 2 && got.strangeTracks == 0);
+                    qw = q.findTakeWindow (tw->id);
+                    if (pass == 0)                                                           // placed in their take windows
+                    {
+                        CHECK (got.newWindows == 1 && qw->groups.size() == had + 1 && q.takeWindows.size() == hadWindows + 1 && q.dirty.load());
+                        auto* ng = qw->findGroup (gid);
+                        CHECK (ng != nullptr && ng->barIn == 7 && ng->barOut == 9 && ! ng->verified && ng->files.size() == g.files.size());
+                        if (ng != nullptr && ! g.files.empty()) CHECK (ng->files.front().file == g.files.front().file);       // the audio where it is
+                        CHECK (qw->markers.size() == hadMarkers + 1 && findMarker (qw->markers, mk.id) != nullptr && qw->nextNumber == tw->nextNumber);
+                        auto* qn = q.findTakeWindow (nwId);
+                        CHECK (qn != nullptr && qn->name == "Made since" && qn->groups.size() == 1 && qn->groups.front().id == g2id);
+                        CHECK (q.takesOnlyInBackup() == 0);
+                    }
+                    else                                                                     // left on the disk only: the project is as it was saved
+                        CHECK (got.newWindows == 0 && qw->groups.size() == had && q.takeWindows.size() == hadWindows && ! q.dirty.load());
+                }
+                // back as it was for what follows
+                for (size_t i = 0; i < p.takeWindows.size(); ++i) if (p.takeWindows[i]->id == nwId) { p.takeWindows.erase (p.takeWindows.begin() + (long) i); break; }
+                tw = p.takeWindows.front().get(); tw->groups.pop_back(); tw->markers.pop_back(); --tw->nextNumber; p.changed();
+            }
+            // a save of the project itself: the backup says nothing more
+            em->stripPool.front()->gainDb.set (was); p.changed(); CHECK (p.save (er)); p.forgetBackup();
+            CHECK (! p.backupIsNewer() && ! p.backupProjectFile().existsAsFile() && ! p.dirty.load() && ! p.backupDirty.load() && theirs.existsAsFile());
+            theirs.deleteFile();
+        }
 
         // ---- 3.82.0: the mixer of every Edit has a file of its own too
         {
@@ -6496,8 +8899,43 @@ int main()
             e.regions[1].fixIn = true; e.regions[0].fixOut = true;
             CHECK (e.commitAllJoins() == 0);
             e.regions[1].fixIn = false; e.regions[0].fixOut = false;
+            // 4.2.20: silence is when the SOUND does not meet. Here the pieces' own edges are 100 samples apart, but both fades lie 0.2 s later and
+            // still cross: the audio is handed over in a crossfade, so it is a join and is committed (this used to be left as "silence between them" -
+            // and the edit window drew a space where music played). The sound is the same.
             e.regions[1].startSample += 100;
-            CHECK (e.commitAllJoins() == 0);
+            {
+                const EditDef was = e;
+                CHECK (e.soundMeets (1) && e.commitAllJoins() == 1 && e.regions[0].endSample() == e.regions[1].startSample && e.joinGapSeconds (1) == 0.0);
+                CHECK (same (was, e, 0, 48000 * 40) && e.commitAllJoins() == 0);
+            }
+            // real silence between them - the piece before has faded out before the piece after begins: left alone
+            EditDef s; s.sampleRate = 48000.0;
+            s.regions.push_back (mk (0, 48000 * 10, 0)); s.regions.push_back (mk (48000 * 20, 48000 * 10, 48000 * 10));
+            s.setDefaultJoinFades (1);
+            s.regions[1].startSample += 48000;
+            CHECK (! s.soundMeets (1) && s.commitAllJoins() == 0 && s.regions[1].startSample == 48000 * 11);
+            s.settleGapFades();
+            CHECK (! s.soundMeets (1) && s.commitAllJoins() == 0 && s.regions[1].startSample == 48000 * 11);
+        }
+        // 4.2.2: nor two pieces that overlap by more than their crossfade (a layer: an AAF with a 66 s take on spare tracks, the next take 11.6 s into it
+        // on the main ones). Their edges were moved to the middle of the overlap - each drawn some 27 s away from where it plays
+        {
+            const juce::int64 R = 48000;
+            EditDef e; e.sampleRate = 48000.0;
+            e.regions.push_back (mk (0, R * 66, 0));                                   // 0 - 66 s, no fade at its end
+            e.regions.push_back (mk (R * 12, R * 33, R * 116 / 10));                   // 11.6 - 44.6 s, no fade at its start
+            e.regions[0].sourceLength = e.regions[1].sourceLength = R * 120;
+            const EditDef before = e;
+            CHECK (e.commitJoin (1) == 0 && e.commitAllJoins() == 0);
+            CHECK (e.regions[0].endSample() == R * 66 && e.regions[1].startSample == R * 116 / 10 && e.regions[1].srcIn == R * 12);
+            CHECK (same (before, e, 0, R * 70));
+            // a long crossfade that does lie within both pieces is still committed
+            EditDef f; f.sampleRate = 48000.0;
+            f.regions.push_back (mk (0, R * 20, 0)); f.regions.push_back (mk (R * 30, R * 20, R * 20));
+            f.regions[0].outStart = -2.0; f.regions[0].outEnd = 2.0; f.regions[1].inStart = -2.0; f.regions[1].inEnd = 2.0;
+            f.regions[0].outStart += 1.0; f.regions[0].outEnd += 1.0; f.regions[1].inStart += 1.0; f.regions[1].inEnd += 1.0;      // moved 1 s later in the trim window
+            f.clampAll();
+            CHECK (f.commitJoin (1) != 0 && f.regions[1].startSample == R * 21);
         }
     }
 
@@ -10249,6 +12687,97 @@ int main()
                 CHECK (p.regions[1].inStart == e.regions[1].inStart && p.regions[1].outEnd == e.regions[1].outEnd);   // both edit points keep their crossfades
             }
         }
+        // 4.2.16 - a version made to fit (Find other versions' "Make it fit"): it takes the marked part's place, retimed as a whole piece to exactly the
+        // marked part's length - so nothing after it moves - with the asked-for seconds of its take made again either side
+        {
+            auto e = editOf ({ piece ("A", 0, 5, 10), piece ("B", 10, 20, 20), piece ("C", 30, 2, 10) });
+            e.markers.push_back ({ juce::Uuid(), "inside", 16.0 }); e.markers.push_back ({ juce::Uuid(), "after", 25.0 });
+            td::addBarMark (e.barMarks, 12.0, 4); td::addBarMark (e.barMarks, 33.0, 40);
+            e.fixIn = 14.0; e.fixOut = 19.0; e.playheadSeconds = 27.0;
+            e.areas.push_back ({}); e.areas.back().from = sec (22); e.areas.back().to = sec (26);
+            for (auto& r : e.regions) { r.curve = FadeCurve::Linear; r.setOutCurve (FadeCurve::SCurve); }      // (the pieces' own curves: linear in, S-curve out)
+            const auto before = e;
+            const juce::int64 from = sec (14), to = sec (19);
+            // a slower version: 6 s of take V (which has 8 s of audio before it) for the 5 s that are marked
+            const auto v = piece ("V", 0, 8, 6);
+            const auto p = makeFitPlan (e, v, from, to, 2.0, dir, len60, isLtc);
+            CHECK (p.ok() && p.wholePiece && p.streams.size() == 1 && p.retimed.size() == 1);
+            CHECK (p.delta == -sec (1) && std::abs (p.map.S - 5.0 / 6.0) < 1.0e-12);
+            if (p.ok() && p.streams.size() == 1)
+            {
+                const auto& st = p.streams[0];
+                CHECK (st.audio.uniform && st.tracks.size() == 2);                                  // (the two tracks of sound; the LTC is never stretched)
+                CHECK (st.a <= from - sec (2) && st.a >= from - sec (2.1));                         // 2 s of the take before the edit point (and its crossfade's own reach)
+                CHECK (st.b >= from + sec (6) + sec (2) && st.b <= from + sec (6) + sec (2.1));     // ... and 2 s after the other (in the version's own time)
+                auto x = e;
+                applyFit (x, v, from, to, p);
+                CHECK (x.regions.size() == 5);
+                if (x.regions.size() == 5)
+                {
+                    CHECK (x.regions[0].id == e.regions[0].id && x.regions[0].endSample() == sec (10));
+                    CHECK (x.regions[1].startSample == sec (10) && x.regions[1].endSample() == from && x.regions[1].srcIn == sec (20));            // B up to mark 1
+                    CHECK (x.regions[2].startSample == from && x.regions[2].endSample() == to && x.regions[2].id == p.retimed[0]);                // the version: exactly the marked length
+                    CHECK (x.regions[3].startSample == to && x.regions[3].srcIn == sec (29) && x.regions[3].endSample() == sec (30));             // B from mark 2 on: where it was, the same music
+                    CHECK (x.regions[4].startSample == sec (30) && x.regions[4].id == e.regions[2].id);                                           // C has not moved
+                    CHECK (x.regions[2].files.size() == 2 && x.regions[2].files[0].file.getParentDirectory() == dir && x.regions[2].files[0].file != v.files[0].file);
+                }
+                // 4.2.16: both sides of both new joins are equal-power fades (the piece going out too - it was an S-curve here); the far ends keep their own
+                if (x.regions.size() == 5)
+                {
+                    CHECK (x.regions[1].outCurveValue() == FadeCurve::EqualPower && x.regions[2].curve == FadeCurve::EqualPower);
+                    CHECK (x.regions[2].outCurveValue() == FadeCurve::EqualPower && x.regions[3].curve == FadeCurve::EqualPower);
+                    CHECK (x.regions[1].curve == FadeCurve::Linear && x.regions[3].outCurveValue() == FadeCurve::SCurve);
+                    CHECK (x.regions[0].curve == FadeCurve::Linear && x.regions[0].outCurveValue() == FadeCurve::SCurve && x.regions[4].curve == FadeCurve::Linear);
+                    CHECK (x.regions[2].inEnd > x.regions[2].inStart && x.regions[1].outEnd > x.regions[1].outStart);      // (and they are crossfades)
+                }
+                // what does not belong to the replaced music is exactly where it was
+                CHECK (x.markers.size() == 2 && x.markers[0].seconds == 16.0 && x.markers[1].seconds == 25.0);
+                CHECK (x.barMarks == before.barMarks && x.fixIn == 14.0 && x.fixOut == 19.0 && x.playheadSeconds == 27.0);
+                CHECK (x.areas.size() == 1 && x.areas[0].from == sec (22) && x.areas[0].to == sec (26));
+                // (without the fit the same version moves everything after it a second later)
+                auto y = e; y.replaceRangeRippled (v, from, to);
+                CHECK (y.regions.size() == 5 && y.regions[4].startSample == sec (31) && y.markers[1].seconds == 26.0);
+                CHECK (y.regions[1].outCurveValue() == FadeCurve::EqualPower && y.regions[2].curve == FadeCurve::EqualPower             // ... with the same equal-power joins
+                       && y.regions[2].outCurveValue() == FadeCurve::EqualPower && y.regions[3].curve == FadeCurve::EqualPower
+                       && y.regions[1].curve == FadeCurve::Linear && y.regions[3].outCurveValue() == FadeCurve::SCurve);
+            }
+            // a faster version (4 s for the 5 s), and all the room asked for: 30 s either side, as far as the take goes (8 s before it; 60 - 12 after)
+            {
+                const auto f = piece ("F", 0, 8, 4);
+                const auto pf = makeFitPlan (e, f, from, to, 30.0, dir, len60, isLtc);
+                CHECK (pf.ok() && pf.delta == sec (1) && std::abs (pf.map.S - 1.25) < 1.0e-12);
+                if (pf.ok() && pf.streams.size() == 1)
+                {
+                    CHECK (pf.streams[0].a == from - sec (8));                                      // (the take starts there)
+                    CHECK (pf.streams[0].b >= from + sec (4) + sec (30) && pf.streams[0].b <= from + sec (4) + sec (30.1));
+                    auto x = e; applyFit (x, f, from, to, pf);
+                    CHECK (x.regions.size() == 5 && x.regions[2].startSample == from && x.regions[2].endSample() == to && x.regions[4].startSample == sec (30));
+                }
+                // no room at all: only the crossfades' own reach is made
+                const auto p0 = makeFitPlan (e, f, from, to, 0.0, dir, len60, isLtc);
+                CHECK (p0.ok() && p0.streams.size() == 1);
+                if (p0.ok() && p0.streams.size() == 1) CHECK (p0.streams[0].a > from - sec (0.2) && p0.streams[0].a <= from);
+            }
+            // the same length already: a plan that changes nothing's length (the version is still made again; the window does not ask for this)
+            {
+                const auto same = makeFitPlan (e, piece ("S", 0, 8, 5), from, to, 2.0, dir, len60, isLtc);
+                CHECK (same.ok() && same.delta == 0);
+            }
+            // lengths that do not divide evenly: still exact to the sample
+            {
+                const juce::int64 f2 = sec (14) + 7, t2 = sec (19) + 1234;
+                auto odd = piece ("O", 0, 8, 5.4321); odd.srcOut += 3;
+                const auto po = makeFitPlan (e, odd, f2, t2, 2.0, dir, len60, isLtc);
+                CHECK (po.ok());
+                if (po.ok()) { auto x = e; applyFit (x, odd, f2, t2, po); CHECK (x.regions.size() == 5 && x.regions[2].startSample == f2 && x.regions[2].endSample() == t2 && x.regions[3].startSample == t2 && x.regions[4].startSample == sec (30)); }
+            }
+            // too far apart to stretch cleanly (more than double, less than half), nothing marked: refused with a reason, the edit untouched
+            CHECK (! makeFitPlan (e, piece ("L", 0, 8, 11), from, to, 2.0, dir, len60, isLtc).ok());
+            CHECK (! makeFitPlan (e, piece ("T", 0, 8, 2), from, to, 2.0, dir, len60, isLtc).ok());
+            CHECK (makeFitPlan (e, piece ("L", 0, 8, 11), from, to, 2.0, dir, len60, isLtc).error.contains ("too far"));
+            CHECK (! makeFitPlan (e, v, to, to, 2.0, dir, len60, isLtc).ok());
+            CHECK (e.regions.size() == 3 && e.regions[2].startSample == sec (30) && e.markers[1].seconds == 25.0);
+        }
         // a fix join inside: the two sides are made again TOGETHER (read through the fix's own crossfade), so no copy of the same sound meets another
         {
             auto e = editOf ({ piece ("A", 0, 5, 10), piece ("B", 10, 20, 20), piece ("C", 30, 2, 10) });
@@ -10301,7 +12830,25 @@ int main()
             }
             auto e2 = e;
             e2.fixIn = 12.0; e2.fixOut = 20.0; e2.insertIndex = 2;                                      // (the insert point in front of C)
+            // 4.2.20: what lies over the music - markers, bar marks, comment flags, volume areas - one of each before the part, in it, and after it
+            for (double t : { 5.0000123, 16.0, 35.0 })
+            {
+                Marker m; m.id = juce::Uuid(); m.seconds = t; e2.markers.push_back (m);
+                BarMark b; b.id = juce::Uuid(); b.seconds = t; b.bar = (int) t; e2.barMarks.push_back (b);
+                FeedbackNote f; f.key = juce::String (t); f.seconds = t; e2.feedback.push_back (f);
+            }
+            { VolumeArea a; a.id = juce::Uuid(); a.setDb (tMain, -3.0f); a.from = sec (14); a.to = sec (18); e2.areas.push_back (a); a.id = juce::Uuid(); a.from = sec (30); a.to = sec (36); e2.areas.push_back (a);
+              a.id = juce::Uuid(); a.from = sec (2); a.to = sec (16); e2.areas.push_back (a); }
             applyPlan (e2, p);
+            {   // the part 12 - 20 s is 1.1 times as long: before it nothing moves (not by a hair), in it everything is as far through it as it was, after it 0.8 s later
+                auto at = [] (double a, double b) { return std::abs (a - b) < 1.0e-6; };
+                CHECK (e2.markers.size() == 3 && e2.markers[0].seconds == 5.0000123 && at (e2.markers[1].seconds, 16.4) && at (e2.markers[2].seconds, 35.8));
+                CHECK (e2.barMarks.size() == 3 && e2.barMarks[0].seconds == 5.0000123 && at (e2.barMarks[1].seconds, 16.4) && at (e2.barMarks[2].seconds, 35.8) && e2.barMarks[1].bar == 16);
+                CHECK (e2.feedback.size() == 3 && e2.feedback[0].seconds == 5.0000123 && at (e2.feedback[1].seconds, 16.4) && at (e2.feedback[2].seconds, 35.8));
+                CHECK (e2.areas.size() == 3 && e2.areas[0].from == sec (14.2) && e2.areas[0].to == sec (18.6));                 // an area inside the part: longer with its music
+                CHECK (e2.areas[1].from == sec (30.8) && e2.areas[1].to == sec (36.8));                                         // one after it: later, the same length
+                CHECK (e2.areas[2].from == sec (2) && e2.areas[2].to == sec (16.4));                                            // one that begins before it and ends in it
+            }
             CHECK (e2.regions.size() == 4 && e2.fixIn == 12.0 && e2.fixOut == 20.0);              // marks 1 - 2 stay what was marked (so Undo gives exactly that back)
             CHECK (e2.insertIndex == 3 && e2.regions[3].id == e.regions[2].id);                  // still in front of C (a piece more before it now)
             if (! e2.lanes.empty() && e2.lanes[0].pts.size() == 3)
@@ -12130,6 +14677,56 @@ int main()
                     // the stereo file: one region with two files (its two channels on two tracks)
                     CHECK (main3->files[0].fileName == "Take 003_Main.wav" && main3->files[1].fileName == "Take 003_Main.wav" && main3->files[0].trackName == "Main L" && main3->files[1].trackName == "Main R");
                 }
+            }
+            CHECK (r.pieces.size() == 1 && r.pieces[0].overdubs.empty());           // (4.2.2: one take's pieces on different tracks overlapping, and a 0.05 s overlap: no layer)
+            // 4.2.2: a take on spare tracks UNDER the takes on the main ones (as a Pyramix AAF had it): it becomes an overdub, and the row keeps the
+            // takes on more tracks - each at its own place, so the edit draws them where they play
+            {
+                aafwrite::Document L; L.name = "Layers"; L.sampleRate = rate; L.fps = 25.0; L.length = S (80.0); L.productVersion = "test";
+                auto file = [&] (const char* take, const char* track)
+                {
+                    aafwrite::SourceFile f; f.file = folder.getChildFile (juce::String (take) + "_" + track + ".wav"); f.name = juce::String (take) + " (1) " + track;
+                    f.lengthSamples = S (120.0); L.files.push_back (f); return L.files.size() - 1;
+                };
+                auto clip = [&] (size_t f, double at, double len, double src) { aafwrite::Clip c; c.file = f; c.at = S (at); c.length = S (len); c.sourceStart = S (src); return c; };
+                for (const char* tr : { "Main", "Spot" })
+                {
+                    aafwrite::Track t; t.name = tr;
+                    t.clips.push_back (clip (file ("Take 006", tr), 11.6, 32.9, 12.0));
+                    t.clips.push_back (clip (file ("Take 008", tr), 44.5, 30.0, 26.0));
+                    L.tracks.push_back (t);
+                }
+                aafwrite::Track spare; spare.name = "Main 2"; spare.clips.push_back (clip (file ("Take 015", "Main 2"), 0.0, 66.6, 2.6)); L.tracks.push_back (spare);
+                const auto lf = folder.getChildFile ("layers.aaf");
+                CHECK (aafwrite::writeAaf (L, lf).isEmpty());
+                const auto lr = readAaf (lf, 10.0);
+                CHECK (lr.error.isEmpty() && lr.pieces.size() == 1);
+                if (lr.pieces.size() == 1)
+                {
+                    const auto& lp = lr.pieces[0];
+                    CHECK (lp.regions.size() == 2 && lp.overdubs.size() == 1);
+                    if (lp.regions.size() == 2 && lp.overdubs.size() == 1)
+                    {
+                        CHECK (lp.regions[0].takeName == "Take 006" && lp.regions[0].files.size() == 2 && lp.regions[0].startSample == S (11.6));
+                        CHECK (lp.regions[1].takeName == "Take 008" && lp.regions[1].startSample == S (44.5));
+                        CHECK (lp.overdubs[0].takeName == "Take 015" && lp.overdubs[0].files.size() == 1 && lp.overdubs[0].startSample == 0
+                               && lp.overdubs[0].srcOut - lp.overdubs[0].srcIn == S (66.6));
+                        CHECK (std::abs (lp.lengthSeconds - 74.5) < 1.0e-6);                      // (the piece still runs from the overdub's start to the last take's end)
+                    }
+                    CHECK (lr.notes.joinIntoString (" ").contains ("overdubs"));
+                }
+                // the rule on its own: a short patch wholly inside a take is a layer however short; a piece on MORE tracks than what it overlaps takes its
+                // place in the row; the same take at the same place in it (another track's piece of it) is never a layer
+                auto reg = [] (const char* take, juce::int64 start, juce::int64 len, juce::int64 src, int files)
+                {
+                    AafRegion g; g.takeName = take; g.startSample = start; g.srcIn = src; g.srcOut = src + len; g.files.resize ((size_t) files); return g;
+                };
+                const auto a1 = aafLayers ({ reg ("A", 0, 1000, 0, 4), reg ("B", 200, 50, 0, 2), reg ("C", 1000, 500, 0, 4) }, 100);
+                CHECK (a1.size() == 3 && ! a1[0] && a1[1] && ! a1[2]);
+                const auto a2 = aafLayers ({ reg ("A", 0, 1000, 0, 2), reg ("B", 300, 1000, 0, 6) }, 100);
+                CHECK (a2.size() == 2 && a2[0] && ! a2[1]);
+                const auto a3 = aafLayers ({ reg ("A", 0, 1000, 500, 2), reg ("A", 0, 990, 500, 4), reg ("D", 950, 500, 0, 4) }, 100);
+                CHECK (a3.size() == 3 && ! a3[0] && ! a3[1] && ! a3[2]);
             }
             // a clip referring to a file the document has not got is refused; an empty document too
             aafwrite::Document bad = d; bad.tracks[0].clips[0].file = 9;
@@ -14885,8 +17482,9 @@ int main()
     SECTION ("3.30.0 the offline jobs' threads scale with the machine: the processors less the audio's less one, never more than the items; every item done once, an error or a cancel stops the rest");
     {
         using workers::threadsFor;
-        CHECK (threadsFor (12, 24, 6) == 12 && threadsFor (40, 24, 6) == 16 && threadsFor (12, 14, 6) == 7);     // the studio PC: 24 threads, 6 reserved, one for the windows -> 17, so all 12 tracks at once (never past 16); a 14-thread one: 7
-        CHECK (threadsFor (12, 24, 0) == 12 && threadsFor (40, 24, 0) == 16);        // nothing reserved: 23, but never past the items or 16
+        CHECK (threadsFor (12, 24, 6) == 12 && threadsFor (40, 24, 6) == 17 && threadsFor (12, 14, 6) == 7);     // the studio PC: 24 threads, 6 reserved, one for the windows -> 17, so all 12 tracks at once (4.2.18: 40 tracks get all 17 - it stopped at 16); a 14-thread one: 7
+        CHECK (threadsFor (12, 24, 0) == 12 && threadsFor (40, 24, 0) == 23);        // nothing reserved: 23, but never past the items (4.2.18: all 23 - it stopped at 16)
+        CHECK (threadsFor (100, 64, 0) == 32 && threadsFor (100, 64, 40) == 23 && workers::kMostThreads == 32);     // 4.2.18: never past 32
         CHECK (threadsFor (12, 4, 0) == 3 && threadsFor (12, 4, 2) == 1 && threadsFor (12, 2, 0) == 1 && threadsFor (12, 1, 0) == 1);     // a laptop; a reservation that leaves nothing
         CHECK (threadsFor (1, 24, 0) == 1 && threadsFor (0, 24, 0) == 1 && threadsFor (3, 24, -5) == 3);
         CHECK (threadsFor (8) >= 1 && threadsFor (8) <= 8);                           // the real machine: something sensible
@@ -16754,18 +19352,22 @@ int main()
                 }
             return a.joinIntoString (" ");
         };
-        // the usual order: the tracks, the Int Buses, the Ext Buses, the VCAs; the main Ext Bus cannot be moved, the others can
+        // the usual order: the tracks, the Int Buses, the Ext Buses, the VCAs; every bus and VCA can be moved (4.2.24: the main Ext Bus too), a track cannot
         CHECK (ids (true) == "1 2 3 4 5 S W M C V");
         {
             const auto it = itemsOf (q, mq);
-            CHECK (! it[(size_t) indexOf (it, mainB)].movable && it[(size_t) indexOf (it, cue)].movable && it[(size_t) indexOf (it, ib1)].movable
+            CHECK (it[(size_t) indexOf (it, mainB)].movable && it[(size_t) indexOf (it, cue)].movable && it[(size_t) indexOf (it, ib1)].movable
                    && it[(size_t) indexOf (it, vId)].movable && ! it[(size_t) indexOf (it, T[0])].movable);
         }
         // dragged between two strips: right after the left one; a VCA and a cue bus too; first of all
         CHECK (moveAfter (mq.stripPlaces, itemsOf (q, mq), ib1, T[2]));
         CHECK (ids (true) == "1 2 3 S 4 5 W M C V");
         CHECK (! moveAfter (mq.stripPlaces, itemsOf (q, mq), ib1, T[2]));                 // (already there: nothing changes)
-        CHECK (! moveAfter (mq.stripPlaces, itemsOf (q, mq), mainB, T[0]));               // (the main output stays where it is)
+        // 4.2.24 (asked for on 18 December 2026): the main output can be dragged to another place among the strips, and back to its usual one
+        CHECK (moveAfter (mq.stripPlaces, itemsOf (q, mq), mainB, T[0]));
+        CHECK (ids (true) == "1 M 2 3 S 4 5 W C V");
+        CHECK (backToUsual (mq.stripPlaces, itemsOf (q, mq), mainB));
+        CHECK (ids (true) == "1 2 3 S 4 5 W M C V");
         CHECK (! moveAfter (mq.stripPlaces, itemsOf (q, mq), T[4], T[0]));                // (an audio track keeps the project's order)
         CHECK (moveAfter (mq.stripPlaces, itemsOf (q, mq), vId, T[2]));                   // between 3 and S: S now follows the VCA
         CHECK (ids (true) == "1 2 3 V S 4 5 W M C");
@@ -16824,9 +19426,9 @@ int main()
         for (size_t k = 0; k < q.buses.size(); ++k) if (q.buses[k].id == ib1) { q.removeBus ((int) k); break; }
         CHECK (ids (true) == "C 1 2 W V M");
         for (auto& pl : mq.stripPlaces) CHECK (pl.strip != ib1);
-        // the strip is no longer movable (an Ext Bus ticked as main): back in its usual place, its place kept for later
+        // an Ext Bus ticked as a main output keeps the place it was moved to (4.2.24: until then it went back to its usual place while it was main)
         mq.busFor (cue)->isMain.set (true);
-        CHECK (ids (true) == "1 2 W V M C");
+        CHECK (ids (true) == "C 1 2 W V M");
         mq.busFor (cue)->isMain.set (false);
         CHECK (ids (true) == "C 1 2 W V M");
         // places that cannot count are ignored: a strip that is gone, one after itself, one after a strip that is gone, a circle
